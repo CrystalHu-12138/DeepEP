@@ -22,6 +22,8 @@ bash build.sh
 
 使用 CANN 9.2.1、Bisheng 和 `--npu-arch=dav-3510`，生成当前目录的 `libmegamoegrad.so`。更新设备代码后请重新构建动态库。Python 侧需要 PyTorch 和 torch_npu。[测试指南](tests/README.md)提供 CPU 基准、单卡数值与设备输入检查、`torchrun` 多卡路由回放、EP32 Token256 精度与确定性验证，以及可选的 NPU Event 计时。
 
+[Cube L1 流水](schedule.md#cube-的-l1-多槽流水)默认使用 4 槽。编译时可用 `MEGAMOEGRAD_L1_SLOTS=6 bash build.sh` 调整槽数，支持 2 至 6。更换槽数后请用新进程加载动态库。在仓库根目录运行 `python -m pytest -q experiments/megamoegrad/tests/test_backward.py -k l1_tile_ring` 可检查通用路径的短链、回绕和多核分配。Token256 的跨 panel 情况使用[完整 EP32 用例](tests/README.md#ep32-token256)检查。
+
 ## 正向接入
 
 正向保留原始 NPU 张量 `rows`，类型为 INT32[M,4]。每行依次存放本地物理槽、源 rank、原 token、TopK 槽。有效行按物理槽递增排列，同一槽内严格沿用正向的顺序，与 `gate_up_out` 和 `row_prob` 逐行对应。槽 0 至 L−1 属于本地原始专家，L 至 2L−1 为副本。无效路由和填充行不进入此表。`save_metadata` 只保留设备引用和正向配置，不接受 Python 行列表、专家计数或预计算的远端地址。

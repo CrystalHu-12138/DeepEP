@@ -194,3 +194,25 @@ def test_reject_overwritten_context_policy_and_aliasing():
     case.meta.rows.zero_()
     with pytest.raises(ValueError, match="overwritten"):
         launch(out["dx"], **case.inputs)
+
+
+@pytest.mark.parametrize("n", [3, 257, 513])
+def test_l1_tile_ring(n):
+    # Dgrad chains have 6 and 8 physical K steps. Wgrad chains have 1,
+    # 3 or 4 steps and can span adjacent output tiles in the prefetch ring.
+    args, cfg = parse_args(
+        ["--hidden", "768", "--ffn", "512", "--expert-per-rank", "1", "--topk", "1", "--seq", str(n)], 1
+    )
+    storage = torch.zeros(cfg.size, dtype=torch.uint8, device="npu")
+    case = prepare_random(cfg, 0, storage, (storage.data_ptr(),), args)
+    first = case.outputs(False)
+    case.meta.buffer.cores = 1
+    case.launch(first, False, lambda: None)
+    case.check(first, False)
+
+    # Reassign output tiles to change slot reuse and the length of the last wave.
+    again = case.outputs(False)
+    case.meta.buffer.cores = 3
+    case.launch(again, False, lambda: None)
+    for name in first:
+        assert torch.equal(first[name].view(torch.uint8), again[name].view(torch.uint8)), name
