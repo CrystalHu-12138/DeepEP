@@ -126,4 +126,3 @@ __aicore__ inline void pack_mx_weight(__gm__ uint8_t* src, __gm__ uint8_t* sf, _
 }
 
 }  // namespace deep_ep::mega_moe_grad::simd
-

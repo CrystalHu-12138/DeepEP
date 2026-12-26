@@ -38,6 +38,22 @@ class TimerTest(unittest.TestCase):
             event = timer.Event(0, "pipeline", 0, "AIV1", 1, "CastDx", 0, 3, shard, 100, 150)
             self.assertEqual(timer._details(event)["shard"], shard)
 
+    def test_rotating_stripes(self):
+        for stage, phase in (("Activation", 0), ("ActivationGrad", 0)):
+            counts = [0] * 32
+            for slot in range(16):
+                shift = 8 * ((slot + 8) % 4) + phase
+                tasks = []
+                for core in range(32):
+                    for q in range((core - shift) % 32, 56, 32):
+                        b, j = divmod(q, 7)
+                        e = timer.Event(0, "pipeline", core, "AIV1", 0, stage, slot, b, j, 1, 2)
+                        self.assertEqual(timer._details(e)["stripe_owner"], (q + shift) % 32)
+                        counts[core] += 1
+                        tasks.append(q)
+                self.assertEqual(sorted(tasks), list(range(56)))
+            self.assertEqual(counts, [28] * 32)
+
     def test_return_tasks_on_both_lanes(self):
         for lane, track in (("AIV0", 1), ("AIV1", 4)):
             for stage in ("ClearReturns", "GatherDp", "Combine", "AddDw1", "AddDw2", "ReduceDw1", "ReduceDw2"):

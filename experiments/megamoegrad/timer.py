@@ -263,6 +263,8 @@ def _details(e):
         args.update(implementation="SIMD" if e.x else "SIMT")
     elif e.stage in GEMMS or e.stage in SWIGLU:
         args.update(m_block=e.x, n_block=e.y)
+        if e.stage in SWIGLU:
+            args.update(stripe_owner=e.core)
     elif e.stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
         args.update(m_block=e.x, shard=e.y)
         if e.stage in ("PackXTokens", "PackDyTokens"):

@@ -497,14 +497,21 @@ __aicore__ inline bool pack_weight(const KernelArgs& a, const Workspace& w, cons
 
 struct VectorQueue {
     Window u, inputs, grad, dp, dx;
+    uint32_t u_owner, grad_owner;
     bool initialized = false, w2 = false, w1 = false;
 
     template <typename Timer>
     __aicore__ bool issue(const KernelArgs& a, const Workspace& w, const Expert& e, bool& finished, Timer& timer)
     {
         if (!initialized) {
-            if (e.dw2) u.split(e.blocks * e.j, e.workers);
-            grad.split(e.blocks * e.j, e.workers);
+            // Rotate only the logical stripe assignment. Keep the physical
+            // core's private scratch, event IDs and completion flags unchanged.
+            const uint32_t order = e.replica ? e.slot - e.local : e.slot + e.local;
+            const uint32_t step = e.shared ? 0 : e.workers / 4;
+            u_owner = (block_idx + e.workers - (order % 4) * step) % e.workers;
+            grad_owner = u_owner;
+            if (e.dw2) u.init((e.blocks * e.j + e.workers - 1 - u_owner) / e.workers);
+            grad.init((e.blocks * e.j + e.workers - 1 - grad_owner) / e.workers);
             if (e.shared) inputs.split(e.blocks * kPackShards, e.workers);
             if (!e.shared) {
                 dp.split(e.blocks, e.workers);
@@ -544,10 +551,15 @@ struct VectorQueue {
                 return true;
             }
         }
+        if (!w2 && pack_weight<true>(a, w, e, timer)) {
+            w2 = true;
+            return true;
+        }
         for (uint32_t op = 0; op < 2; ++op) {
             auto& jobs = op ? grad : u;
             for (uint32_t mask = jobs.bits; mask; mask &= mask - 1) {
-                uint32_t i = jobs.at(mask, e.workers), b = i / e.j, j = i % e.j;
+                uint32_t i = (op ? grad_owner : u_owner) + jobs.index(mask) * e.workers;
+                uint32_t b = i / e.j, j = i % e.j;
                 auto done = e.done(b);
                 if (op && !load(done + j)) continue;
                 if (e.recompute && (!load(done + e.j + j) || !load(done + 2 * e.j + j))) continue;
@@ -566,10 +578,6 @@ struct VectorQueue {
             inputs.pop(mask);
             asc_sync_data_barrier(DSB_DDR);
             pack_input(a, w, e, b, i % kPackShards, timer);
-            return true;
-        }
-        if (!w2 && pack_weight<true>(a, w, e, timer)) {
-            w2 = true;
             return true;
         }
         if (!w1 && pack_weight<false>(a, w, e, timer)) {
