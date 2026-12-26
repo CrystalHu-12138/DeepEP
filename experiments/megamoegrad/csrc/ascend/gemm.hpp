@@ -13,6 +13,7 @@ __aicore__ inline void gemm(__gm__ uint8_t* a, __gm__ uint8_t* b, __gm__ float* 
     constexpr uint32_t A = M * (K + K / 32), B = N * (K + K / 32);
     constexpr uint32_t kL1StageBytes = 68 * 1024;
     static_assert(A + B <= kL1StageBytes);
+    static_assert(A % 32 == 0 && B % 32 == 0);
     const uint32_t num_k_tiles = depth / K, num_n_tiles = cols / N;
     Cube cube;
     cube_config::refresh_mmad();
@@ -33,8 +34,9 @@ __aicore__ inline void gemm(__gm__ uint8_t* a, __gm__ uint8_t* b, __gm__ float* 
             const uint32_t inner = panel_stride ? k % 2 : k;
             auto lhs = a + panel + (uint64_t(m) * num_k_tiles + inner) * A;
             auto rhs = b + panel + (uint64_t(n) * num_k_tiles + inner) * B;
-            asc_copy_gm2l1(l1_ptr, lhs, 1, A, static_cast<asc_channel_pad_mode>(0), 0, 0);
-            asc_copy_gm2l1(l1_ptr + A, rhs, 1, B, static_cast<asc_channel_pad_mode>(0), 0, 0);
+            // GM2L1 len_burst counts 32-byte blocks. Pointer offsets remain in bytes.
+            asc_copy_gm2l1(l1_ptr, lhs, 1, A / 32, static_cast<asc_channel_pad_mode>(0), 0, 0);
+            asc_copy_gm2l1(l1_ptr + A, rhs, 1, B / 32, static_cast<asc_channel_pad_mode>(0), 0, 0);
             kL1Full.notify(slot);
             kL1Full.wait(slot);
             MxScale sf{reinterpret_cast<__cbuf__ fp8_e8m0_t*>(l1_ptr + M * K),
