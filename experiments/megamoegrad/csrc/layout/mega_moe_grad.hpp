@@ -86,6 +86,9 @@ struct Workspace {
     Buffer<uint32_t> error{next_offset, 1, 4, 32};
     Buffer<uint32_t> num_contributors{next_offset, 1, 4, 32};
     Buffer<uint32_t> num_tokens{next_offset, 1, 4, 32};
+    Buffer<uint32_t> eligible{next_offset, 1, 4, 32};
+    Buffer<uint32_t> tiled{next_offset, 1, 4, 32};
+    Buffer<uint32_t> weight_ready{next_offset, 16, 4, 32};
     Buffer<uint32_t> peer_tokens{next_offset, kNumMaxRanks, 4, 256};
     uint64_t weight_elements = uint64_t(config.hidden) * config.intermediate_hidden;
     ExpertWeights expert{weight_elements};
@@ -109,6 +112,7 @@ struct Workspace {
 // These views are also exposed by the Python SymBuffer.
 static_assert(Workspace(Config{}).generations.offset == 0);
 static_assert(Workspace(Config{}).status.offset == 512);
+static_assert(Workspace(Config{}).tiled.offset == 672);
 static_assert(Workspace(Config{}).weights.offset == 1024);
 
 // The local arena is reused across routed and shared blocks. W2, W1^T

@@ -10,7 +10,10 @@ constexpr uint16_t TILE_K = 128;
 constexpr uint32_t kL0StageBytes = 32 * 1024;
 static_assert((2 * DX_M + DW_M) * TILE_N * 4 <= 256 * 1024, "L0C overflow");
 
-enum Grad { DX, DW };
+enum Grad { DX, DW, DX256 };
+template <Grad G>
+constexpr uint16_t kTileM = G == DW ? DW_M : (G == DX256 ? 256 : DX_M);
+static_assert(kTileM<DX256> * TILE_N * sizeof(float) == 256 * 1024);
 
 // One E8M0 per 32 reduction elements. Packed L1 bytes for A and B respectively:
 // [M/16, K/64, 16, 2] and [N/16, K/64, 16, 2]. Align both bases to 32 bytes.
@@ -64,7 +67,7 @@ private:
     __aicore__ inline __cc__ Acc* reduce(__cbuf__ A* a, __cbuf__ B* b, bool first, bool last, uint32_t dx_slot,
                                          MxScale scales = {}) {
         using namespace cube_config;
-        constexpr uint16_t M = G == DX ? DX_M : DW_M;
+        constexpr uint16_t M = kTileM<G>;
         constexpr uint16_t N = TILE_N;
         constexpr uint16_t K = TILE_K;
         constexpr uint16_t C0 = 32 / sizeof(A);
@@ -72,13 +75,15 @@ private:
         static_assert(sizeof(A) == sizeof(B) && sizeof(A) <= 2 && sizeof(Acc) == 4, "Invalid types");
         static_assert(M % 32 == 0 && N % 32 == 0 && K0 % 32 == 0, "Unaligned NZ tile");
         static_assert(M * K0 * sizeof(A) <= kL0StageBytes && N * K0 * sizeof(B) <= kL0StageBytes, "L0 overflow");
-        auto c = reinterpret_cast<__cc__ Acc*>((G == DX ? dx_slot : 2u) * DX_M * N * sizeof(Acc));
+        // A full 256-row Dgrad owns L0C until its GM FIX completes.
+        const uint32_t bank = G == DX256 ? 0 : (G == DX ? dx_slot : 2u);
+        auto c = reinterpret_cast<__cc__ Acc*>(bank * DX_M * N * sizeof(Acc));
 
         for (uint16_t k = 0; k < K; k += K0) {
             auto la = reinterpret_cast<__ca__ A*>(slot * kL0StageBytes);
             auto lb = reinterpret_cast<__cb__ B*>(slot * kL0StageBytes);
             kL0Empty.wait(slot);
-            if constexpr (G == DX) {
+            if constexpr (G != DW) {
                 asc_copy_l12l0a(la, a + k * M, 0, 0, M / 16, K0 / C0, M / 16, M / 16);
                 asc_copy_l12l0b(lb, b + k * N, 0, 0, N / 16, K0 / C0, N / 16, N / 16);
             } else {
@@ -111,7 +116,8 @@ private:
     template <Grad G, typename Acc>
     __aicore__ inline void store(__cc__ Acc* c, __ubuf__ Acc* ub) {
         using namespace cube_config;
-        constexpr uint16_t M = G == DX ? DX_M : DW_M;
+        constexpr uint16_t M = kTileM<G>;
+        static_assert(G != DX256, "Full Dgrad tiles use GM FIX");
         asc_copy_l0c2ub(ub, c, TILE_N, M, TILE_N, M, kUbSubBlock, kUbSplit, kUpdate, kQuant, kRelu, kChannelSplit, NZ2ND, NZ2DN,
                         kClipRelu);
     }
@@ -120,7 +126,7 @@ private:
     template <Grad G, typename Acc>
     __aicore__ inline void store(__cc__ Acc* c, __gm__ Acc* gm, uint32_t ld) {
         using namespace cube_config;
-        constexpr uint16_t M = G == DX ? DX_M : DW_M;
+        constexpr uint16_t M = kTileM<G>;
         asc_copy_l0c2gm(gm, c, TILE_N, M, ld, M, kGmCache, kUpdate, kQuant, kRelu, kChannelSplit, NZ2ND, NZ2DN, kClipRelu);
     }
 

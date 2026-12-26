@@ -66,13 +66,13 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_make_pair(__gm__ u
 // without a separate transpose or a global scale-permutation pass.
 // DX reduces along columns. DW threads own adjacent columns and each
 // thread reduces 32 successive rows to preserve coalesced GM accesses.
-template <bool kWeightGrad>
+template <bool kWeightGrad, bool kToken256 = false>
 __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_pack(__gm__ uint8_t* src, __gm__ uint8_t* sf, __gm__ uint8_t* dst,
                                                                    Format format, uint32_t lines, uint32_t depth, uint32_t pitch,
                                                                    uint32_t tile, uint32_t core_idx, uint32_t num_aic) {
     constexpr uint32_t kTileK = 128, kGroupsPerTile = kTileK / kMxGroupSize;
     constexpr uint32_t kWorkers = kWeightGrad ? kNumThreads : kNumWarps;
-    const uint32_t steps = (depth + kTileK - 1) / kTileK, groups = steps * kGroupsPerTile;
+    const uint32_t steps = kWeightGrad && kToken256 ? 2 : (depth + kTileK - 1) / kTileK, groups = steps * kGroupsPerTile;
     const uint32_t padded = (lines + tile - 1) / tile * tile;
     const uint32_t lane = threadIdx.x % kWarpSize;
     const uint32_t worker_idx = kWeightGrad ? threadIdx.x : threadIdx.x / kWarpSize;

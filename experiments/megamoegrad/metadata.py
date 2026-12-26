@@ -80,6 +80,7 @@ class SymBuffer:
 
         # Fixed forward input views only. Backward receives the base address.
         self.status = storage[512:516].view(torch.int32)
+        self.used_token256 = storage[672:676].view(torch.int32)
         h, i = layout.h, layout.i
         stride = 3*h*i*33//32
         weights = storage[1024:1024 + 2*layout.local*stride].view(2*layout.local, stride)

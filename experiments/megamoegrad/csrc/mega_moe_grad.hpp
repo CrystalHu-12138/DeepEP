@@ -4,6 +4,7 @@
 #include <comm/metadata.hpp>
 #include <scheduler/mega_moe_grad.hpp>
 #include <simd/mega_moe_grad.hpp>
+#include <token256.hpp>
 
 namespace deep_ep::mega_moe_grad {
 
@@ -191,11 +192,16 @@ __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace&
     if (config.num_tokens) {
         asc_vf_call<simd::vf_gather_prob_grad>(cce::dim3(simd::kNumThreads), workspace.dp.get_ptr(base), get_ptr<float>(args.dp),
                                                uint64_t(config.num_tokens) * config.num_topk, core_idx, config.num_aic);
-        simd::combine(workspace.dx.get_ptr(base), get_ptr<float>(config.shared_intermediate_hidden ? scratch.shared_dx : 0),
-                      get_ptr<uint16_t>(args.dx), config.num_tokens, config.hidden, config.num_topk, core_idx, config.num_aic);
+        if (workspace.tiled.load(base))
+            token256::reduce(args, workspace);
+        else
+            simd::combine(workspace.dx.get_ptr(base), get_ptr<float>(config.shared_intermediate_hidden ? scratch.shared_dx : 0),
+                          get_ptr<uint16_t>(args.dx), config.num_tokens, config.hidden, config.num_topk, core_idx, config.num_aic);
     }
     const uint32_t count = workspace.num_contributors.load(base);
     const uint64_t n = workspace.weight_elements;
+    // Each core owns the same FP32 stripes throughout the reduction.
+    // Slots are ordered by (compute rank, replica index), never arrival time.
     for (uint32_t idx = 0; idx < count; ++idx) {
         const uint32_t home = workspace.home_expert.load(base, idx);
         auto grad = workspace.dw.get_ptr(base, idx);

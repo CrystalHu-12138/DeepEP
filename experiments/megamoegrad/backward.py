@@ -38,10 +38,13 @@ def _launcher(device):
     fn = lib.megamoegrad_launch
     fn.argtypes = [ct.c_void_p, ct.POINTER(_KernelArgs)]
     fn.restype = ct.c_int
+    capacity = lib.megamoegrad_tile_capacity
+    capacity.argtypes = [ct.POINTER(_KernelArgs)]
+    capacity.restype = ct.c_uint64
     cores = lib.megamoegrad_cores(device.index)
     if cores <= 0:
         raise RuntimeError(f"cannot query Cube core count on {device} ({cores})")
-    return fn, cores
+    return fn, cores, capacity
 
 
 def _shared(b, weights, grads):
@@ -119,21 +122,23 @@ def megamoe_backward(symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, sav
         ranges.append((begin, end_ptr))
 
     with torch.npu.device(dev):
-        launch, available = _launcher(dev)
+        launch, available, tile_capacity = _launcher(dev)
         if b.cores > available:
             raise ValueError(f"requested {b.cores} groups, device has {available}")
         size = _workspace_bytes(h, mid, width, n, count, world, cfg.capacity)
-        workspace = torch.empty(size, dtype=torch.uint8, device=dev)
         tensors = (b.x, y_grad, x_grad, prob_grad, w1_grad, w2_grad, meta.rows, meta.row_prob,
-                   b.prob, meta.planned_input, gate_up_out, shared_gate_up_out, *sw, *sg, workspace)
+                   b.prob, meta.planned_input, gate_up_out, shared_gate_up_out, *sw, *sg)
         config = _Config(
             h, mid, cfg.local, cfg.capacity, cfg.topk, cfg.replica_returns, b.rank, world,
             b.cores or available, n, count, width, bool(accumulate_weight_grad), meta.activation_clamp,
         )
         args = _KernelArgs(
-            *(x.data_ptr() if x is not None else 0 for x in tensors),
+            *(x.data_ptr() if x is not None else 0 for x in tensors), 0,
             (ct.c_uint64 * MAX_RANKS)(*b.peers), config,
         )
+        size = max(size, tile_capacity(ct.byref(args)))
+        workspace = torch.empty(size, dtype=torch.uint8, device=dev)
+        args.scratch = workspace.data_ptr()
         if timer:
             start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
             start.record()
