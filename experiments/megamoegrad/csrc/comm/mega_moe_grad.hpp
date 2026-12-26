@@ -40,7 +40,7 @@ __aicore__ inline void transfer(const KernelArgs& args, const Workspace& workspa
         }
         for (uint64_t offset = kWindow ? core_idx * kCopyStageBytes : 0; offset < num_bytes; offset += step) {
             const uint32_t bytes = num_bytes - offset < kCopyStageBytes ? num_bytes - offset : kCopyStageBytes;
-            auto ub = reinterpret_cast<__ubuf__ uint8_t*>(stage_idx * kCopyStageBytes);
+            auto ub = reinterpret_cast<__ubuf__ uint8_t*>(16384 + stage_idx * kCopyStageBytes);
             kUbEmpty.wait(stage_idx);
             asc_copy_gm2ub(ub, get_ptr<uint8_t>(from + offset), bytes);
             kCopyFull.notify(stage_idx);

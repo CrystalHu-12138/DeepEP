@@ -72,6 +72,9 @@ class DeviceCase:
             self.launch(again, accumulate, barrier)
             for name, value in first.items():
                 if not torch.equal(value.view(torch.uint8), again[name].view(torch.uint8)):
+                    a,b = value.cpu(),again[name].cpu()
+                    diff = (a != b).nonzero()
+                    print("mismatch", name, len(diff), diff[:3], a.flatten()[:3], b.flatten()[:3],flush=True)
                     raise AssertionError(f"rank={self.meta.buffer.rank} {mode} {name} is not bitwise repeatable")
             del again
             report[mode] = self.check(first, accumulate)

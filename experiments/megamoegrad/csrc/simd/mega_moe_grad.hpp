@@ -251,8 +251,8 @@ __simd_vf__ inline void vf_combine8(__ubuf__ uint16_t* routes, __ubuf__ float* i
 __aicore__ inline void combine8(__gm__ uint16_t* dx, __gm__ float* shared, uint64_t stride, __gm__ uint16_t* out,
                                 uint32_t core, uint32_t workers, uint32_t tokens, uint32_t h)
 {
-    constexpr uint32_t base = 2 * 2 * kDwBlock * sizeof(float);
-    constexpr uint32_t slots = 3, cols = 1792, bytes = cols * (9 * sizeof(uint16_t) + sizeof(float));
+    constexpr uint32_t base = 16384 + 2 * 2 * kDwBlock * sizeof(float);
+    constexpr uint32_t slots = 3, cols = 1536, bytes = cols * (9 * sizeof(uint16_t) + sizeof(float));
     static_assert(base >= 16384 && base + slots * bytes <= 248 * 1024);
     constexpr auto cache = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     const uint32_t chunks = (h + cols - 1) / cols;
@@ -314,7 +314,7 @@ __aicore__ inline void add_weight(__gm__ float* dst, __gm__ float* src, uint64_t
     kUbEmpty.notify(1);
     uint32_t slot = 0;
     for (uint64_t i = core_idx * block; i < count; i += num_aic * block, slot ^= 1) {
-        auto a = reinterpret_cast<__ubuf__ float*>(slot * 2 * block * sizeof(float));
+        auto a = reinterpret_cast<__ubuf__ float*>(16384 + slot * 2 * block * sizeof(float));
         auto b = a + block;
         uint32_t n = count - i < block ? count - i : block;
         kUbEmpty.wait(slot);
@@ -407,7 +407,7 @@ __aicore__ inline void cast_dx(__gm__ float* dx, __gm__ uint16_t* wire, uint32_t
     uint32_t slot = 0;
     for (uint32_t i = 0; i < count; i += chunk, slot ^= 1) {
         const uint32_t n = count - i < chunk ? count - i : chunk;
-        auto x = reinterpret_cast<__ubuf__ float*>(slot * chunk * 6);
+        auto x = reinterpret_cast<__ubuf__ float*>(16384 + slot * chunk * 6);
         auto y = reinterpret_cast<__ubuf__ bfloat16_t*>(x + chunk);
         kUbEmpty.wait(slot);
         asc_copy_gm2ub(x, dx + i, n * 4);
