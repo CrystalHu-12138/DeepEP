@@ -24,7 +24,17 @@ def weights(buf, slot):
     return out
 
 
-@pytest.mark.parametrize("n,saved,shared,cores", [(3, True, False, 1), (129, False, True, 0), (513, False, True, 0)])
+@pytest.mark.parametrize(
+    "n,saved,shared,cores",
+    [
+        (3, True, False, 1),
+        (129, False, True, 0),
+        (255, False, True, 1),
+        (256, True, False, 0),
+        (257, False, True, 0),
+        (513, False, True, 0),
+    ],
+)
 def test_routed(n, saved, shared, cores):
     torch.manual_seed(19)
     dev = torch.device("npu")
@@ -198,8 +208,8 @@ def test_reject_overwritten_context_policy_and_aliasing():
 
 @pytest.mark.parametrize("n", [3, 257, 513])
 def test_l1_tile_ring(n):
-    # Dgrad chains have 6 and 8 physical K steps. Wgrad chains have 1,
-    # 3 or 4 steps and can span adjacent output tiles in the prefetch ring.
+    # Dgrad chains have 6 and 8 physical K steps. Each 256-row Wgrad block
+    # has two steps, so the prefetch ring can span adjacent output tiles.
     args, cfg = parse_args(
         ["--hidden", "768", "--ffn", "512", "--expert-per-rank", "1", "--topk", "1", "--seq", str(n)], 1
     )

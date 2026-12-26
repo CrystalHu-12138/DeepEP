@@ -26,7 +26,7 @@ runner=experiments/megamoegrad/tests/run_megamoegrad.py
 python "$runner" --seq 513 --shared-expert fused --save-gmm1-output none --swiglu-limit 1
 ```
 
-单卡覆盖保存与重算两路激活、BF16/MX 共享权重、仅请求共享第一层梯度、无有效 token、全丢弃路由和跨 512 行块累加。异常用例检查行索引越界、未分配副本、重复回传、上下文被覆盖及输入输出重叠。
+单卡覆盖保存与重算两路激活、BF16/MX 共享权重、仅请求共享第一层梯度、无有效 token、全丢弃路由和跨 256 行块累加。异常用例检查行索引越界、未分配副本、重复回传、上下文被覆盖及输入输出重叠。
 
 ## 多卡随机精度
 
@@ -73,9 +73,9 @@ torchrun --standalone --nproc-per-node="$EP" "$runner" \
 - 默认 H=3584、I=1792、4096 个 token、TopK=8、每卡 L=8，启用共享分支并保存两路 BF16 激活。可通过 `--hidden`、`--ffn`、`--seq`、`--topk`、`--expert-per-rank` 调整。要求至少两卡，TopK 不超过 EP × L，每卡路由条数至少为 2L，确保所有原始槽和副本槽均有输入。
 - 每卡只持有 L 个原始专家。副本槽 j 从距离为 `1 + (L - 1 + j) % (EP - 1)` 的前序 rank 拉取其原始专家 j。每个专家恰有一份远端副本。EP2 的两张卡分别拉取专家 8 至 15 和 0 至 7。EP 较大时，L 个副本分散到多个对端。TopK 大于 EP 时同一 token 再次访问同一卡会换一个专家。
 - 默认每卡共 32768 条路由，16 个物理槽各 2048 行。报告的 `ranks[].replica_experts` 给出拉取的逻辑专家 ID，`ranks[].slot_rows` 按原始槽在前、副本槽在后的顺序列出行数。可用 `--routing-mode rank-balanced-tails` 调整部分槽的行数，同时保持每卡总行数不变。
-- 使用实际的 EP 卡数和设备地址执行反向。EP2 等非 32 卡配置走算子原有通用路径，`used_token256` 为 false。只有符合原始 EP32 条件的用例才要求 Token256。不同 EP 的耗时反映各自的通信拓扑与执行路径。
+- 按 256 行切分，EP 卡数决定副本映射。默认规格下，EP2 和 EP32 均检查 `used_pipeline=true`，并逐字节比较重复运行的输出。超过每槽 8192 行或使用其他矩阵形状时，算子可流式执行相同的 256 行分块。报告中 `block_rows` 记录分块行数，`used_token256` 兼容原有读者。
 
-### EP32 Token256
+### EP32 多节点示例
 
 以下示例每节点 8 卡，共 4 个节点。各节点设置相同的 `MASTER_ADDR` 和不同的 `NODE_RANK`（0 至 3）。需要所有 rank 之间可通过 MTE 直接寻址。单机 32 卡可改成 `torchrun --standalone --nproc-per-node=32`。
 
@@ -93,7 +93,7 @@ torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 ## 判定与计时
 
-- 每次启动检查 `status` 和 `used_token256`。覆盖模式将输出预填 NaN，累加模式将权重梯度预填 1。两种模式均独立启动两次，逐字节比较对应输出。
+- 每次启动检查 `status` 和 `used_pipeline`。覆盖模式将输出预填 NaN，累加模式将权重梯度预填 1。两种模式均独立启动两次，逐字节比较对应输出。
 - 小规模逐张量检查有限值，路由 dW 逐个原始专家检查。误差要求为 `||actual - ref||₂ ≤ 0.01 × ||ref||₂ + 1e-5`，额外检查被丢弃的 dP 为零，空专家权重梯度保持预期初值。`--case ep` 的 dX 和四项权重梯度要求精确相等，dP 的绝对和相对容差均为 `1e-5`。
 - 默认仅检查精度和确定性。追加 `--warmup 5 --loops 20` 对覆盖模式计时。单独计时可加 `--skip-precision`，此时不检查数值或确定性。各 rank 在事件区间外同步，使用 NPU Event 测量一次反向启动，每轮取所有 rank 的最大耗时，再计算均值和最近秩 P50、P95。单位为微秒。
 - rank 0 打印 JSON，`--output` 另存同一报告。报告记录配置、每个 rank 的物理行数、各梯度最大绝对误差和相对 L2 误差以及可选的原始耗时。任何状态、路径、精度或重复性检查失败都会使作业异常退出。

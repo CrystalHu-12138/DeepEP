@@ -167,7 +167,7 @@ def shared_weights(batch, cfg, rank):
     return weight_pair(cfg.h, cfg.i, batch.seed + 100 + len(batch.rows) * cfg.local + rank)
 
 
-def reference(batch, cfg, rank, *, shared, limit, accumulate=False):
+def reference(batch, cfg, rank, *, shared, limit, accumulate=False, pipelined=False):
     """Fold by owner after per-slot MX. No device code or collectives are needed."""
     dx = torch.zeros(cfg.capacity, cfg.topk, cfg.h)
     dp = torch.zeros_like(batch.prob[rank])
@@ -196,14 +196,18 @@ def reference(batch, cfg, rank, *, shared, limit, accumulate=False):
                 dw2[home] += w2j
     if not torch.equal(seen, batch.ids[rank] >= 0):
         raise ValueError("missing inverse route")
-    combined = dx[:, 0].clone()
-    for lane in range(1, cfg.topk):
-        combined += dx[:, lane]
-    out = dict(dx=combined, dp=dp, dw1=dw1, dw2=dw2)
+    out = dict(dp=dp, dw1=dw1, dw2=dw2)
+    sx = torch.zeros_like(dx[:, 0])
     if shared:
         w1, w2 = shared_weights(batch, cfg, rank)
         sx, _, s1, s2 = ref(batch.x[rank], batch.dy[rank], w1[0], w2[0], 1, shared=True, limit=limit)
-        out["dx"] += sx
         out.update(shared_dw1=s1 + int(accumulate), shared_dw2=s2 + int(accumulate))
-    out["dx"] = out["dx"].bfloat16()
+    # A7 transports BF16 in the pipeline and FP32 with streamed blocks.
+    combined = sx.clone() if pipelined else torch.zeros_like(sx)
+    for lane in range(cfg.topk):
+        value = dx[:, lane]
+        combined += value.bfloat16().float() if pipelined else value
+    if not pipelined:
+        combined += sx
+    out["dx"] = combined.bfloat16()
     return out

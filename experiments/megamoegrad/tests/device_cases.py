@@ -1,4 +1,4 @@
-"""Common launch and checks for the small random and full EP32 fixtures."""
+"""Common launch and checks for random and analytical EP fixtures."""
 
 from dataclasses import dataclass
 from typing import Callable
@@ -9,13 +9,20 @@ from experiments.megamoegrad import SavedMetadata, SymBuffer, megamoe_backward, 
 from .reference import make_batch, mx, reference, saved_gate, shared_weights, weight_pair
 
 
+def expect_pipeline(cfg, tables):
+    """Test fixtures bind 32 groups and only publish active replica assignments."""
+    if (cfg.h, cfg.i, cfg.local) != (3584, 1792, 8) or cfg.capacity > 8192:
+        return False
+    return all(len(rows) > 0 and torch.bincount(rows[:, 0].long()).max().item() <= 8192 for rows in tables)
+
+
 @dataclass
 class DeviceCase:
     meta: SavedMetadata
     dy: torch.Tensor
     inputs: dict
     check: Callable | None
-    tiled: bool = False
+    pipelined: bool = False
 
     def outputs(self, accumulate):
         b = self.meta.buffer
@@ -54,9 +61,11 @@ class DeviceCase:
             **self.inputs,
         )
         torch.npu.synchronize()
-        status, tiled = b.status.item(), b.used_token256.item()
-        if status or tiled != int(self.tiled):
-            raise AssertionError(f"rank={b.rank} status={status} used_token256={tiled}, expected {int(self.tiled)}")
+        status, pipelined = b.status.item(), b.used_pipeline.item()
+        if status or pipelined != int(self.pipelined):
+            raise AssertionError(
+                f"rank={b.rank} status={status} used_pipeline={pipelined}, expected {int(self.pipelined)}"
+            )
         if timer:
             start, end = events
             return start.elapsed_time(end) * 1000  # microseconds
@@ -104,8 +113,18 @@ def error_metrics(name, actual, target):
 def prepare_random(cfg, rank, storage, peers, args, ids=None):
     world, dev = len(peers), storage.device
     batch = make_batch(cfg, world, args.routing_mode, args.seed, args.flexbal, ids)
+    pipelined = args.save_gmm1_output == "bf16" and args.save_shared_gate_up and expect_pipeline(cfg, batch.rows)
     x = batch.x[rank].to(dev)
-    buf = SymBuffer(cfg, storage, x, batch.ids[rank].to(dev), batch.prob[rank].to(dev), rank=rank, peers=peers)
+    buf = SymBuffer(
+        cfg,
+        storage,
+        x,
+        batch.ids[rank].to(dev),
+        batch.prob[rank].to(dev),
+        rank=rank,
+        peers=peers,
+        cores=32 if pipelined else 0,
+    )
     for slot in range(cfg.local):
         weights = weight_pair(cfg.h, cfg.i, args.seed + 100 + rank * cfg.local + slot)
         for (w, sf), (_, data, scale) in zip(((buf.w1, buf.scale_1), (buf.w2, buf.scale_2)), weights):
@@ -139,8 +158,8 @@ def prepare_random(cfg, rank, storage, peers, args, ids=None):
     )
 
     if args.skip_precision:
-        return DeviceCase(meta, batch.dy[rank].to(dev), inputs, None)
-    expected = reference(batch, cfg, rank, shared=shared, limit=meta.activation_clamp)
+        return DeviceCase(meta, batch.dy[rank].to(dev), inputs, None, pipelined=pipelined)
+    expected = reference(batch, cfg, rank, shared=shared, limit=meta.activation_clamp, pipelined=pipelined)
     dropped = batch.ids[rank] < 0
     empty = torch.bincount(batch.ids[batch.ids >= 0].long(), minlength=world * cfg.local).view(world, -1)[rank] == 0
 
@@ -156,4 +175,4 @@ def prepare_random(cfg, rank, storage, peers, args, ids=None):
                 raise AssertionError(f"empty expert changed {name}")
         return result
 
-    return DeviceCase(meta, batch.dy[rank].to(dev), inputs, check)
+    return DeviceCase(meta, batch.dy[rank].to(dev), inputs, check, pipelined=pipelined)

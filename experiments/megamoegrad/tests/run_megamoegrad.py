@@ -101,7 +101,7 @@ def parse_args(argv, world):
     if args.routes and args.routing_mode != "balanced":
         parser.error("use either --routes or a generated routing mode")
     if world == check_ep32.P and shape == (model.h, model.i, model.local, model.capacity, model.topk):
-        parser.error("use --case ep32 for the full Token256 shape")
+        parser.error("use --case ep for the full analytical fixture")
     capacity = world - 1 if args.routing_mode == "imbalanced" else args.expert_per_rank
     return args, Layout(*shape, replica_returns=capacity if args.flexbal else 0)
 
@@ -195,7 +195,8 @@ def run(args, cfg, dev, group=None, runtime=None):
     if args.loops:
         local["samples_us"] = case.measure(barrier, args.warmup, args.loops)
     results = group.all_gather(local, "results") if group else [local]
-    report = dict(config=config, world=world, used_token256=case.tiled, ranks=results)
+    report = dict(config=config, world=world, block_rows=256, used_pipeline=case.pipelined, ranks=results)
+    report["used_token256"] = report["used_pipeline"]  # Preserve existing report readers.
     if args.loops:
         report["timing"] = timing_summary([r["samples_us"] for r in results])
     if rank == 0:

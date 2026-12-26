@@ -7,7 +7,7 @@
 | 模块 | 职责 |
 | --- | --- |
 | [layout](csrc/layout/mega_moe_grad.hpp) | `Config` 定义形状，`Workspace` 用 `Buffer<T>` 描述对称窗口，`LocalWorkspace` 管理本地复用区 |
-| [scheduler](csrc/scheduler/token256.hpp) | EP32 路径独立选择就绪 Tile，[通用路径](csrc/scheduler/mega_moe_grad.hpp)按行块调度 |
+| [scheduler](csrc/scheduler/mega_moe_grad.hpp) | 256 行分块、各核就绪队列、分块流式执行 |
 | [comm](csrc/comm/mega_moe_grad.hpp) | 解析行表，分发权重，执行 GET、PUT 和跨 rank 握手 |
 | [simd](csrc/simd/mega_moe_grad.hpp) | SIMD 与 SIMT 向量函数，覆盖量化、激活反向和归约 |
 | [ascend](csrc/ascend/gemm.hpp) | Cube C API、L1/L0 分块和[流水事件](csrc/ascend/sync.hpp) |
@@ -20,9 +20,9 @@ cd experiments/megamoegrad
 bash build.sh
 ```
 
-使用 CANN 9.2.1、Bisheng 和 `--npu-arch=dav-3510`，生成当前目录的 `libmegamoegrad.so`。更新设备代码后请重新构建动态库。Python 侧需要 PyTorch 和 torch_npu。[测试指南](tests/README.md)提供 CPU 基准、单卡数值与设备输入检查、`torchrun` 多卡路由回放、EP32 Token256 精度与确定性验证，以及可选的 NPU Event 计时。
+使用 CANN 9.2.1、Bisheng 和 `--npu-arch=dav-3510`，生成当前目录的 `libmegamoegrad.so`。更新设备代码后请重新构建动态库。Python 侧需要 PyTorch 和 torch_npu。[测试指南](tests/README.md)提供 CPU 基准、单卡数值与设备输入检查、`torchrun` 多卡路由回放、跨 EP 的 256 行分块精度与确定性验证，以及可选的 NPU Event 计时。
 
-[Cube L1 流水](schedule.md#cube-的-l1-多槽流水)默认使用 4 槽。编译时可用 `MEGAMOEGRAD_L1_SLOTS=6 bash build.sh` 调整槽数，支持 2 至 6。更换槽数后请用新进程加载动态库。在仓库根目录运行 `python -m pytest -q experiments/megamoegrad/tests/test_backward.py -k l1_tile_ring` 可检查通用路径的短链、回绕和多核分配。Token256 的跨 panel 情况使用[完整 EP32 用例](tests/README.md#ep32-token256)检查。
+[Cube L1 流水](schedule.md#cube-的-l1-多槽流水)默认使用 4 槽。编译时可用 `MEGAMOEGRAD_L1_SLOTS=6 bash build.sh` 调整槽数，支持 2 至 6。更换槽数后请用新进程加载动态库。在仓库根目录运行 `python -m pytest -q experiments/megamoegrad/tests/test_backward.py -k l1_tile_ring` 可检查流式执行的短链、回绕和多核分配。就绪队列的跨 panel 情况使用[多卡 EP 用例](tests/README.md#按-ep-卡数模拟原始专家与副本)检查。
 
 ## 正向接入
 
@@ -56,25 +56,22 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out)
 
 有副本时向 `save_metadata` 传入正向保存的 NPU INT32[R,L] 张量 `planned_input`，空槽填 −1。多卡计算端还需保留 FP32[M] 的 `row_prob`。单卡可由核内依据行映射从原始 prob 读取。正向需保证每个有效路由在全组只执行一次。A12 当前逐条展开读取，相同源 token 命中多个本地专家时会重复 GET。
 
-### EP32 · Token256
+### 默认按 256 行切分
 
-[设备入口](csrc/token256.hpp)在 32 个 rank、每卡 32 个 1C2V 组、4096 个有效 token、TopK=8、8 个原始槽和 8 个副本槽、H=3584、I=共享 I=1792 时启用专用调度。需要保存两路激活，传入相同的正向副本表、路由概率和两层共享梯度输出。均衡方案可使用 `Layout(3584, 1792, 8, 4096, 8, replica_returns=8)`。实际回传容量按正向计划选择。
+[设备入口](csrc/mega_moe_grad.hpp)对每个专家槽按 256 行分块。Dgrad 使用 256×256×128，Wgrad 使用 128×256×256，每个 Wgrad 归约步对应两次 K=128 的 MX 指令。尾块补零，只回传有效行。切分与 EP 卡数无关，工作区的 512 字节对齐要求保持不变。
 
-- AIV0 先准备 8 个副本槽，每槽按 W2 与 scale、首个 A12 块、W1 与 scale、其余 A12 块推进。回传按就绪情况选择 dW2、dP、dX、dW1，完成 Ri 后补入 Hi。A7 传 BF16，A5 和 A68 传 FP32。
-- AIC、AIV1 从共享分支开始，优先处理副本。AIC 按 C4、C3、C5、C6 选择就绪 Tile。Dgrad 使用 256×256×128，Wgrad 使用 128×256×256，保持一个 Tile 的整个 K 链在同一 AIC 上。分列依赖和固定归约次序见[调度说明](schedule.md)。
-- [工作区](csrc/layout/token256.hpp)按实际行数预留尾块空间。均衡实例每卡 32768 条路由，临时空间约 2.36 GiB，累加模式约 3.01 GiB，另需对称窗口和输入输出。Host 只查询容量，核内判断路径、解析正向表并绑定任务。
-- 所有 rank 共同选择路径。任一 rank 不满足条件、单槽超过 8192 行或计划分配了无有效行的副本时，整组使用通用路径。流完成后，`buf.used_token256` 为 1 表示使用专用路径，0 表示使用通用路径。先检查 `buf.status`。
-- [多卡检查](tests/check_ep32.py)供 32 个 rank 的设备环境调用。为每个 rank 提供专用、全新、已映射的 `LAYOUT.size` 字节测试窗口及对应的基址表。各 rank 调用 `check_ep32(storage, peers, rank, barrier)`，其中 `barrier` 在每次启动前同步所有 rank。该用例覆盖循环路由、共享分支、权重持有端归约、覆盖与累加模式，并逐字节比较两次输出。
+[设备调度器](csrc/scheduler/mega_moe_grad.hpp)复用同一套切分，按各 rank 的输入条件选择执行方式。
 
-### 通用路径
+- **就绪队列**适用于 H=3584、I=共享 I=1792、8 个原始槽、32 至 64 个 1C2V 组。需提供副本表、逐行路由概率、两路保存的激活和两层共享权重梯度。共享和各物理槽分别最多容纳 32 块，即 8192 行。未使用的副本槽在计划中填 −1。默认模型规格下 EP2 和 EP32 使用同一套队列。
+- AIV0 每槽按 W2 与 scale、首个 A12 块、W1 与 scale、其余 A12 块推进。回传按就绪情况选择 dW2、dP、dX、dW1，完成 Ri 后补入 Hi。A7 传 BF16，A5 和 A68 传 FP32。AIC、AIV1 从共享分支开始，优先处理副本。AIC 按 C4、C3、C5、C6 选择就绪 Tile，保持一个 Tile 的 K 链在同一 AIC 上。
+- **流式执行**用于任一 rank 没有本地 token、没有收到路由行或不满足上述条件的情况，例如需要重算激活、冻结某层共享梯度或单槽超过 8192 行。AIV0 交替使用两个 256 行接收区，AIC 和 AIV1 按依赖推进。跨块 dW 先在计算端按块序以 FP32 累加。A7 传 FP32，源端在路由贡献之后加共享 dX。
+- [工作区](csrc/layout/mega_moe_grad.hpp)的容量与核内偏移由同一份布局定义计算。Host 只查询容量，设备端负责解析正向表、协商执行方式和绑定任务。流完成后先检查 `buf.status`。当 `buf.used_pipeline` 为 1 时使用就绪队列，为 0 时流式执行。原有 `buf.used_token256` 保留为同一状态的别名。
 
-1. AIV1 直接在正向行表中定位槽边界，并按实际行数发布活动副本。AIV0 在 W 端分配 A68 回传槽并向 E 下发 A34，同时 AIV1 量化 X 和 dO。空专家的覆盖清零也在核内完成。
-2. 设备调度器逐槽处理最多 512 行的块。每轮按未完成的依赖位选择至多一个通信任务、一个向量任务和一个矩阵任务。AIV0 交替使用两个 A12 接收区并回传 A5、A7 和 A68。AIC 通过 [C API](csrc/ascend/gemm.hpp) 执行矩阵计算，dX 用 64×256×128，dW 用 128×256×128。C3 的 FIX 写 GM，AIV1 复用 dU 计算激活梯度和 dP。
-3. 跨块 dW 先在计算端以 FP32 累加。设备端握手确认回传已完成后，W 端逐份归约副本 dW，S 端合并路由和共享 dX。无效路由的 dP、dX 贡献为零。
+[多卡检查](tests/README.md)提供 EP2 和 EP32 命令。分列依赖、同步位置和固定归约次序见[调度说明](schedule.md)。
 
 异步状态张量 `buf.status` 在流执行完成后读取。0 表示设备检查通过。位值 1 表示行顺序或索引错误，2 表示副本计划无效，4 表示 A68 槽不足，8 表示同一计算 rank 内有重复回传目标，16 表示跨 rank 等待超时。状态非零时梯度无效。超时后应结束本轮分布式作业并重新初始化窗口。
 
-按 [DeepGEMM 的布局](https://github.com/baimangmang3/DeepGEMM-Ascend-public/blob/5b92e1354ea343784a65ec564bdd7ff173cd4ca8/deep_gemm/include/deep_gemm/layout/mega_moe.hpp) 分离缓冲区偏移和行映射。参考[昇腾 SIMD 优化指南](https://asc.gitcode.com/guide/operator_practice/simd_operator_optimization/simd_operator_optimization.html)和[混合编程优化指南](https://asc.gitcode.com/guide/operator_practice/simd_simt_hybrid_optimization/overview.html)，连续归并用 SIMD，跨行量化、布局映射和离散回写用 SIMT。通用路径每轮通过组内握手和全 AIV 同步确认完成。EP32 专用路径在计算循环内独立推进，阶段边界仍使用跨组和跨 rank 同步。
+按 [DeepGEMM 的布局](https://github.com/baimangmang3/DeepGEMM-Ascend-public/blob/5b92e1354ea343784a65ec564bdd7ff173cd4ca8/deep_gemm/include/deep_gemm/layout/mega_moe.hpp) 分离缓冲区偏移和行映射。参考[昇腾 SIMD 优化指南](https://asc.gitcode.com/guide/operator_practice/simd_operator_optimization/simd_operator_optimization.html)和[混合编程优化指南](https://asc.gitcode.com/guide/operator_practice/simd_simt_hybrid_optimization/overview.html)，连续归并用 SIMD，跨行量化、布局映射和离散回写用 SIMT。流式执行每轮通过组内握手和全 AIV 同步确认完成。就绪队列在计算循环内独立推进，阶段边界仍使用跨组和跨 rank 同步。
 
 ## 独立的 CPU 就绪队列模型
 

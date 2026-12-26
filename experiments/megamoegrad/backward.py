@@ -38,7 +38,9 @@ def _launcher(device):
     fn = lib.megamoegrad_launch
     fn.argtypes = [ct.c_void_p, ct.POINTER(_KernelArgs)]
     fn.restype = ct.c_int
-    capacity = lib.megamoegrad_tile_capacity
+    capacity = getattr(lib, "megamoegrad_workspace_bytes", None)
+    if capacity is None:
+        raise RuntimeError("Rebuild libmegamoegrad.so with bash build.sh for the current workspace layout")
     capacity.argtypes = [ct.POINTER(_KernelArgs)]
     capacity.restype = ct.c_uint64
     cores = lib.megamoegrad_cores(device.index)
@@ -61,16 +63,6 @@ def _shared(b, weights, grads):
         if grad is not None:
             check(grad, shape, torch.float32, b.device, "shared weight gradient")
     return mid
-
-
-def _workspace_bytes(h, mid, shared, tokens, count, world, capacity):
-    # Conservative capacity for one bounded chunk, independent of routing,
-    # expert counts and assignments. All suballocation happens on device.
-    width = max(mid, shared)
-    weights = 15*h*width + (12*h*mid if world > 1 else 0)
-    chunk = 512 * (13*h + 30*width + 96)
-    shared_dx = (tokens + 63)*h*4 if shared else 0
-    return max(weights + chunk + shared_dx, 4*capacity*world) + count*4
 
 
 @torch.no_grad()
@@ -122,10 +114,9 @@ def megamoe_backward(symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, sav
         ranges.append((begin, end_ptr))
 
     with torch.npu.device(dev):
-        launch, available, tile_capacity = _launcher(dev)
+        launch, available, workspace_bytes = _launcher(dev)
         if b.cores > available:
             raise ValueError(f"requested {b.cores} groups, device has {available}")
-        size = _workspace_bytes(h, mid, width, n, count, world, cfg.capacity)
         tensors = (b.x, y_grad, x_grad, prob_grad, w1_grad, w2_grad, meta.rows, meta.row_prob,
                    b.prob, meta.planned_input, gate_up_out, shared_gate_up_out, *sw, *sg)
         config = _Config(
@@ -136,7 +127,7 @@ def megamoe_backward(symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, sav
             *(x.data_ptr() if x is not None else 0 for x in tensors), 0,
             (ct.c_uint64 * MAX_RANKS)(*b.peers), config,
         )
-        size = max(size, tile_capacity(ct.byref(args)))
+        size = workspace_bytes(ct.byref(args))
         workspace = torch.empty(size, dtype=torch.uint8, device=dev)
         args.scratch = workspace.data_ptr()
         if timer:

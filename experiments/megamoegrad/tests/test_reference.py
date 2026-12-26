@@ -8,7 +8,7 @@ import torch
 from experiments.megamoegrad import Layout
 from . import check_ep32 as full
 from . import reference as cpu
-from .device_cases import error_metrics
+from .device_cases import error_metrics, expect_pipeline
 from .run_megamoegrad import load_routes, parse_args, timing_summary
 
 
@@ -175,6 +175,22 @@ def test_ep_replica_coverage(world, local, n, k, tails):
         mass = torch.bincount(slot, weights=prob[t, lane]).view(2, local).sum(0)
         torch.testing.assert_close(mass, expected[rank], rtol=0, atol=0)
     assert (seen == 1).all()
+
+
+@pytest.mark.parametrize("world", [2, 8, 32, 36, 64])
+@pytest.mark.parametrize("tails", [False, True])
+def test_default_pipeline_is_independent_of_ep(world, tails):
+    rows, ids, plan = full.forward_fixture(world - 1, tails, world)
+    assert expect_pipeline(full.LAYOUT, [rows])
+    assert plan.numel() == world * full.L
+    assert ids.shape == (full.T, full.K)
+
+
+def test_block_mask_capacity_is_collective():
+    rows = torch.zeros(8193, 4, dtype=torch.int32)
+    assert expect_pipeline(full.LAYOUT, [rows[:8192], rows[:257]])
+    assert not expect_pipeline(full.LAYOUT, [rows[:257], rows])
+    assert not expect_pipeline(full.LAYOUT, [rows[:257], rows[:0]])
 
 
 def test_ep_runner_uses_torchrun_world_and_dimensions():
