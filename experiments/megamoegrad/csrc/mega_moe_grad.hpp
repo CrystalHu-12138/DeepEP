@@ -134,7 +134,8 @@ __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace&
     asc_vf_call<simd::vf_gather_prob_grad>(cce::dim3(simd::kNumThreads), workspace.dp.get_ptr(base),
                                            get_ptr<float>(args.dp), uint64_t(config.num_tokens) * config.num_topk,
                                            core_idx, workers);
-    timer.issue(timing::kGatherDp);
+    pipeline::flush();
+    timer.end(timing::kGatherDp);
     pipeline::reduce(args, workspace, timer, core_idx, workers);
     const uint32_t count = workspace.num_contributors.load(base);
     const uint64_t n = workspace.weight_elements;

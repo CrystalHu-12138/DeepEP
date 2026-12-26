@@ -80,7 +80,7 @@ void check(unsigned tokens, unsigned h, unsigned workers, bool shared) {
         simd::combine8(dx.data(), p, stride, output, core, workers, tokens, h);
     assert(drains == workers && got == expected);
     for (auto n : writes) assert(n == 1);
-    for (unsigned i = 0; i < 144 * 1024; ++i) assert(ub[i] == 0xcd);
+    for (unsigned i = 0; i < 16 * 1024; ++i) assert(ub[i] == 0xcd);
     if (shared) assert(got[0] == 0x3f80 && got[1] == 0xbf82 && got[2] == 0 && got[3] == 0x3f81);
 }
 int main() {

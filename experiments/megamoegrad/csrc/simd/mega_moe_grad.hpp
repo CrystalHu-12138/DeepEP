@@ -216,8 +216,8 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_clear_returns(__gm
     for (uint64_t i = start; i < routes; i += num_aic * kNumThreads) dp[i * 8] = 0;
 }
 
-// dW has two slots, each holding two FP32 blocks. Combine uses the remaining
-// UB and events 2..4, separate from dW and the low 16 KiB VF scratch area.
+// Combine drains before dW reuses the same double-buffered
+// UB area. Events 2 and 3 are dedicated to Combine.
 constexpr uint32_t kDwBlock = 8192;
 
 template <bool Shared>
@@ -251,9 +251,9 @@ __simd_vf__ inline void vf_combine8(__ubuf__ uint16_t* routes, __ubuf__ float* i
 __aicore__ inline void combine8(__gm__ uint16_t* dx, __gm__ float* shared, uint64_t stride, __gm__ uint16_t* out,
                                 uint32_t core, uint32_t workers, uint32_t tokens, uint32_t h)
 {
-    constexpr uint32_t base = 16384 + 2 * 2 * kDwBlock * sizeof(float);
-    constexpr uint32_t slots = 3, cols = 1536, bytes = cols * (9 * sizeof(uint16_t) + sizeof(float));
-    static_assert(base >= 16384 && base + slots * bytes <= 248 * 1024);
+    constexpr uint32_t base = 16384;
+    constexpr uint32_t slots = 2, cols = 1792, bytes = cols * (9 * sizeof(uint16_t) + sizeof(float));
+    static_assert(base >= 16384 && base + slots * bytes <= 128 * 1024);
     constexpr auto cache = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     const uint32_t chunks = (h + cols - 1) / cols;
     for (uint32_t s = 0; s < slots; ++s) kUbEmpty.notify(2 + s);
@@ -287,7 +287,7 @@ __aicore__ inline void combine8(__gm__ uint16_t* dx, __gm__ float* shared, uint6
         slot = (slot + 1) % slots;
     }
     for (uint32_t s = 0; s < slots; ++s) kUbEmpty.wait(2 + s);
-    // Retire all three MTE3 -> MTE2 credits on the scalar side before dW.
+    // Retire both MTE3 -> MTE2 credits on the scalar side before dW.
     constexpr PipeEvent<PIPE_MTE2, PIPE_S> done{2};
     done.notify();
     done.wait();
