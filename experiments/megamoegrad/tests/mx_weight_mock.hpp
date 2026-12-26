@@ -1,4 +1,4 @@
-// CPU model of the C API subset in the MX packers, including masked zeroing,
+// CPU model of the C API subset in the MX packers and Combine, including masked zeroing,
 // block reduction, strided NZ stores and DMA. No CANN install needed.
 #include <array>
 #define __ubuf__
@@ -142,15 +142,15 @@ void asc_copy_ub2gm(uint8_t* dst, uint8_t* src, unsigned size)
     memcpy(dst, src, size);
 }
 struct Event {
-    bool set[2]{};
+    bool set[8]{};
     void notify(unsigned i)
     {
-        assert(!set[i]);
+        assert(i < 8 && !set[i]);
         set[i] = true;
     }
     void wait(unsigned i)
     {
-        assert(set[i]);
+        assert(i < 8 && set[i]);
         set[i] = false;
     }
 } kUbEmpty, kInputFull, kOutputFull;

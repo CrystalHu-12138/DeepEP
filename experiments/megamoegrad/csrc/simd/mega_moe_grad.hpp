@@ -216,6 +216,83 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_clear_returns(__gm
     for (uint64_t i = start; i < routes; i += num_aic * kNumThreads) dp[i * 8] = 0;
 }
 
+// dW has two slots, each holding two FP32 blocks. Combine uses the remaining
+// UB and events 2..4, separate from dW and the low 16 KiB VF scratch area.
+constexpr uint32_t kDwBlock = 8192;
+
+template <bool Shared>
+__simd_vf__ inline void vf_combine8(__ubuf__ uint16_t* routes, __ubuf__ float* initial, __ubuf__ uint16_t* out,
+                                    uint32_t n)
+{
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    const auto low = asc_create_mask_b16(PAT_VL64);
+    for (uint32_t i = 0; i < n; i += 64) {
+        vector_float sum;
+        if constexpr (Shared) {
+            asc_loadalign(sum, initial + i);
+        } else {
+            sum = asc_duplicate_scalar(0.0f);
+        }
+        // Vectorize columns only. Keep the shared-first FP32 dependency chain.
+#pragma unroll
+        for (uint32_t k = 0; k < 8; ++k) {
+            auto x = asc_loadalign_unpack(routes + k * n + i);
+            auto bits = asc_shiftleft_scalar(reinterpret_cast<vector_uint32_t&>(x), 16, all);
+            asc_add(sum, sum, reinterpret_cast<vector_float&>(bits), all);
+        }
+        // Match round_bf16, including the low bit of the retained half on ties.
+        auto& u = reinterpret_cast<vector_uint32_t&>(sum);
+        auto odd = asc_and(asc_shiftright_scalar(u, 16, all), asc_duplicate_scalar(1u), all);
+        auto rounded = asc_add(asc_add_scalar(u, 0x7fffu, all), odd, all);
+        asc_storealign(out + i, asc_pack_to_low(asc_shiftright_scalar(rounded, 16, all)), low);
+    }
+}
+
+__aicore__ inline void combine8(__gm__ uint16_t* dx, __gm__ float* shared, uint64_t stride, __gm__ uint16_t* out,
+                                uint32_t core, uint32_t workers, uint32_t tokens, uint32_t h)
+{
+    constexpr uint32_t base = 2 * 2 * kDwBlock * sizeof(float);
+    constexpr uint32_t slots = 3, cols = 1792, bytes = cols * (9 * sizeof(uint16_t) + sizeof(float));
+    static_assert(base >= 16384 && base + slots * bytes <= 248 * 1024);
+    constexpr auto cache = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+    const uint32_t chunks = (h + cols - 1) / cols;
+    for (uint32_t s = 0; s < slots; ++s) kUbEmpty.notify(2 + s);
+    uint32_t slot = 0;
+    for (uint64_t task = core; task < uint64_t(tokens) * chunks; task += workers) {
+        const uint32_t row = task / chunks, col = task % chunks * cols;
+        const uint32_t n = h - col < cols ? h - col : cols;
+        const uint32_t event = 2 + slot;
+        auto routes = reinterpret_cast<__ubuf__ uint16_t*>(base + slot * bytes);
+        auto initial = reinterpret_cast<__ubuf__ float*>(routes + 8 * cols);
+        auto result = reinterpret_cast<__ubuf__ uint16_t*>(initial + cols);
+        kUbEmpty.wait(event);
+        // A7 fills the first half of each 4*H-byte return slot.
+        auto src = dx + uint64_t(row) * 8 * 2 * h + col;
+        asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(routes), reinterpret_cast<__gm__ uint8_t*>(src), 8,
+                             n * 2, 0, 0, false, cache, uint64_t(h) * 4, n * 2);
+        if (shared) {
+            const auto offset = row / layout::BLOCK_M * stride + uint64_t(row % layout::BLOCK_M) * h + col;
+            asc_copy_gm2ub(initial, shared + offset, n * 4);
+        }
+        kInputFull.notify(event);
+        kInputFull.wait(event);
+        if (shared)
+            vf_combine8<true>(routes, initial, result, n);
+        else
+            vf_combine8<false>(routes, initial, result, n);
+        kOutputFull.notify(event);
+        kOutputFull.wait(event);
+        asc_copy_ub2gm(out + uint64_t(row) * h + col, result, n * 2);
+        kUbEmpty.notify(event);
+        slot = (slot + 1) % slots;
+    }
+    for (uint32_t s = 0; s < slots; ++s) kUbEmpty.wait(2 + s);
+    // Retire all three MTE3 -> MTE2 credits on the scalar side before dW.
+    constexpr PipeEvent<PIPE_MTE2, PIPE_S> done{2};
+    done.notify();
+    done.wait();
+}
+
 // Add one FP32 weight contribution to its owner's buffer.
 __simd_vf__ inline void vf_add_block(__ubuf__ float* a, __ubuf__ float* b, uint32_t count)
 {
@@ -232,7 +309,7 @@ __simd_vf__ inline void vf_add_block(__ubuf__ float* a, __ubuf__ float* b, uint3
 __aicore__ inline void add_weight(__gm__ float* dst, __gm__ float* src, uint64_t count, uint32_t core_idx,
                                   uint32_t num_aic)
 {
-    constexpr uint32_t block = 8192;
+    constexpr uint32_t block = kDwBlock;
     kUbEmpty.notify(0);
     kUbEmpty.notify(1);
     uint32_t slot = 0;

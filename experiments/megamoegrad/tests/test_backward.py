@@ -219,14 +219,17 @@ def test_reject_overwritten_context_policy_and_aliasing():
         launch(out["dx"], **case.inputs)
 
 
-def test_timer_preserves_pipeline_results():
+@pytest.mark.parametrize("topk", [2, 8])
+def test_timer_preserves_pipeline_results(topk):
     # Correctness only. Make every output and input live through both launches.
-    args, cfg = parse_args(["--seq", "257", "--save-gmm1-output", "none"], 1)
+    args, cfg = parse_args(
+        ["--seq", "257", "--save-gmm1-output", "none", "--expert-per-rank", str(topk), "--topk", str(topk)], 1
+    )
     storage = torch.zeros(cfg.size, dtype=torch.uint8, device="npu")
     case = prepare_random(cfg, 0, storage, (storage.data_ptr(),), args)
     b = case.meta.buffer
     b.cores = 3
-    raw = allocate_timer(b, capacity=256)[0]
+    raw = allocate_timer(b, capacity=128 * topk)[0]
     normal, timed = case.outputs(False), case.outputs(False)
     for out, trace in ((normal, False), (timed, raw)):
         megamoe_backward(
@@ -234,11 +237,15 @@ def test_timer_preserves_pipeline_results():
         )
     for name in normal:
         assert torch.equal(normal[name].view(torch.uint8), timed[name].view(torch.uint8))
+    case.check(normal, False)
     events = decode(raw.cpu())
     assert {e.path for e in events} == {"pipeline"}
     assert {e.core for e in events if e.lane == "AIV0" and e.stage == "Metadata"} == set(range(b.cores))
     assert all(e.issue for e in events if e.lane == "AIC" and e.slot != -2)
-    assert all(e.issue for e in events if e.stage in {"PackX", "GatherDp", "Combine"})
+    assert all(e.issue for e in events if e.stage in {"PackX", "GatherDp"})
+    combine = [e for e in events if e.stage == "Combine"]
+    assert {(e.core, e.lane) for e in combine} == {(i, lane) for i in range(b.cores) for lane in ("AIV0", "AIV1")}
+    assert all(e.issue == (topk != 8) and e.x == int(topk == 8) for e in combine)
     assert not any(e.issue for e in events if e.stage in {"ActivationGrad", "PutDx", "GetPair"})
     assert {"DownDgrad", "Recompute", "GateUpDgrad", "DownWgrad", "GateUpWgrad"} <= {
         e.stage for e in events if e.lane == "AIC"

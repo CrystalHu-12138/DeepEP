@@ -82,11 +82,19 @@ __aicore__ inline void reduce(const KernelArgs& a, const Workspace& w, Timer& ti
     Expert shared(a, w, 2 * local);
     if (a.config.num_tokens) {
         timer.begin();
-        asc_vf_call<vf_combine>(cce::dim3(B), get_ptr<uint16_t>(w.dx.address(a.local_base())),
-                                get_ptr<float>(shared.blocks ? shared.panel(0).du : 0), shared.stride / sizeof(float),
-                                get_ptr<uint16_t>(a.dx), core, workers, a.config.num_tokens, a.config.hidden,
-                                a.config.num_topk);
-        timer.issue(timing::kCombine);
+        auto dx = get_ptr<uint16_t>(w.dx.address(a.local_base()));
+        auto initial = get_ptr<float>(shared.blocks ? shared.panel(0).du : 0);
+        auto out = get_ptr<uint16_t>(a.dx);
+        const uint64_t stride = shared.stride / sizeof(float);
+        const auto& c = a.config;
+        if (c.num_topk == 8 && c.hidden % 64 == 0) {
+            simd::combine8(dx, initial, stride, out, core, workers, c.num_tokens, c.hidden);
+            timer.end(timing::kCombine, timing::kGlobal, 1);
+        } else {
+            asc_vf_call<vf_combine>(cce::dim3(B), dx, initial, stride, out, core, workers, c.num_tokens, c.hidden,
+                                    c.num_topk);
+            timer.issue(timing::kCombine);
+        }
     }
     if (a.config.accumulate_weight_grad) {
         for (uint32_t j = 0; j <= local; ++j) {

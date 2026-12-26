@@ -60,6 +60,13 @@ class TimerTest(unittest.TestCase):
                 event = timer.Event(0, "pipeline", 0, lane, 1, stage, 0, 0, 0, 100, 150, True)
                 self.assertEqual(timer._track(event), 2 if stage == "ClearReturns" and lane == "AIV1" else track)
                 self.assertEqual(timer._family(event)[1], "issue")
+                if stage == "Combine":
+                    self.assertEqual(timer._family(event), ("AIV_COMBINE_ISSUE", "issue"))
+                    self.assertEqual(timer._details(event)["implementation"], "SIMT")
+                    simd = event._replace(x=1, issue=False)
+                    self.assertEqual(timer._details(simd)["implementation"], "SIMD")
+                    self.assertEqual(timer._family(simd), ("AIV_COMBINE", "completion"))
+                    self.assertEqual(timer._track(simd), track)
 
     def test_capture_order(self):
         log = []
@@ -233,7 +240,9 @@ class TimerTest(unittest.TestCase):
         self.assertEqual({int(value, 16): name for name, value in entries}, timer.NAMES)
         self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
-        self.assertEqual(set(re.findall(r"timing::k(\w+)", source)), set(timer.NAMES.values()) | {"SharedSlot"})
+        self.assertEqual(
+            set(re.findall(r"timing::k(\w+)", source)), set(timer.NAMES.values()) | {"SharedSlot", "Global"}
+        )
 
     def test_device_writer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -362,7 +371,8 @@ int main() {
         ids = {name: code for code, name in timer.NAMES.items()}
 
         def task(start, end, name, slot=-2, issue=False):
-            return start, end, (slot << 32) | ids[name] | (timer.ISSUE if issue else 0), (13 << 32) | 7
+            args = 1 if name == "Combine" else (13 << 32) | 7
+            return start, end, (slot << 32) | ids[name] | (timer.ISSUE if issue else 0), args
 
         raw[0, 2:] = [
             task(1500, 2000, "GateUpWgrad", 3, True),
@@ -380,7 +390,7 @@ int main() {
             task(1200, 1500, "PackDy", 4, True),
             task(2000, 3000, "ActivationGrad", 4),
             task(5000, 6000, "SyncReturns"),
-            task(7000, 8000, "Combine", issue=True),
+            task(7000, 8000, "Combine"),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(timer.export_trace(raw, tmp), 8.0)
@@ -397,7 +407,9 @@ int main() {
         self.assertEqual(spans["AIV_DISPATCH_BLOCK_0"]["args"]["rows"], 13)
         self.assertEqual(spans["AIV_GMM2_PROLOGUE_DY_ISSUE_0"]["cat"], "issue")
         self.assertEqual(spans["AIV_SWIGLU_GRAD_TILE_0"]["cat"], "completion")
-        self.assertEqual(spans["AIV_COMBINE_ISSUE_0"]["args"]["lane"], "AIV1")
+        self.assertEqual(spans["AIV_COMBINE_0"]["args"]["lane"], "AIV1")
+        self.assertEqual(spans["AIV_COMBINE_0"]["args"]["implementation"], "SIMD")
+        self.assertEqual(spans["AIV_COMBINE_0"]["cat"], "completion")
         raw[1, 4, 0] = 1110
         with self.assertRaisesRegex(ValueError, "bad timer event"):
             timer.decode(raw)

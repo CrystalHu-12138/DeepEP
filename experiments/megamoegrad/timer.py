@@ -259,7 +259,7 @@ def _details(e):
     args.update(x=e.x, y=e.y)
     if e.stage == "CastDx":
         args.update(m_block=e.x, shard=e.y)
-    elif e.stage in ("PackW1", "PackW2", "PackW1Transposed"):
+    elif e.stage in ("PackW1", "PackW2", "PackW1Transposed", "Combine"):
         args.update(implementation="SIMD" if e.x else "SIMT")
     elif e.stage in GEMMS or e.stage in SWIGLU:
         args.update(m_block=e.x, n_block=e.y)
