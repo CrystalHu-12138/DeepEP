@@ -257,7 +257,9 @@ def _details(e):
     if e.path == "waves":
         return dict(args, wave=e.index + 1, offset=e.x, joined_cycles=e.y)
     args.update(x=e.x, y=e.y)
-    if e.stage in GEMMS or e.stage in SWIGLU:
+    if e.stage == "CastDx":
+        args.update(m_block=e.x, shard=e.y)
+    elif e.stage in GEMMS or e.stage in SWIGLU:
         args.update(m_block=e.x, n_block=e.y)
     elif e.stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
         args.update(m_block=e.x, shard=e.y)

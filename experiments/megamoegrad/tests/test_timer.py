@@ -24,6 +24,16 @@ else:
 
 
 class TimerTest(unittest.TestCase):
+    def test_routed_pack_and_cast_shards(self):
+        for lane in ("AIV0", "AIV1"):
+            for stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
+                event = timer.Event(0, "pipeline", 0, lane, 1, stage, 0, 3, 7, 100, 150, True)
+                self.assertEqual(timer._track(event), 1 if lane == "AIV0" else 2)
+                self.assertEqual(timer._details(event)["shard"], 7)
+        for shard in range(4):
+            event = timer.Event(0, "pipeline", 0, "AIV1", 1, "CastDx", 0, 3, shard, 100, 150)
+            self.assertEqual(timer._details(event)["shard"], shard)
+
     def test_return_tasks_on_both_lanes(self):
         for lane, track in (("AIV0", 1), ("AIV1", 4)):
             for stage in ("ClearReturns", "GatherDp", "Combine", "AddDw1", "AddDw2", "ReduceDw1", "ReduceDw2"):

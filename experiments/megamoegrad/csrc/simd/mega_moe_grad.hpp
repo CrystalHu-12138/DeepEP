@@ -421,10 +421,10 @@ struct VectorQueue {
         if (!initialized) {
             if (e.dw2) u.split(e.blocks * e.j, e.workers);
             grad.split(e.blocks * e.j, e.workers);
-            inputs.split(e.blocks * kPackShards, e.workers);
+            if (e.shared) inputs.split(e.blocks * kPackShards, e.workers);
             if (!e.shared) {
                 dp.split(e.blocks, e.workers);
-                dx.split(e.blocks, e.workers);
+                dx.split(e.blocks * kDxShards, e.workers);
             }
             initialized = true;
         }
@@ -433,22 +433,30 @@ struct VectorQueue {
         for (uint32_t op = 0; op < 2; ++op) {
             auto& jobs = op ? dx : dp;
             for (uint32_t mask = jobs.bits; mask; mask &= mask - 1) {
-                uint32_t b = jobs.at(mask, e.workers);
+                const uint32_t task = jobs.at(mask, e.workers);
+                const uint32_t b = op ? task / kDxShards : task, shard = op ? task % kDxShards : 0;
                 if (op ? !complete(e.done(b) + 3 * e.j, e.q) : load(&e.block[b].z) != e.j) continue;
                 jobs.pop(mask);
                 asc_sync_data_barrier(DSB_DDR);
                 auto p = e.panel(b);
                 timer.begin();
                 if (op) {
-                    asc_vf_call<vf_cast_dx>(cce::dim3(B), get_ptr<float>(p.du), get_ptr<uint16_t>(p.pair), e.count(b),
-                                            e.h);
+                    const uint32_t start = e.count(b) * shard / kDxShards;
+                    const uint32_t end = e.count(b) * (shard + 1) / kDxShards;
+                    const uint64_t offset = uint64_t(start) * e.h;
+                    if (end > start)
+                        asc_vf_call<vf_cast_dx>(cce::dim3(B), get_ptr<float>(p.du) + offset,
+                                                get_ptr<uint16_t>(p.pair) + offset, end - start, e.h);
                 } else {
                     asc_vf_call<vf_reduce_dp>(cce::dim3(B), get_ptr<float>(p.partial), get_ptr<float>(p.dp), e.count(b),
                                               e.j);
                 }
                 flush();
-                timer.end(op ? timing::kCastDx : timing::kReduceDp, e.slot, b);
-                asc_store_dev(op ? &e.block[b].dx : &e.block[b].dp, 1u);
+                timer.end(op ? timing::kCastDx : timing::kReduceDp, e.slot, b, shard);
+                if (op)
+                    asc_atomic_add(&e.block[b].dx, 1u);
+                else
+                    asc_store_dev(&e.block[b].dp, 1u);
                 return true;
             }
         }

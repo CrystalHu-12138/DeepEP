@@ -2,6 +2,7 @@
 
 #include <ascend/sync.hpp>
 #include <scheduler/mega_moe_grad.hpp>
+#include <simd/mega_moe_grad.hpp>
 
 namespace deep_ep::mega_moe_grad::comm {
 
@@ -160,6 +161,7 @@ __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Exper
 // Each AIV0 keeps its own acknowledgements. A missing part does not
 // prevent other ready rows or slots from using this core's DMA banks.
 struct Returns {
+    Window inputs;
     Window jobs[4];
     bool initialized = false;
 
@@ -167,6 +169,7 @@ struct Returns {
     {
         if (!e.blocks) return true;
         if (!initialized) {
+            inputs.split(e.blocks * kPackShards, e.workers);
             jobs[kDp].init(e.blocks);
             jobs[kDx].init(e.blocks);
             if (e.replica) {
@@ -175,12 +178,22 @@ struct Returns {
             }
             initialized = true;
         }
-        return !(jobs[kDp].bits | jobs[kDx].bits | jobs[kDw1].bits | jobs[kDw2].bits);
+        return !(inputs.bits | jobs[kDp].bits | jobs[kDx].bits | jobs[kDw1].bits | jobs[kDw2].bits);
     }
 
     template <typename Timer>
     __aicore__ bool issue(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer)
     {
+        // Only AIV0 schedules routed input packs. Do not block individual
+        // workers on missing stripes: other return windows must make progress.
+        for (uint32_t mask = inputs.bits; mask; mask &= mask - 1) {
+            const uint32_t i = inputs.at(mask, e.workers), b = i / kPackShards;
+            if (load(&e.block[b].arrived) != e.workers) continue;
+            inputs.pop(mask);
+            asc_sync_data_barrier(DSB_DDR);
+            pack_input(a, w, e, b, i % kPackShards, timer);
+            return true;
+        }
         for (uint32_t part = 0; part < 4; ++part) {
             auto& job = jobs[part];
             for (uint32_t mask = job.bits; mask; mask &= mask - 1) {
@@ -190,7 +203,7 @@ struct Returns {
                     uint32_t cols = part == kDw2 ? e.q : 2 * e.j;
                     uint32_t first = part == kDw2 ? 0 : 2 * e.j * e.q;
                     if (!pipeline::complete(e.dw_done + first + i * cols, cols)) continue;
-                } else if (!load(part == kDp ? &e.block[i].dp : &e.block[i].dx))
+                } else if (part == kDp ? !load(&e.block[i].dp) : load(&e.block[i].dx) != kDxShards)
                     continue;
                 asc_sync_data_barrier(DSB_DDR);
                 timer.begin();

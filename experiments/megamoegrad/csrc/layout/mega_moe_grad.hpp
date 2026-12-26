@@ -154,6 +154,7 @@ constexpr uint32_t kGridGroups = 32;
 static_assert(kSlotsPerWindow * 2 + 1 <= 32);
 constexpr uint32_t J = I / B, Q = H / B, M2 = I / 128, M1 = H / 128;
 constexpr uint32_t kShared = 2 * L, kPackShards = 8;
+constexpr uint32_t kDxShards = 4;
 constexpr uint32_t kWeightTiles = M2 * Q + M1 * 2 * J;
 constexpr uint32_t kBalancedBlocks = 8, kSharedBlocks = 16;
 __host__ __aicore__ constexpr uint32_t tiles(uint32_t blocks)
