@@ -300,6 +300,51 @@ __simt_vf__ __aicore__ __launch_bounds__(256) void vf_cast_dx(__gm__ float* dx, 
     for (uint32_t i = threadIdx.x; i < rows * h; i += B) wire[i] = simd::round_bf16(dx[i]);
 }
 
+__simd_vf__ inline void vf_dx_block(__ubuf__ float* input, __ubuf__ bfloat16_t* output, uint32_t count)
+{
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    const auto low = asc_create_mask_b16(PAT_VL64);
+    for (uint32_t i = 0; i < count; i += 64) {
+        vector_float v;
+        vector_bfloat16_t bf;
+        vector_uint16_t packed;
+        asc_loadalign(v, input + i);
+        asc_float2bfloat16_rn(bf, v, all, ASC_POSITION_EVEN);
+        asc_pack_to_low(packed, reinterpret_cast<vector_uint32_t&>(bf));
+        asc_storealign(output + i, reinterpret_cast<vector_bfloat16_t&>(packed), low);
+    }
+}
+
+// AIV1 owns this UB during CastDx. Both slots drain before publishing the shard.
+__aicore__ inline void cast_dx(__gm__ float* dx, __gm__ uint16_t* wire, uint32_t rows, uint32_t h)
+{
+    if (h % 64) {
+        asc_vf_call<vf_cast_dx>(cce::dim3(B), dx, wire, rows, h);
+        return;
+    }
+    constexpr uint32_t chunk = 8192;
+    const uint32_t count = rows * h;
+    kUbEmpty.notify(0);
+    kUbEmpty.notify(1);
+    uint32_t slot = 0;
+    for (uint32_t i = 0; i < count; i += chunk, slot ^= 1) {
+        const uint32_t n = count - i < chunk ? count - i : chunk;
+        auto x = reinterpret_cast<__ubuf__ float*>(slot * chunk * 6);
+        auto y = reinterpret_cast<__ubuf__ bfloat16_t*>(x + chunk);
+        kUbEmpty.wait(slot);
+        asc_copy_gm2ub(x, dx + i, n * 4);
+        kInputFull.notify();
+        kInputFull.wait();
+        vf_dx_block(x, y, n);
+        kOutputFull.notify();
+        kOutputFull.wait();
+        asc_copy_ub2gm(reinterpret_cast<__gm__ bfloat16_t*>(wire + i), y, n * 2);
+        kUbEmpty.notify(slot);
+    }
+    kUbEmpty.wait(0);
+    kUbEmpty.wait(1);
+}
+
 __simt_vf__ __aicore__ __launch_bounds__(256) void vf_reduce_dp(__gm__ float* partial, __gm__ float* dp, uint32_t rows,
                                                                 uint32_t stripes)
 {
@@ -469,8 +514,8 @@ struct VectorQueue {
                     const uint32_t end = e.count(b) * (shard + 1) / kDxShards;
                     const uint64_t offset = uint64_t(start) * e.h;
                     if (end > start)
-                        asc_vf_call<vf_cast_dx>(cce::dim3(B), get_ptr<float>(p.du) + offset,
-                                                get_ptr<uint16_t>(p.pair) + offset, end - start, e.h);
+                        cast_dx(get_ptr<float>(p.du) + offset, get_ptr<uint16_t>(p.pair) + offset,
+                                end - start, e.h);
                 } else {
                     asc_vf_call<vf_reduce_dp>(cce::dim3(B), get_ptr<float>(p.partial), get_ptr<float>(p.dp), e.count(b),
                                               e.j);
