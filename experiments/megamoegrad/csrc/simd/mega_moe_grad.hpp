@@ -197,7 +197,11 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_clear_returns(__gm
                                                                             uint32_t core_idx, uint32_t num_aic)
 {
     uint64_t start = core_idx * kNumThreads + threadIdx.x;
-    for (uint64_t i = start; i < routes * h; i += num_aic * kNumThreads) dx[i] = 0;
+    // A7 and Combine use the first H BF16 values of a 4*H-byte slot.
+    // Clear exactly that range even for dropped routes. H is a multiple of 256.
+    for (uint64_t r = core_idx; r < routes; r += num_aic)
+        for (uint32_t col = threadIdx.x; col < h / 2; col += kNumThreads)
+            dx[r * h + col] = 0;
     for (uint64_t i = start; i < routes; i += num_aic * kNumThreads) dp[i * 8] = 0;
 }
 

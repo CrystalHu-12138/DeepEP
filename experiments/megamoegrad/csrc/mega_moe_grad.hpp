@@ -76,15 +76,15 @@ __simt_vf__ __aicore__ __launch_bounds__(256) void vf_combine(__gm__ uint16_t* d
 }
 
 template <typename Timer>
-__aicore__ inline void reduce(const KernelArgs& a, const Workspace& w, Timer& timer)
+__aicore__ inline void reduce(const KernelArgs& a, const Workspace& w, Timer& timer, uint32_t core, uint32_t workers)
 {
-    const uint32_t core = block_idx, local = a.config.num_local_experts;
+    const uint32_t local = a.config.num_local_experts;
     Expert shared(a, w, 2 * local);
     if (a.config.num_tokens) {
         timer.begin();
         asc_vf_call<vf_combine>(cce::dim3(B), get_ptr<uint16_t>(w.dx.address(a.local_base())),
                                 get_ptr<float>(shared.blocks ? shared.panel(0).du : 0), shared.stride / sizeof(float),
-                                get_ptr<uint16_t>(a.dx), core, a.config.num_aic, a.config.num_tokens, a.config.hidden,
+                                get_ptr<uint16_t>(a.dx), core, workers, a.config.num_tokens, a.config.hidden,
                                 a.config.num_topk);
         timer.issue(timing::kCombine);
     }
@@ -96,13 +96,13 @@ __aicore__ inline void reduce(const KernelArgs& a, const Workspace& w, Timer& ti
             if (e.dw1) {
                 timer.begin();
                 simd::add_weight(e.shared ? get_ptr<float>(a.shared_dw1) : get_ptr<float>(a.dw1) + 2 * j * n, e.dw1,
-                                 2 * n, core, e.workers);
+                                 2 * n, core, workers);
                 timer.issue(timing::kAddDw1, e.trace_slot());
             }
             if (e.dw2) {
                 timer.begin();
                 simd::add_weight(e.shared ? get_ptr<float>(a.shared_dw2) : get_ptr<float>(a.dw2) + j * n, e.dw2, n,
-                                 core, e.workers);
+                                 core, workers);
                 timer.issue(timing::kAddDw2, e.trace_slot());
             }
         }
@@ -118,13 +118,16 @@ __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace&
 {
     const auto& config = workspace.config;
     const auto base = args.local_base();
-    const uint32_t core_idx = block_idx;
+    // All return DMAs have retired at SyncReturns. Use both AIV lanes,
+    // preserving one writer per FP32 stripe through every partial sum.
+    const uint32_t core_idx = block_idx * 2 + asc_get_sub_block_id();
+    const uint32_t workers = 2 * config.num_aic;
     timer.begin();
     asc_vf_call<simd::vf_gather_prob_grad>(cce::dim3(simd::kNumThreads), workspace.dp.get_ptr(base),
                                            get_ptr<float>(args.dp), uint64_t(config.num_tokens) * config.num_topk,
-                                           core_idx, config.num_aic);
+                                           core_idx, workers);
     timer.issue(timing::kGatherDp);
-    pipeline::reduce(args, workspace, timer);
+    pipeline::reduce(args, workspace, timer, core_idx, workers);
     const uint32_t count = workspace.num_contributors.load(base);
     const uint64_t n = workspace.weight_elements;
     // Each core owns the same FP32 stripes throughout the reduction.
@@ -133,10 +136,10 @@ __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace&
         const uint32_t home = workspace.home_expert.load(base, idx);
         auto grad = workspace.dw.get_ptr(base, idx);
         timer.begin();
-        simd::add_weight(get_ptr<float>(args.dw1) + home * 2 * n, grad, 2 * n, core_idx, config.num_aic);
+        simd::add_weight(get_ptr<float>(args.dw1) + home * 2 * n, grad, 2 * n, core_idx, workers);
         timer.issue(timing::kReduceDw1, home, idx);
         timer.begin();
-        simd::add_weight(get_ptr<float>(args.dw2) + home * n, grad + 2 * n, n, core_idx, config.num_aic);
+        simd::add_weight(get_ptr<float>(args.dw2) + home * n, grad + 2 * n, n, core_idx, workers);
         timer.issue(timing::kReduceDw2, home, idx);
     }
 }

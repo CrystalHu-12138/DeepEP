@@ -139,12 +139,12 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, const Workspace& w
                                              config.num_ranks, core_idx, config.num_aic,
                                              get_ptr<uint32_t>(args.scratch), config.num_max_tokens_per_rank);
             timer.issue(timing::kFindRuns);
-            timer.begin();
-            asc_vf_call<simd::vf_clear_returns>(
-                cce::dim3(simd::kNumThreads), workspace.dx.get_ptr(base), workspace.dp.get_ptr(base),
-                uint64_t(config.num_tokens) * config.num_topk, config.hidden, core_idx, config.num_aic);
-            timer.issue(timing::kClearReturns);
         }
+        timer.begin();
+        asc_vf_call<simd::vf_clear_returns>(
+            cce::dim3(simd::kNumThreads), workspace.dx.get_ptr(base), workspace.dp.get_ptr(base),
+            uint64_t(config.num_tokens) * config.num_topk, config.hidden, 2 * core_idx + asc_get_sub_block_id(), 2 * config.num_aic);
+        timer.issue(timing::kClearReturns);
     }
     if (!sync_peers(args, workspace, timer, timing::kSyncRoutes)) return false;
     if ASC_IS_AIV {

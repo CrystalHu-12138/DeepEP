@@ -24,6 +24,13 @@ else:
 
 
 class TimerTest(unittest.TestCase):
+    def test_return_tasks_on_both_lanes(self):
+        for lane, track in (("AIV0", 1), ("AIV1", 4)):
+            for stage in ("ClearReturns", "GatherDp", "Combine", "AddDw1", "AddDw2", "ReduceDw1", "ReduceDw2"):
+                event = timer.Event(0, "pipeline", 0, lane, 1, stage, 0, 0, 0, 100, 150, True)
+                self.assertEqual(timer._track(event), 2 if stage == "ClearReturns" and lane == "AIV1" else track)
+                self.assertEqual(timer._family(event)[1], "issue")
+
     def test_capture_order(self):
         log = []
         dist = SimpleNamespace(

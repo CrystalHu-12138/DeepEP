@@ -69,7 +69,8 @@ NAMES = {
 }
 
 # Preserve the physical AIV assignment. In backward AIV0 transfers payloads
-# and AIV1 prepares inputs, runs SwiGLU and reduces the returned gradients.
+# and AIV1 prepares inputs and runs SwiGLU. Both lanes clear the return
+# slots and reduce disjoint stripes after the communication pipeline drains.
 GEMMS = {
     "DownDgrad": "GMM2_DGRAD",
     "DownWgrad": "GMM2_WGRAD",
