@@ -1,12 +1,13 @@
 # MegaMoEGrad 反向调度流水
 
-目标是缩短输入可读到最后一个计算 rank 收齐分发数据的时间。**反向直接复用同一微批次正向保存的 metadata**。原图的 A1、A2 合并为一次 A12 任务。以下用 S 表示原 token 所在的源 rank，E 表示专家计算 rank，W 表示权重持有 rank。
+目标是缩短输入可读到最后一个计算 rank 收齐分发数据的时间。**反向直接复用同一微批次正向保存的 metadata**。以下用 S 表示原 token 所在的源 rank，E 表示专家计算 rank，W 表示权重持有 rank。W22 对应原图 A3 的 W2 分片，W11 对应 A4 的 W1 分片。
 
 | 任务 | 访存方式 | 发起方和操作 | 数据流向 |
 | --- | --- | --- | --- |
 | A12 Dispatch(X, dO) | **读远端 GET** | E 从 S 的 GM 读取同一块的 D、XH 和两组 scale | S → E |
 | A7 Combine(dX) | **写远端 PUT** | E 将每条有效路由的 dX 分块写到 S 的独立归并槽 | E → S |
-| A3、A4 权重传输 | **写远端 PUT** | W 将 W2、W1 分块和相应 scale 写入 E 的权重槽 | W → E |
+| A34 权重下发（A3 + A4） | **写远端 PUT** | W 合并传输 W22、W11 及各自的 scale，写入 E 的权重槽 | W → E |
+| A68 权重梯度回传（A6 + A8） | **写远端 PUT** | E 合并回传 dW22、dW11，W 分别归约两组梯度 | E → W |
 
 GET 和 PUT 表示数据访问方向。就绪通知、读完确认和额度返还走独立的控制通路。同 rank 的分支直接使用本地数据并发布相同的就绪事件。
 
@@ -19,9 +20,9 @@ GET 和 PUT 表示数据访问方向。就绪通知、读完确认和额度返�
 | 任务 | 直接复用的正向信息 | 反向用途 |
 | --- | --- | --- |
 | A12 合并分发 | 各 rank 的收发范围、有效行数、源端排列和专家内行号 | S 上的 F1、F2 按同一排列写入本地 GM，E 按原行号读取并落位，与已保存的 O1、P 对齐。空范围直接跳过 |
-| A3、A4 权重远端写 | 专家归属、计算 rank 及分片映射 | 权重持有端按原分配写 W2、W1 |
+| A34 权重下发 | 专家归属、计算 rank 及分片映射 | W 按原分配为 W22、W11 生成一个下发任务 |
 | A5、A7 回传 | 专家行到源 rank、原 token、TopK 槽的逆映射和有效路由 | dP 写回原 TopK 槽，dX 按原 token 汇合有效贡献 |
-| A6、A8 回传归约 | 专家分片与权重持有端的对应关系 | dW2、dW1 沿原分配关系回传至归约所有者 |
+| A68 权重梯度回传 | 同一专家分片与权重持有端的对应关系 | E 沿 A34 的反方向将 dW22、dW11 合并回传至 W |
 
 复用的是逻辑行号和映射。反向用本次缓冲区基址和布局定位数据，独立维护就绪位、完成计数、槽代次和可写额度。正向的完成标记不能当作反向数据已就绪的依据。
 
@@ -48,7 +49,7 @@ GET 和 PUT 表示数据访问方向。就绪通知、读完确认和额度返�
 
 | 核组 | AIV0 | AIV1 | AIC |
 | --- | --- | --- | --- |
-| 通信组 | 按源 rank 选择 A12 GET，按目标 rank 选择 A7 和权重 PUT，在独立请求窗口内提交 | 推进读写完成、发布就绪事件、返回读完确认和写额度。空闲时帮忙补缺的量化块 | 承担能直接写 GM 的独立 tile，如一个 dW 累加块。只在输入与输出空间已具备时启动 |
+| 通信组 | 按源 rank 选择 A12 GET，按目标 rank 选择 A7、A34、A68 PUT，在独立请求窗口内提交 | 推进读写完成、发布就绪事件、返回读完确认和写额度。空闲时帮忙补缺的量化块 | 承担能直接写 GM 的独立 tile，如一个 dW 累加块。只在输入与输出空间已具备时启动 |
 | 计算组 | 启动期优先 F1，稳态处理本半块的 F5、P1 等 | 启动期优先 F2，稳态处理另半块的 F5、P1 等 | 优先能产生下一批回传数据的 C3、C5，交错执行 C4、C6 和共享专家 |
 
 通信组不接要求两路 AIV 立即消费 UB 的长任务，也不借出预留的收发缓冲和事件。若只有一个 1C2V 组，AIV0 负责推进，AIV1 切小块交替做接收与 F1/F2，AIC 先走 GM 输出。双 AIV 都有空槽并且消费时间有界时再启用双 UB。
@@ -57,16 +58,21 @@ GET 和 PUT 表示数据访问方向。就绪通知、读完确认和额度返�
 
 ## 3. 关键流水与就绪条件
 
-### A3、A4 由权重持有端发起远端写
+### A34 合并下发 W22、W11，A68 合并回传 dW22、dW11
 
-权重持有端直接读取本微批次正向保存的专家分配表，按原计算 rank 和分片选择反向 GM 窗口。计算端只需按槽代次返还可写额度。核间负载均衡可以调整本 rank 内的执行核和顺序，保持跨 rank 的专家分配及行映射不变。
+按正向映射中的同一对 W、E 和同一专家，将两组权重组织在同一个传输窗口。每个窗口只分配 **一个 A34 描述符和一个 A68 描述符**。两个方向各自占一个队列位，互不等待。跨不同对端的分片分别进入对应窗口。
 
-| 任务 | 权重持有端 | 计算端 |
+| 合并任务 | 22 段 | 11 段 |
 | --- | --- | --- |
-| A3 写 W2 | 优先写首批活跃专家的 W2 分块和对应 scale，可与 F1、F2 并行 | `W2_ready` 与 A12 的 D 对应分块都可读时，启动 C3 |
-| A4 写 W1 | 按同一批专家的计算顺序提前写 W1 分块和对应 scale，避免等到 F5 结束才提交 | `W1_ready` 与 F5 的 ZH 对应分块都可读时，启动 C5 |
+| A34，W → E | W22 和 scale 在 E 可读后发布 `W22_ready`，配合 D 启动 C3 | W11 和 scale 在 E 可读后发布 `W11_ready`，配合 ZH 启动 C5 |
+| A68，E → W | C4 完成本地 K 归约后提交 dW22 段，W 按贡献者归约到 dW22 | C6 完成本地 K 归约后提交 dW11 段，W 按贡献者归约到 dW11 |
 
-用 `(epoch, owner, dst, expert, W1/W2, tile, slot_gen)` 标识一次写入。同一权重块在目标槽驻留期间只写一次，供多个 token 块复用。权重就在计算 rank 时，直接发布本地就绪事件。A3、A4 与 A12 独立提交，任一方先到都只更新对应的就绪位。
+**窗口与提交。** 描述符键为 `(epoch, W, E, expert, window, direction)`。窗口内两段各自记录分片范围、源和目标偏移、有效字节数、槽代次与完成状态。两组矩阵形状可以不同，无需按相同 tile 编号一一配对。尾窗缺失的段不计入预期集合。
+
+- 两段都就绪且有写额度时，一次仲裁、一次批量提交。源和目标均连续时可合为一次 PUT，否则按段描述地址，避免为拼包复制整份权重。
+- 只有一段可发时，沿用同一描述符先提交该段。另一段就绪后更新原队列位，不新建任务，也不重发已提交的段。每段可独立提交、完成和归还额度。
+- A34 优先保障首批 W22，尽早启动 C3。W11 可与 C3、F5 重叠传输。C4 完成的 dW22 经 FIX 搬到 GM 后即可释放 dW 累加槽供 C6 使用，A68 可同时回传 dW22。两组梯度各自保留 FP32 结果，互不相加。
+- 一次物理 PUT 只在整次写入可见后通知相应各段。若合并会推迟首个 C3，优先独立提交首块 W22。整个描述符在全部有效段完成后回收，单段消费者不等整个窗口完成。
 
 ### A7 Combine 由 E 发起远端写
 
@@ -81,12 +87,12 @@ GET 和 PUT 表示数据访问方向。就绪通知、读完确认和额度返�
 | 数据就绪 | 立即可调度的任务 | 后继 |
 | --- | --- | --- |
 | S 上的 dO、X | F1 与 F2 各自在输入可读时启动 | F1 + F2 → 发布 pair_ready → E 提交 A12 GET。F1 → 共享 C1d |
-| A12 GET 完成且 D、XH 在 E 落位 | F3、F4 按量化分组的行就绪启动，生成沿 token 轴量化的 DS、XS | F3、F4 不等 A3、A4 |
-| A12 的 D 与 A3 的 W2 对应分块可读 | C3 计算 dU | C3 不等 F3、F4 或 A4 |
+| A12 GET 完成且 D、XH 在 E 落位 | F3、F4 按量化分组的行就绪启动，生成沿 token 轴量化的 DS、XS | F3、F4 不等 A34 |
+| A12 的 D 与 A34 的 W22 对应分块可读 | C3 计算 dU | C3 不等 F3、F4 或 W11 |
 | 已保存的 O1、P | V1 重算激活 A，U1 计算加权激活并生成 US | V1 只依赖 O1。U1 等 A 和 P。C4 等 US 和 DS，可先于 C3 完成 |
 | 对应 dU 区间可读 | F5 读 dU、P、O1 做激活反向并生成 ZH、ZS。P1 读 dU、A 做 dP 局部点积 | F5 与 P1 共用 dU，各自完成后释放读引用。P1 的所需维度归约完成即可 A5 回传 dP |
-| F5 的 ZH 与 A4 的 W1 对应分块可读 | C5 计算路由专家 dX | dX 分块输出可见后，E 发起 A7 PUT，S 按有效路由合并 |
-| US、DS 或 ZS、XS 的归约片可读 | C4 累加 dW2，C6 累加 dW1 | 每个权重 tile 的本地有效行都归约完后，分别执行 A6、A8 回传归约。只发一次最终局部结果 |
+| F5 的 ZH 与 A34 的 W11 对应分块可读 | C5 计算路由专家 dX | dX 分块输出可见后，E 发起 A7 PUT，S 按有效路由合并 |
+| US、DS 或 ZS、XS 的归约片可读 | C4 累加 dW22，C6 累加 dW11 | 每块本地归约完成并写入可供通信读取的 GM 后，置位同一个 A68 任务的对应段。每个局部结果只回传一次 |
 | 本地共享分支可运行 | C1d → F6 → C2d，S0 + S1 → C1w，S2 + F6 → C2w | C2d 与同一 token 的 A7 全部有效贡献到齐才做 V4。共享分支无需等待 A12 |
 
 在图示布局下，dX 用 64×256×128，dW 用 128×256×128，顺序为 M×N×K。**token 是 dX 的 M、dW 的 K**。同一块接收数据分别更新两套就绪掩码。尾块依据已知的有效行数补零，不能等待不存在的 token。dW 的单个驻留槽一次只容纳一个 C4 或 C6 输出 tile，优先完成已驻留的归约，避免把两个半成品相互覆盖。
@@ -99,8 +105,8 @@ F5 和 P1 没有先后依赖。C3 通过双 UB 按 M 切分时，两路 AIV 各�
 
 | 事件 | E 的调度动作 | 可并行推进的工作 |
 | --- | --- | --- |
-| S2、S3 先发布 B、C | 分别向 S2、S3 提交 GET，跳过尚未就绪的 A | W 可同时向 E 写首批 W2 |
-| C 先读完 | 归还读请求槽，向 S3 确认读完，按行落位 | 若 W2 已到，启动 C3。否则先执行 F3、F4 |
+| S2、S3 先发布 B、C | 分别向 S2、S3 提交 GET，跳过尚未就绪的 A | W 可同时推进 A34，优先写首批 W22 |
+| C 先读完 | 归还读请求槽，向 S3 确认读完，按行落位 | 若 W22 已到，启动 C3。否则先执行 F3、F4 |
 | S1 发布 A，S2 的写额度仍未归还 | 用空出的读请求槽向 S1 提交 GET | 暂缓写往 S2 旧槽的 A7，其他有额度的 PUT 继续 |
 | B、A 陆续落位 | 分别发布本地输入就绪事件，按对应数据启动计算 | S2 的旧槽归还后，立即恢复该 A7 PUT |
 
@@ -108,12 +114,12 @@ S2 的 Combine 写额度不参与从 S2 读取 B 的判断。反过来，即便�
 
 ## 4. 通信推进规则
 
-每核维护独立就绪位图。E 按**源 rank** 仲裁 A12 GET，E 和 W 分别按**目标 rank** 仲裁 A7 与 A3、A4 PUT。每个任务只有一个提交者。多个核分担同一对端时，按块号或槽区间划分所有权。
+每核维护独立就绪位图。E 按**源 rank** 仲裁 A12 GET，按**目标 rank** 仲裁 A7 和 A68 PUT。W 按目标 E 仲裁 A34 PUT。每个合并描述符只有一个提交者。多个核分担同一对端时按窗口划分所有权，两段就绪事件投递给同一队列所有者。
 
 1. 每轮先处理一小批完成通知和额度返还，再选择新的读写任务。为控制通知保留独立空间，避免数据窗口占满后无法推进。
-2. A12 的可执行条件为源块已发布、本地有落点、GET 窗口有余量。A7 和权重 PUT 的可执行条件为本地输出已可读、目标槽有写额度、PUT 窗口有余量。一个对端受限时保留其就绪位，转向其他对端或另一类操作。
-3. 读写请求分别预留容量。A7 和权重写也分别保留最低服务份额。共享链路按字节轮转，未用份额可借出。A12 尚在量化时可先写首块 W2。读请求开始积压时，限制连续权重写的字节数，在分块边界重新仲裁。
-4. 对可读源优先选择能补齐计算 tile 的块，再按剩余字节和有效速率估算拖尾，平局错位轮转。对可写目标优先服务能释放积压输出的 A7 和即将断供的 W2、W1。A5、A6、A8 仍按各自依赖独立推进，大块 dW 拆段并按等待年龄获得服务。
+2. A12 的可执行条件为源块已发布、本地有落点、GET 窗口有余量。A7、A34、A68 的 PUT 要求本地数据已可读、目标槽有写额度、PUT 窗口有余量。A34、A68 逐段检查，任一段可发即可选中合并任务。
+3. 读写请求分别预留容量。A7、A34、A68 各保留最低服务份额。共享链路按实际提交的字节轮转，未用份额可借出。A12 尚在量化时可先写首块 W22。读请求开始积压时，限制连续权重写的字节数，在分块边界重新仲裁。
+4. 对可读源优先选择能补齐计算 tile 的块，再按剩余字节和有效速率估算拖尾，平局错位轮转。对可写目标优先服务能释放积压输出的 A7 和即将断供的 W22、W11。A5 独立推进，A68 按等待年龄提升优先级，避免大块梯度堆到末尾。
 5. S 限制单个 E 占用的已发布槽数量，防止慢读者挤占其他 E 的准备空间。只差一个量化输入的块优先补齐，通信核不在单一事件上自旋。
 
 以下是调度语义伪代码。事件均校验微批次、块号及槽代次并去重。GET 和 PUT 的完成语义需由通信后端实现。
@@ -137,10 +143,23 @@ on_all_get_segments_complete(S, E, chunk, version):
     acknowledge read_done to S once the source is no longer accessed
     publish local input rows after placement on E
 
-on_local_weight_ready(W, tile, version):
-    for E in meta[version.epoch].compute_ranks(tile.expert, tile.shard):
-        if W == E: publish local weight readiness
-        else: enqueue one A3 or A4 PUT on W targeting E
+on_weight_segment_ready(W, E, expert, window, part, version):
+    if W == E: publish local weight readiness for part
+    else: mark_ready_once(A34[version.epoch, W, E, expert, window], part)
+
+on_reduced_gradient_visible_in_gm(E, W, expert, window, part, version):
+    if W == E: contribute locally to the reduction for part
+    else: mark_ready_once(A68[version.epoch, W, E, expert, window], part)
+
+eligible_parts(task):
+    return task.expected & task.ready & task.write_credit & ~(task.inflight | task.done)
+
+on_batch_completion(task, completed, version):
+    validate descriptor key and slot generation for each completed part
+    finished = completed & task.inflight
+    task.inflight &= ~finished
+    task.done |= finished
+    if task.done == task.expected: retire the descriptor
 
 on_dx_output_ready(E, route, h_tile, version):
     S, slot = meta[version.epoch].inverse_route(route)
@@ -148,18 +167,24 @@ on_dx_output_ready(E, route, h_tile, version):
     else: enqueue A7 PUT on E targeting S at (slot, h_tile)
 
 on_ordered_put_notification(task, version):
-    if task is A3 or A4: publish W2_ready or W1_ready on E
+    for each newly visible part in this notification:
+        if task is A34: publish W22_ready or W11_ready for that part on E
+        if task is A68: reduce that part once on W for this contributing E
     if task is A7: mark this contribution ready on S and reduce when complete
 
 progress_step():
     retire_completions_and_return_credits(bounded_batch)
     for each submission opportunity within this turn:
         reads  = get_ready & local_space & free_get_window
-        writes = put_ready & remote_write_credit & free_put_window
-        other  = eligible_A5_A6_A8()
+        writes = eligible_A7_and_nonempty_A34_A68(eligible_parts, free_put_window)
+        other  = eligible_A5()
         if empty(reads, writes, other): break
         task = choose_class_then_peer_then_chunk(reads, writes, other)
-        if try_post(task): move task from ready to inflight
+        if task is A34 or A68:
+            accepted = try_post_batch(task, eligible_parts(task))
+            move only accepted parts to inflight and release unused reservations
+            mask rejected parts for this turn and keep the same descriptor
+        else if try_post(task): move task from ready to inflight
         else: restore reservation and mask only the blocked resource for this turn
 ```
 
@@ -170,10 +195,11 @@ progress_step():
 - **A12 源槽**由 S 本地写入并发布。收到本代全部预期读者的 `read_done` 且本地读者也已释放后才允许覆写。若每个 E 独占一个源槽，只需该 E 的确认。重复确认不重复减计数。
 - **A12 本地落点**由 E 在 GET 前预留。若先读入短环，转存结束后才复用短环。若直接读入专家输入区，保留至 C3、F3、F4 等实际读者完成。S 的源槽释放无需等待这些计算。
 - **A7 归并槽**由 S 授信。E 在本地传输完成后可回收发送缓冲，S 收到有序完成通知并读完该贡献后才归还下一代写额度。每个有效路由槽只计入一次。
-- **权重槽**由 E 单独授信。W 写入权重和 scale 后，保证二者在 E 可见才发布就绪通知。E 完成对本代 GM 权重槽的最后一次读取后，才允许 W 覆写。W 的本地发送完成不能授权覆写远端槽。
+- **A34 权重槽**由 E 按段授信。W 写入对应权重及 scale 后，二者在 E 均可见才发布该段就绪通知。E 对本代权重槽的最后一次读取完成后才允许 W 覆写。
+- **A68 梯度槽**由 W 按贡献者 E 和段分别授信。不同 E 写入独立槽，W 按 `(epoch, expert, part, tile, E, slot_gen)` 去重，将贡献累加到该段的 FP32 结果后返还额度。各段按正向分片映射确定预期贡献者，独立结束归约。
 - **防止互等**为可完成的计算窗口预留输入、所需权重和输出空间。A12 读完确认不等 A7 回传，A7 的写额度不依赖其他 A12 读完。控制消息不能与数据争用最后一个请求槽。
 - **核内与跨核**UnitFlag 负责最后一次 MMAD 和 FIXPIPE 的 L0C 读写配对。FIX 写 UB 完成后分别通知两路 AIV，分别确认最后一个消费者读完再复用对应槽。跨 rank 读写完成只认传输协议规定的可见性与代次。
-- **结束**根据正向 metadata 确定预期集合。A12 按 E 上已落位的有效行统计，A7 按每个 token 和 H 分块的有效贡献统计，A5 按路由槽写回，A6、A8 按权重 tile 的贡献者集合归约。
+- **结束**根据正向 metadata 确定预期集合。A12 按 E 上已落位的有效行统计，A7 按每个 token 和 H 分块的有效贡献统计，A5 按路由槽写回。A34、A68 在所有有效段的传输完成确认到达后回收各自的描述符。A68 的发送完成不代表 W 已收齐其他 E 的梯度。
 
 ## 6. 如何定量调优
 
@@ -181,6 +207,9 @@ progress_step():
 
 - GET 分别记录量化配齐、通知到达、等待读请求槽、读取和本地落位耗时。另记 S 等待读完确认的时间，判断是否需要增加源槽。
 - PUT 分别记录等待写额度、提交到远端可见、远端消费到归还额度的时间。单独统计已有合格请求却没有提交的空闲时间。
+- 对 A34、A68 分别统计描述符数、实际 PUT 次数、两段合并提交比例，以及首块 W22 可读和最后一个 dW 归约完成的时间。
 - 用各方向实测有效带宽乘以相应的 P95 窗口占用时间，估算 GET 和 PUT 各自所需的在途字节数。共享链路按并发读写时的实际带宽调参。
 
 用正向保存的 metadata 回放均衡、热点源、热点目标、单侧量化晚到、零 token 专家、尾块和乱序完成。验证两个微批次交错时映射不串用，延迟某个源的发布不阻塞其他 GET，耗尽某个目标的写额度不阻塞 GET，乱序或重复通知不导致早释放和重复累加。检查每个块只提交一次，全部槽最终归还，反向没有新增计数交换或路由表传输。
+
+针对 A34、A68，覆盖两段同时就绪、任一段晚到、单段无额度、尾窗仅一段、批量提交部分成功和多 E 乱序回传。检查每个窗口每个方向只有一个描述符，已接受的段不重发，dW22、dW11 分别与独立归约结果一致。
