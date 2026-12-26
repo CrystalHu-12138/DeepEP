@@ -1,0 +1,546 @@
+"""Offline MegaMoEGrad trace reader. No device reads or PyTorch dependency."""
+
+import argparse
+import csv
+import json
+import math
+import re
+from collections import defaultdict
+from pathlib import Path
+from statistics import mean, median, pstdev, quantiles
+from typing import NamedTuple
+
+
+PROTOCOL = 0x4D470002
+ISSUE = 1 << 31
+CAPTURE_STEPS = 30
+DISCARD_STEPS = 5
+CYCLES_PER_US = 1000  # Ascend 950 DT system counter, independent of the Cube clock.
+LANES = ("AIC", "AIV0", "AIV1")
+TRACKS = ("AIC_0", "AIV_0", "AIV_1_Dispatch", "AIV_1_SwiGLU", "AIV_1_Combine")
+NAMES = {
+    0x1: "GetPair",
+    0x4: "PutDp",
+    0x8: "PutDx",
+    0x20: "PackW2",
+    0x40: "PackDy",
+    0x80: "PackDyTokens",
+    0x100: "PackXTokens",
+    0x200: "PackX",
+    0x400: "PackW1Transposed",
+    0x800: "ActivationGrad",
+    0x1000: "PackZ",
+    0x2000: "PackW1",
+    0x4000: "PackUTokens",
+    0x8000: "PackZTokens",
+    0x10000: "AddDw1",
+    0x20000: "AddDw2",
+    0x40000: "DownDgrad",
+    0x80000: "Recompute",
+    0x100000: "GateUpDgrad",
+    0x200000: "DownWgrad",
+    0x400000: "GateUpWgrad",
+    0x10001: "FindRuns",
+    0x10002: "ClearReturns",
+    0x10003: "BindRows",
+    0x10004: "ClearQueues",
+    0x10005: "BindPlan",
+    0x10006: "ZeroEmpty",
+    0x10007: "MakePair",
+    0x10008: "GatherDp",
+    0x10009: "Combine",
+    0x1000A: "ReduceDw1",
+    0x1000B: "ReduceDw2",
+    0x1000C: "Activation",
+    0x1000D: "ReduceDp",
+    0x1000E: "CastDx",
+    0x10010: "SendW2",
+    0x10011: "SendW1",
+    0x10012: "PutDw2",
+    0x10013: "PutDw1",
+    0x10014: "ExchangeLengths",
+    0x10015: "ExchangeStatus",
+    0x10016: "SyncRoutes",
+    0x10017: "SyncPlan",
+    0x10018: "SyncReturns",
+    0x10019: "SyncRetire",
+    0x1001A: "InitMetadata",
+    0x1001B: "Metadata",
+}
+
+# Preserve the physical AIV assignment. In backward AIV0 transfers payloads
+# and AIV1 prepares inputs, runs SwiGLU and reduces the returned gradients.
+GEMMS = {
+    "DownDgrad": "GMM2_DGRAD",
+    "DownWgrad": "GMM2_WGRAD",
+    "GateUpDgrad": "GMM1_DGRAD",
+    "GateUpWgrad": "GMM1_WGRAD",
+    "Recompute": "GMM1_RECOMPUTE",
+}
+PROLOGUE = {
+    "MakePair": "DISPATCH_MAKE_PAIR",
+    "PackDy": "GMM2_PROLOGUE_DY",
+    "PackDyTokens": "GMM2_PROLOGUE_DY_TOKENS",
+    "PackW2": "GMM2_PROLOGUE_W2",
+    "PackX": "GMM1_PROLOGUE_X",
+    "PackXTokens": "GMM1_PROLOGUE_X_TOKENS",
+    "PackW1": "GMM1_PROLOGUE_W1",
+    "PackW1Transposed": "GMM1_PROLOGUE_W1_TRANSPOSED",
+}
+SWIGLU = {
+    "Activation": "SWIGLU_TILE",
+    "ActivationGrad": "SWIGLU_GRAD_TILE",
+    "PackUTokens": "SWIGLU_PACK_U_TOKENS",
+    "PackZ": "SWIGLU_PACK_Z",
+    "PackZTokens": "SWIGLU_PACK_Z_TOKENS",
+}
+COMBINE = {
+    "ReduceDp": "COMBINE_REDUCE_DP",
+    "CastDx": "COMBINE_CAST_DX",
+    "GatherDp": "COMBINE_GATHER_DP",
+    "Combine": "COMBINE",
+    "AddDw1": "COMBINE_ADD_DW1",
+    "AddDw2": "COMBINE_ADD_DW2",
+    "ReduceDw1": "COMBINE_REDUCE_DW1",
+    "ReduceDw2": "COMBINE_REDUCE_DW2",
+}
+TRANSFERS = {
+    "GetPair": "DISPATCH_BLOCK",
+    "SendW1": "DISPATCH_SEND_W1",
+    "SendW2": "DISPATCH_SEND_W2",
+    "PutDp": "COMBINE_PUT_DP",
+    "PutDx": "COMBINE_PUT_DX",
+    "PutDw1": "COMBINE_PUT_DW1",
+    "PutDw2": "COMBINE_PUT_DW2",
+    "PrefetchPair": "DISPATCH_PREFETCH_PAIR",
+    "PutWeightGrad": "COMBINE_PUT_WEIGHT_GRAD",
+}
+SYNC = {
+    "SyncRoutes": "ROUTES_SYNC",
+    "SyncPlan": "PLAN_SYNC",
+    "SyncReturns": "RETURNS_SYNC",
+    "SyncRetire": "RETIRE_SYNC",
+}
+METADATA = {
+    "Metadata": "METADATA",
+    "InitMetadata": "METADATA_INIT",
+    "FindRuns": "METADATA_FIND_RUNS",
+    "BindRows": "METADATA_BIND_ROWS",
+    "BindPlan": "METADATA_BIND_PLAN",
+    "ExchangeLengths": "METADATA_EXCHANGE_LENGTHS",
+    "ExchangeStatus": "METADATA_EXCHANGE_STATUS",
+    "ClearQueues": "METADATA_CLEAR_QUEUES",
+    "ClearReturns": "METADATA_CLEAR_RETURNS",
+    "ZeroEmpty": "METADATA_ZERO_EMPTY",
+}
+DYNAMIC = GEMMS | PROLOGUE | SWIGLU | COMBINE | TRANSFERS
+FAMILIES = DYNAMIC | SYNC | METADATA
+
+
+class Event(NamedTuple):
+    rank: int
+    path: str
+    core: int
+    lane: str
+    index: int
+    stage: str
+    slot: int
+    x: int
+    y: int
+    start_cycle: int
+    end_cycle: int
+    issue: bool = False
+
+    @property
+    def duration_us(self):
+        return (self.end_cycle - self.start_cycle) / CYCLES_PER_US
+
+
+def decode(raw):
+    """Decode one complete [3 * cores, capacity + 2, 4] CPU snapshot."""
+    if hasattr(raw, "device") and str(raw.device) != "cpu":
+        raise ValueError("decode requires an offline CPU snapshot")
+    if hasattr(raw, "numpy"):
+        raw = raw.numpy()
+    view = memoryview(raw)
+    if (
+        view.ndim != 3
+        or view.itemsize != 8
+        or view.shape[2] != 4
+        or not view.c_contiguous
+        or not view.shape[0]
+        or view.shape[0] % 3
+        or view.shape[1] < 3
+    ):
+        raise ValueError("invalid timer shape or layout")
+    lanes, stride, _ = view.shape
+    data = view.cast("B").cast("Q")
+    events = []
+    for lane in range(lanes):
+        offset = lane * stride * 4
+        version, count, first, last, rank, owner, path, status = data[offset : offset + 8]
+        if (
+            version not in (0x4D470001, PROTOCOL)
+            or version != data[0]
+            or owner != lane
+            or path != 1
+            or rank != data[4]
+            or path != data[6]
+            or not first
+            or first > last
+        ):
+            raise ValueError(f"invalid or incomplete timer header on lane {lane}")
+        if status:
+            raise ValueError(f"kernel status {status} on rank {rank} lane {lane}")
+        if count > stride - 2:
+            raise ValueError(f"timer overflow on rank {rank} lane {lane}: {count} events, capacity {stride - 2}")
+        prefix = rank, "pipeline", lane // 3, LANES[lane % 3]
+        events.append(Event(*prefix, -1, "Kernel", -2, 0, 0, first, last))
+        previous = first
+        metadata_seen = False
+        for index in range(count):
+            pos = offset + (index + 2) * 4
+            start, end, tag, coords = data[pos : pos + 4]
+            issue = bool(tag & ISSUE)
+            stage = NAMES.get(tag & (ISSUE - 1))
+            slot = (tag >> 32) - ((tag >> 63) << 32)
+            valid = previous <= start <= end <= last
+            if stage == "Metadata":
+                # AIV0 appends this outer interval after the individual metadata steps.
+                valid = (
+                    lane % 3 == 1
+                    and not metadata_seen
+                    and not issue
+                    and slot == -2
+                    and first <= start <= end <= last
+                    and (not index or start <= data[offset + 8] <= previous <= end)
+                )
+                metadata_seen = True
+            if not stage or slot < -2 or not valid or (version != PROTOCOL and (metadata_seen or issue)):
+                raise ValueError(f"bad timer event on rank {rank} lane {lane} index {index}")
+            events.append(Event(*prefix, index, stage, slot, coords & 0xFFFFFFFF, coords >> 32, start, end, issue))
+            previous = end
+    return events
+
+
+def _track(e):
+    if e.lane == "AIC":
+        return 0
+    if e.lane == "AIV0":
+        return 1
+    if e.stage in SWIGLU:
+        return 3
+    if e.stage in COMBINE or e.stage in ("SyncReturns", "SyncRetire"):
+        return 4
+    return 2
+
+
+def _family(e):
+    if e.stage == "Kernel":
+        return "KERNEL_TIMING", "scalar_envelope"
+    prefix = "AIC" if e.lane == "AIC" else "AIV"
+    if e.stage in SYNC:
+        if e.lane == "AIC" and e.stage == "SyncReturns":
+            return "AIC_END_SYNC", "native_sync"
+        return f"{prefix}_{SYNC[e.stage]}", "native_sync"
+    if e.slot == -1 and e.stage != "PrefetchPair":
+        prefix += "_SHARED"
+    family = f"{prefix}_{FAMILIES[e.stage]}"
+    if e.issue:
+        return family + "_ISSUE", "issue"
+    return family, "scalar_envelope" if e.stage in METADATA else "completion"
+
+
+def _details(e):
+    args = dict(stage=e.stage, lane=e.lane, path=e.path, slot=e.slot, index=e.index)
+    if e.path == "waves":
+        return dict(args, wave=e.index + 1, offset=e.x, joined_cycles=e.y)
+    args.update(x=e.x, y=e.y)
+    if e.stage in GEMMS or e.stage in SWIGLU:
+        args.update(m_block=e.x, n_block=e.y)
+    elif e.stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
+        args.update(m_block=e.x, shard=e.y)
+    elif e.stage in ("SendW1", "SendW2"):
+        args.update(target_rank=e.x, replica=e.y)
+    elif e.stage in TRANSFERS:
+        args.update(m_block=e.x, rows=e.y)
+    elif e.stage in ("ReduceDw1", "ReduceDw2"):
+        args.update(contributor=e.x)
+    return args
+
+
+def _write_trace(path, events, protocol, origin, span_us):
+    """DeepGEMM track order and per-lane indices. All timestamps stay rank-relative."""
+    rank = events[0].rank
+    groups = max(e.core for e in events) + 1
+    metadata_end = {e.core: e.index for e in events if e.stage == "Metadata"}
+    counts = defaultdict(int)
+    with path.open("w", encoding="utf-8") as out:
+        out.write('{"traceEvents":[')
+        for tid in range(groups * len(TRACKS)):
+            core, track = divmod(tid, len(TRACKS))
+            label = f"group_{core:02d}_{TRACKS[track]}"
+            for name, args in (("thread_name", {"name": label}), ("thread_sort_index", {"sort_index": tid})):
+                if tid or name != "thread_name":
+                    out.write(",")
+                json.dump(dict(ph="M", name=name, pid=rank, tid=tid, args=args), out, separators=(",", ":"))
+        for e in events:
+            family, category = _family(e)
+            name = family
+            args = _details(e)
+            if e.stage in DYNAMIC:
+                key = e.core, e.lane, family
+                name = f"{family}_{counts[key]}"
+                args["local_index"] = counts[key]
+                counts[key] += 1
+            event = dict(
+                ph="X",
+                name=name,
+                cat=category,
+                pid=rank,
+                tid=e.core * len(TRACKS) + _track(e),
+                ts=(e.start_cycle - origin) / CYCLES_PER_US,
+                args=args,
+            )
+            if e.stage == "Kernel" or (e.lane == "AIV0" and e.index < metadata_end.get(e.core, -1)):
+                # Keep nested details inspectable without stacking another row.
+                event.update(ph="i", s="t")
+                args["duration_us"] = e.duration_us
+            else:
+                event["dur"] = e.duration_us
+            out.write(",")
+            out.write(json.dumps(event, separators=(",", ":")))
+        out.write('],"metadata":')
+        metadata = dict(
+            timer_protocol=protocol,
+            cycles_per_us=CYCLES_PER_US,
+            raw_event_count=len(events),
+            visible_event_count=len(events),
+            origin_cycle=origin,
+            clock_alignment=None,
+            clock="rank-relative, independent across ranks",
+            index="per physical lane and family",
+            issue="Scalar issue interval. Completion may occur later.",
+        )
+        metadata["worker_span_us" if protocol == "waves" else "kernel_span_us"] = span_us
+        json.dump(metadata, out, separators=(",", ":"))
+        out.write("}\n")
+
+
+def export_trace(raw, directory, step=1):
+    """Export exact cycles, the lane timeline, and per-stage worker statistics."""
+    events = decode(raw)
+    rank = events[0].rank
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    stem = directory / f"rank{rank:04d}_step{step:02d}"
+    origin = min(e.start_cycle for e in events)
+    durations = defaultdict(list)
+    tasks = {}
+    span_us = (max(e.end_cycle for e in events) - origin) / CYCLES_PER_US
+    _write_trace(stem.with_suffix(".json"), events, int(raw[0, 0, 0]), origin, span_us)
+    with stem.with_suffix(".csv").open("w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.writer(csv_file)
+        writer.writerow((*Event._fields[:-1], "duration_us", "family", "category"))
+        for e in events:
+            writer.writerow((*e[:-1], e.duration_us, *_family(e)))
+            durations[e.lane, e.stage].append(e.duration_us)
+            # One logical pipeline GEMM spans many independently scheduled tiles.
+            # Keep the individual coordinates in the raw CSV and Perfetto trace.
+            merge_tiles = e.lane == "AIC" and e.slot != -2
+            coords = ("", "") if merge_tiles else (e.x, e.y)
+            key = (e.stage, e.slot, *coords)
+            span = tasks.setdefault(key, [e.start_cycle, e.end_cycle, 0])
+            span[0] = min(span[0], e.start_cycle)
+            span[1] = max(span[1], e.end_cycle)
+            span[2] += 1
+    with stem.with_suffix(".tasks.csv").open("w", newline="", encoding="utf-8") as out:
+        writer = csv.writer(out)
+        writer.writerow(("stage", "slot", "x", "y", "start_cycle", "end_cycle", "records", "span_us"))
+        for key, (start, end, count) in sorted(tasks.items(), key=lambda item: item[1][0]):
+            writer.writerow((*key, start, end, count, (end - start) / CYCLES_PER_US))
+    with stem.with_suffix(".summary.csv").open("w", newline="", encoding="utf-8") as out:
+        writer = csv.writer(out)
+        writer.writerow(("lane", "stage", "count", "min_us", "median_us", "mean_us", "max_us", "cv"))
+        for (lane, stage), values in sorted(durations.items()):
+            avg = mean(values)
+            writer.writerow(
+                (
+                    lane,
+                    stage,
+                    len(values),
+                    min(values),
+                    median(values),
+                    avg,
+                    max(values),
+                    pstdev(values) / avg if avg else 0,
+                )
+            )
+    return span_us
+
+
+def export_worker(snapshot, directory, step):
+    """Read an older worker-<rank>.npz. Only expert waves were timed in this format."""
+    import numpy as np
+
+    snapshot, directory = Path(snapshot), Path(directory)
+    match = re.fullmatch(r"worker-(\d+)\.npz", snapshot.name)
+    if not match or not DISCARD_STEPS < step <= CAPTURE_STEPS:
+        raise ValueError("expected worker-<rank>.npz and a step from 6 to 30")
+    rank = int(match[1])
+    with np.load(snapshot, allow_pickle=False) as archive:
+        cycles = archive["cycles"]
+    if (
+        cycles.ndim != 5
+        or cycles.shape[:2] != (CAPTURE_STEPS, 3)
+        or cycles.shape[-1] != 8
+        or not cycles.size
+        or cycles.dtype != np.int64
+    ):
+        raise ValueError("invalid worker capture")
+    data = cycles[step - 1]
+    if (
+        np.any(data[..., 0] <= 0)
+        or np.any(data[..., 0] > data[..., 1])
+        or np.any(data[..., 1] > data[..., 2])
+        or np.any(data[:, :, 1:, 0] < data[:, :, :-1, 2])
+        or np.any(data[..., 3:] != data[0, 0, :, 3:])
+    ):
+        raise ValueError("inconsistent worker timestamps or wave assignments")
+    names = {key: value for key, value in NAMES.items() if key.bit_count() == 1}
+    names.update({2: "PrefetchPair", 16: "PutWeightGrad"})
+    roles = GEMMS, TRANSFERS, PROLOGUE | SWIGLU | COMBINE
+    events = []
+    for role, lane in enumerate(LANES):
+        for core, waves in enumerate(data[role]):
+            for i, row in enumerate(waves.tolist()):
+                code = row[5 + role]
+                if not code:
+                    continue
+                if names.get(code) not in roles[role] or row[3] < 0:
+                    raise ValueError(f"invalid worker task at wave {i + 1}")
+                start, active, joined, slot, offset = row[:5]
+                events.append(
+                    Event(rank, "waves", core, lane, i, names[code], slot - 1, offset, joined - start, start, active)
+                )
+    if not events:
+        raise ValueError("empty worker capture")
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"rank{rank:04d}_step{step:02d}_waves.json"
+    origin = int(data[..., 0].min())
+    _write_trace(path, events, "waves", origin, (int(data[..., 2].max()) - origin) / CYCLES_PER_US)
+    return path
+
+
+def rank_details(source, rank):
+    """Prefer kernel_details. Standalone CANN msprof exports the same task times in op_summary."""
+    source = Path(source)
+    paths = [source]
+    if source.is_dir():
+        paths = sorted(source.rglob("kernel_details*.csv")) or sorted(source.rglob("op_summary*.csv"))
+    samples = []
+    for path in paths:
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            for row in csv.DictReader(stream):
+                row = {key.strip(): value.strip() for key, value in row.items() if key and value}
+                keys = ("Name", "Kernel Name", "Op Name", "KernelName", "OP Type", "Op Type", "Type")
+                name = next(
+                    (row[k] for k in keys if re.search(r"mega_?moe_?grad_?(?:timed|impl)", row.get(k, ""), re.I)), ""
+                )
+                if not name:
+                    continue
+                try:
+                    start = float(
+                        row.get("Task Start Time(us)") or row.get("Start Time(us)") or row.get("Start Time(μs)")
+                    )
+                    duration = float(row.get("Task Duration(us)") or row.get("Duration(us)") or row.get("Duration(μs)"))
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(f"missing or invalid start/duration in {path}") from exc
+                if not math.isfinite(start) or not math.isfinite(duration) or duration <= 0:
+                    raise ValueError(f"invalid kernel sample in {path}")
+                samples.append((start, duration, name))
+    if len(samples) != CAPTURE_STEPS or len({s[2] for s in samples}) != 1:
+        raise ValueError(f"{source}: expected {CAPTURE_STEPS} launches of one target kernel, found {len(samples)}")
+    if len({s[0] for s in samples}) != CAPTURE_STEPS:
+        raise ValueError(f"{source}: duplicate target timestamps")
+    times = [s[1] for s in sorted(samples)[DISCARD_STEPS:]]
+    low, _, high = quantiles(times, n=4, method="inclusive")
+    margin = 1.5 * (high - low)
+    outliers = [i for i, t in enumerate(times, DISCARD_STEPS + 1) if not low - margin <= t <= high + margin]
+    return dict(
+        rank=rank,
+        name=samples[0][2],
+        files=list(map(str, paths)),
+        samples_us=times,
+        min_us=min(times),
+        median_us=median(times),
+        max_us=max(times),
+        cv=pstdev(times) / mean(times),
+        outlier_steps=outliers,
+    )
+
+
+def compare_ranks(ranks):
+    if not ranks or any(
+        r["rank"] != i or len(r["samples_us"]) != CAPTURE_STEPS - DISCARD_STEPS for i, r in enumerate(ranks)
+    ):
+        raise ValueError("incomplete or unordered rank samples")
+    if len({r["name"] for r in ranks}) != 1:
+        raise ValueError("different kernels across ranks")
+    gaps = []
+    for step, values in enumerate(zip(*(r["samples_us"] for r in ranks)), DISCARD_STEPS + 1):
+        gaps.append(
+            dict(
+                step=step,
+                gap_us=max(values) - min(values),
+                slowest=values.index(max(values)),
+                fastest=values.index(min(values)),
+            )
+        )
+    outliers = [r["rank"] for r in ranks if r["outlier_steps"]]
+    return dict(
+        ranks=ranks,
+        gaps=gaps,
+        largest_gap=max(gaps, key=lambda g: g["gap_us"]),
+        outlier_ranks=outliers,
+        has_timing_outliers=bool(outliers),
+    )
+
+
+def kernel_details(paths):
+    """One isolated profiler file or directory per rank, in rank order."""
+    return compare_ranks([rank_details(source, i) for i, source in enumerate(paths)])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("snapshot", type=Path, nargs="?", help="one rank's int64 .npy, single launch or 30 launches")
+    parser.add_argument("directory", type=Path, nargs="?")
+    parser.add_argument(
+        "--worker-step", type=int, help="export one measured step (6-30) from a legacy worker-<rank>.npz"
+    )
+    parser.add_argument(
+        "--kernel-details", nargs="+", type=Path, help="one CSV or capture directory per rank, in rank order"
+    )
+    args = parser.parse_args()
+    if args.kernel_details:
+        print(json.dumps(kernel_details(args.kernel_details), indent=2))
+        if args.snapshot is None:
+            raise SystemExit(0)
+    if args.snapshot is None or args.directory is None:
+        parser.error("supply a snapshot and output directory or --kernel-details")
+    if args.worker_step is not None:
+        print(export_worker(args.snapshot, args.directory, args.worker_step))
+        raise SystemExit(0)
+    import numpy as np
+
+    batch = np.load(args.snapshot, mmap_mode="r", allow_pickle=False)
+    if batch.ndim == 3:
+        batch = batch[None]
+    if batch.ndim != 4 or len(batch) not in (1, CAPTURE_STEPS) or batch.dtype != np.int64:
+        parser.error("expected one diagnostic launch or 30 consecutive timer captures")
+    for i, snapshot in enumerate(batch, 1):
+        if len(batch) == CAPTURE_STEPS and i <= DISCARD_STEPS:
+            decode(snapshot)  # Check completion and bounds without including these in the sample.
+        else:
+            export_trace(snapshot, args.directory, step=i)

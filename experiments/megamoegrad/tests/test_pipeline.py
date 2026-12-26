@@ -1,0 +1,177 @@
+"""Run the actual tile scheduler on the CPU with simulated device completion words."""
+
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MOCK = """
+#pragma once
+#include <cstdint>
+#define __host__
+#define __gm__
+#define __aicore__
+#define ASC_IS_AIV (false)
+constexpr unsigned DSB_DDR = 0;
+uint32_t block_idx;
+unsigned asc_get_sub_block_id() { return 0; }
+uint64_t asc_get_system_cycle() { return 0; }
+void asc_sync() {}
+void asc_sync_data_barrier(unsigned) {}
+template <class T> T asc_load_dev(T* p) { return *p; }
+template <class T> void asc_store_dev(T* p, T value) { *p = value; }
+unsigned asc_atomic_add(unsigned* p, unsigned n) { auto v = *p; *p += n; return v; }
+"""
+
+CHECK = """
+#include <scheduler/mega_moe_grad.hpp>
+#include <cassert>
+#include <set>
+#include <tuple>
+#include <vector>
+using namespace deep_ep::mega_moe_grad;
+using namespace deep_ep::mega_moe_grad::pipeline;
+
+void check(unsigned h, unsigned i, unsigned local, unsigned rows, unsigned workers, bool saved, bool shared) {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = h;
+    c.intermediate_hidden = i;
+    c.shared_intermediate_hidden = shared ? i : 0;
+    c.num_local_experts = local;
+    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = rows;
+    c.num_aic = workers;
+    c.num_ranks = 2;
+    a.gate = a.shared_gate = saved ? 512 : 0;
+    a.shared_dw1 = 512;  // The other shared gradient is frozen.
+    Workspace w(a);
+    std::vector<uint32_t> controls(w.arena.control_bytes / 4);
+    std::vector<uint32_t> starts(2 * local + 1);
+    starts.back() = rows;
+    a.scratch = uint64_t(controls.data());
+    a.peers[0] = uint64_t(starts.data()) - w.expert_start.offset;
+    Expert e(a, w, shared ? 2 * local : 2 * local - 1);
+    const auto blocks = (rows + 255) / 256;
+    assert(e.blocks == blocks && e.count(blocks - 1) == rows - (blocks - 1) * 256);
+    assert(e.panel(blocks - 1).end <= a.scratch + w.arena.next);
+    assert(e.panel(0).end == e.panels + e.stride && e.stride % 512 == 0);
+    assert(e.dw1 && bool(e.dw2) == !shared);
+    using Key = std::tuple<Op, unsigned, unsigned>;
+    std::set<Key> expected;
+    auto add = [&](Op op, unsigned m, unsigned n) {
+        for (unsigned x = 0; x < m; ++x)
+            for (unsigned y = 0; y < n; ++y) expected.emplace(op, x, y);
+    };
+    add(Op::C3, blocks, i / 256);
+    if (!saved) add(Op::Gate, blocks, 2 * i / 256);
+    add(Op::C5, blocks, h / 256);
+    if (!shared) add(Op::C4, i / 128, h / 256);
+    add(Op::C6, h / 128, 2 * i / 256);
+    std::vector<CubeQueue> queues(workers);
+    Tile tile{};
+    bool done = false;
+    for (block_idx = 0; block_idx < workers; ++block_idx)
+        assert(!queues[block_idx].pick(e, tile, done));
+    e.state->packed1 = e.state->packed2 = e.state->transposed = workers;
+    // Make the tail eligible first. No weight tile can start before all input packs complete.
+    e.block[blocks - 1].packed = kPackShards;
+    for (block_idx = 0; block_idx < workers; ++block_idx) {
+        while (queues[block_idx].pick(e, tile, done)) {
+            assert(tile.m == blocks - 1 && (tile.op == Op::C3 || tile.op == Op::Gate));
+            assert(expected.erase({tile.op, tile.m, tile.n}) == 1);
+            retire(e, tile);
+        }
+    }
+    for (unsigned b = 0; b < blocks; ++b) {
+        e.block[b].packed = kPackShards;
+        e.block[b].z = e.j;
+    }
+    for (unsigned j = 0; j < e.j; ++j) e.filled[j] = blocks;
+    e.state->input = e.state->us = blocks;
+    for (block_idx = 0; block_idx < workers; ++block_idx) {
+        while (queues[block_idx].pick(e, tile, done)) {
+            assert(expected.erase({tile.op, tile.m, tile.n}) == 1);
+            retire(e, tile);
+        }
+        assert(done);
+    }
+    assert(expected.empty());
+    if (!shared) {
+        assert(complete(e.dw_done, 3 * (h / 128) * (i / 256)));
+        for (unsigned b = 0; b < blocks; ++b) assert(complete(e.done(b) + 3 * e.j, e.q));
+    }
+}
+
+void check_sparse_layout() {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = 768;
+    c.intermediate_hidden = 256;
+    c.shared_intermediate_hidden = 512;
+    c.num_tokens = 257;
+    c.num_local_experts = 9;
+    c.num_ranks = 2;
+    c.num_max_tokens_per_rank = 8193;
+    c.accumulate_weight_grad = 1;
+    c.num_aic = 3;
+    a.shared_dw1 = a.shared_dw2 = 512;
+    for (unsigned scale : {0u, 1u, 257u, 8193u}) {
+        uint32_t starts[19]{};
+        for (unsigned i = 0; i < 18; ++i)
+            starts[i + 1] = starts[i] + (i % 4 ? 0 : i == 8 ? scale : 1);
+        c.num_rows = starts[18];
+        Workspace w(a);
+        a.peers[0] = uint64_t(starts) - w.expert_start.offset;
+        std::vector<uint32_t> controls(w.arena.control_bytes / 4);
+        a.scratch = uint64_t(controls.data());
+        uint64_t end = w.arena.data.address(a.scratch);
+        auto* last = w.arena.block.get_ptr(a.scratch, blocks_for(c.num_tokens));
+        for (unsigned i = 0; i < 18; ++i) {
+            Expert e(a, w, i);
+            if (!e.blocks) continue;
+            assert(e.panels >= end && e.block >= last);
+            end = e.panel(e.blocks - 1).end;
+            last = e.block + e.blocks;
+        }
+        Expert shared(a, w, 18);
+        assert(end <= shared.panels && shared.width == 512);
+        assert(last <= w.arena.block.get_ptr(a.scratch, w.arena.panels));
+        assert(shared.panel(shared.blocks - 1).end <= w.arena.probs.address(a.scratch));
+        assert(w.arena.probs.offset + c.num_rows * 4 <= w.arena.next);
+    }
+}
+
+int main() {
+    check_sparse_layout();
+    check(3584, 1792, 8, 2048, 32, true, false);
+    check(3584, 1792, 8, 4096, 32, true, true);
+    for (unsigned workers : {1u, 3u, 32u, 64u}) {
+        check(256, 256, 1, 3, workers, false, false);
+        check(768, 512, 9, 8193, workers, false, false);
+        check(256, 768, 3, 16385, workers, false, true);
+        check(512, 256, 5, 257, workers, true, false);
+    }
+}
+"""
+
+
+class PipelineTest(unittest.TestCase):
+    def test_scheduler(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "c_api").mkdir()
+            (root / "c_api/asc_simd.h").write_text(MOCK)
+            exe = root / "queue"
+            subprocess.run(
+                ["c++", "-std=c++17", "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
+                input=CHECK,
+                text=True,
+                check=True,
+            )
+            subprocess.run([exe], check=True, timeout=15)
+
+
+if __name__ == "__main__":
+    unittest.main()

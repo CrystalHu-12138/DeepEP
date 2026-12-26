@@ -1,0 +1,146 @@
+#pragma once
+
+#include <cstdint>
+#include <c_api/asc_simd.h>
+
+namespace deep_ep::mega_moe_grad::timing {
+
+// Keep the numeric IDs of existing queue events stable across builds.
+enum Stage : uint32_t {
+    kGetPair = 0x1,
+    kPutDp = 0x4,
+    kPutDx = 0x8,
+    kPackW2 = 0x20,
+    kPackDy = 0x40,
+    kPackDyTokens = 0x80,
+    kPackXTokens = 0x100,
+    kPackX = 0x200,
+    kPackW1Transposed = 0x400,
+    kActivationGrad = 0x800,
+    kPackZ = 0x1000,
+    kPackW1 = 0x2000,
+    kPackUTokens = 0x4000,
+    kPackZTokens = 0x8000,
+    kAddDw1 = 0x10000,
+    kAddDw2 = 0x20000,
+    kDownDgrad = 0x40000,
+    kRecompute = 0x80000,
+    kGateUpDgrad = 0x100000,
+    kDownWgrad = 0x200000,
+    kGateUpWgrad = 0x400000,
+    kFindRuns = 0x10001,
+    kClearReturns = 0x10002,
+    kBindRows = 0x10003,
+    kClearQueues = 0x10004,
+    kBindPlan = 0x10005,
+    kZeroEmpty = 0x10006,
+    kMakePair = 0x10007,
+    kGatherDp = 0x10008,
+    kCombine = 0x10009,
+    kReduceDw1 = 0x1000a,
+    kReduceDw2 = 0x1000b,
+    kActivation = 0x1000c,
+    kReduceDp = 0x1000d,
+    kCastDx = 0x1000e,
+    kSendW2 = 0x10010,
+    kSendW1 = 0x10011,
+    kPutDw2 = 0x10012,
+    kPutDw1 = 0x10013,
+    kExchangeLengths = 0x10014,
+    kExchangeStatus = 0x10015,
+    kSyncRoutes = 0x10016,
+    kSyncPlan = 0x10017,
+    kSyncReturns = 0x10018,
+    kSyncRetire = 0x10019,
+    kInitMetadata = 0x1001a,
+    kMetadata = 0x1001b,
+};
+
+constexpr uint64_t kProtocol = 0x4d470002;
+constexpr uint32_t kIssue = 1u << 31;
+constexpr int32_t kGlobal = -2, kSharedSlot = -1;
+
+// Each lane owns a header and a bounded append-only array. No atomics,
+// cross-core timer barriers or writes to the symmetric workspace.
+template <bool Enabled>
+struct PipelineTimer {
+    __gm__ uint64_t* data = nullptr;
+    uint64_t first = 0, start = 0;
+    uint32_t lane = 0, capacity = 0, count = 0;
+
+    __aicore__ PipelineTimer(uint64_t address, uint32_t limit)
+    {
+        if constexpr (Enabled) {
+            first = asc_get_system_cycle();
+            lane = 3 * block_idx;
+            if ASC_IS_AIV {
+                lane += 1 + asc_get_sub_block_id();
+            }
+            capacity = limit;
+            data = reinterpret_cast<__gm__ uint64_t*>(address) + lane * (uint64_t(limit) + 2) * 4;
+        }
+    }
+
+    __aicore__ void begin()
+    {
+        if constexpr (Enabled) start = asc_get_system_cycle();
+    }
+
+    // Observe the existing boundary. Never drain a pipeline just for timing.
+    __aicore__ void end(uint32_t stage, int32_t slot = kGlobal, uint32_t x = 0, uint32_t y = 0)
+    {
+        if constexpr (Enabled) {
+            if (!stage) return;
+            const uint64_t stop = asc_get_system_cycle();
+            const uint32_t i = count++;
+            if (i >= capacity) return;
+            auto p = data + (uint64_t(i) + 2) * 4;
+            asc_store_dev(p, start);
+            asc_store_dev(p + 1, stop);
+            asc_store_dev(p + 2, (uint64_t(uint32_t(slot)) << 32) | stage);
+            asc_store_dev(p + 3, (uint64_t(y) << 32) | x);
+        }
+    }
+
+    __aicore__ void issue(uint32_t stage, int32_t slot = kGlobal, uint32_t x = 0, uint32_t y = 0)
+    {
+        if constexpr (Enabled) end(stage ? stage | kIssue : 0, slot, x, y);
+    }
+
+    // Keep the outer AIV0 interval independent of the inner task stopwatch.
+    __aicore__ uint64_t begin_metadata() const
+    {
+        if constexpr (Enabled) {
+            if ASC_IS_AIV {
+                if (!asc_get_sub_block_id()) return asc_get_system_cycle();
+            }
+        }
+        return 0;
+    }
+
+    __aicore__ void end_metadata(uint64_t since)
+    {
+        if constexpr (Enabled) {
+            if (!since) return;
+            start = since;
+            end(timing::kMetadata);
+        }
+    }
+
+    __aicore__ void finish(uint32_t rank, uint32_t status)
+    {
+        if constexpr (Enabled) {
+            const uint64_t stop = asc_get_system_cycle();
+            asc_store_dev(data + 1, uint64_t(count));
+            asc_store_dev(data + 2, first);
+            asc_store_dev(data + 3, stop);
+            asc_store_dev(data + 4, uint64_t(rank));
+            asc_store_dev(data + 5, uint64_t(lane));
+            asc_store_dev(data + 6, uint64_t(1));
+            asc_store_dev(data + 7, uint64_t(status));
+            asc_store_dev(data, kProtocol);
+        }
+    }
+};
+
+}  // namespace deep_ep::mega_moe_grad::timing

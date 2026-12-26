@@ -49,7 +49,7 @@ class Layout:
         pair = self.capacity * (2 * self.h * 33 // 32 + 31)
         returns = self.capacity * self.topk * (4 * self.h + 32)
         replicas = self.replica_returns * 12 * n
-        control = 1024 + (4 * self.local + 1 + self.replica_returns) * 4
+        control = 1024 + (6 * self.local + 1 + self.replica_returns) * 4 + 31
         return ((weights + pair + returns + replicas + control + 511) // 512 + 6) * 512
 
 

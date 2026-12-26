@@ -1,0 +1,393 @@
+"""Offline protocol and device writer checks. Run directly with Python, NumPy and a C++17 compiler."""
+
+import csv
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if __package__:
+    from .. import timer
+else:
+    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(ROOT.parents[1]))
+    import timer
+
+
+class TimerTest(unittest.TestCase):
+    def test_capture_order(self):
+        log = []
+        dist = SimpleNamespace(
+            get_world_size=lambda _: 2,
+            get_rank=lambda _: 1,
+            all_reduce=lambda *a, **kw: log.append(("all_reduce", kw["async_op"])),
+        )
+        npu = SimpleNamespace(
+            device=lambda _: nullcontext(),
+            current_stream=lambda _: SimpleNamespace(npu_stream=9),
+            synchronize=lambda: log.append("sync"),
+        )
+        torch = SimpleNamespace(
+            distributed=dist,
+            npu=npu,
+            Tensor=object,
+            float32="float32",
+            no_grad=lambda: lambda fn: fn,
+            ones=Mock(),
+            empty_like=Mock(),
+            zeros=lambda shape, **kw: log.append(shape),
+            exp=lambda *a, **kw: log.append("exp"),
+        )
+        with patch.dict(sys.modules, {"torch": torch, "torch.distributed": dist}):
+            from experiments.megamoegrad.tests import device_cases
+
+            case = device_cases.DeviceCase(
+                SimpleNamespace(buffer=SimpleNamespace(rank=1, peers=(1, 2), device="npu")), None, {}, None
+            )
+            case.outputs = Mock(return_value=dict(dx=0, dp=1, dw1=2, dw2=3))
+            raw = SimpleNamespace(unbind=lambda: tuple(range(30)))
+            alloc = Mock(return_value=raw)
+            with patch.multiple(
+                device_cases,
+                torch=torch,
+                allocate_timer=alloc,
+                _prepare=lambda *a, **kw: (None,) * 4,
+                _submit=lambda *args: log.append(args[-1]),
+            ):
+                self.assertIsNone(case.enqueue_batch())
+                alloc.assert_not_called()
+                prefix = [(20000, 30000), ("all_reduce", True), "sync"] + ["exp"] * 20
+                self.assertEqual(log, prefix + [None] * 30)
+                log.clear()
+                self.assertIs(case.enqueue_timer(), raw)
+                self.assertEqual(log, prefix + list(range(30)))
+                dist.get_rank = lambda _: 0
+                with self.assertRaisesRegex(ValueError, "HCCL group"):
+                    case.enqueue_batch()
+            self.assertEqual(alloc.call_args.kwargs["steps"], 30)
+
+    def test_perf_runner(self):
+        torch = SimpleNamespace(Tensor=object, no_grad=lambda: lambda fn: fn)
+        with patch.dict(sys.modules, {"torch": torch}), tempfile.TemporaryDirectory() as tmp:
+            from experiments.megamoegrad.tests import run_megamoegrad as runner
+
+            def profile(command, *, env, check):
+                self.assertEqual(command[0], "msprof")
+                self.assertEqual(env["MEGAMOEGRAD_PROFILE_WORKER"], "1")
+                self.assertEqual(env["TASK_QUEUE_ENABLE"], "0")
+                self.assertEqual(env["ASCEND_LAUNCH_BLOCKING"], "0")
+                self.assertTrue(check)
+                dest = Path(command[1].split("=", 1)[1])
+                for part in range(2):
+                    with (dest / f"op_summary_{part}.csv").open("w", newline="") as stream:
+                        writer = csv.writer(stream)
+                        writer.writerow(("Op Name", "OP Type", "Task Start Time(us)", "Task Duration(us)"))
+                        writer.writerow(("AllReduce", "HCCL", "0", "1000"))
+                        for i in range(part, 30, 2):
+                            writer.writerow(("custom", "mega_moe_grad_impl", i * 500, 300 if i < 5 else 10))
+
+            output = Path(tmp) / "summary.json"
+            argv = ["--perf", "--profile-dir", tmp, "--output", str(output)]
+            args, cfg = runner.parse_args(argv, 1)
+            self.assertTrue(args.skip_precision)
+            self.assertEqual(args.loops, 30)
+            self.assertTrue(runner.parse_args(["--loops", "30"], 1)[0].perf)
+            with (
+                patch.object(runner.subprocess, "run", profile),
+                patch.object(sys, "argv", ["runner", *argv]),
+                patch.dict(runner.os.environ, RANK="0"),
+                patch("builtins.print"),
+            ):
+                runner.profile(args, 1)
+            report = json.loads(output.read_text())
+            self.assertEqual(report["timing"]["round_max_us"], [10] * 25)
+            self.assertEqual(report["first_step"], 6)
+            self.assertEqual(report["outlier_ranks"], [])
+            # The worker must never fall through to validate() or read back device metadata.
+            case = SimpleNamespace(enqueue_batch=Mock())
+            fake = SimpleNamespace(empty=lambda *a, **kw: Mock(__getitem__=Mock(), data_ptr=lambda: 512), uint8=0)
+            with patch.multiple(runner, torch=fake, prepare_random=Mock(return_value=case)):
+                self.assertIs(runner.run(args, cfg, "npu"), case)
+            case.enqueue_batch.assert_called_once_with()
+
+    def test_ep_worker_keeps_precision_out_of_profile(self):
+        dist = SimpleNamespace(init_process_group=Mock(), destroy_process_group=Mock())
+        torch = SimpleNamespace(
+            Tensor=object,
+            no_grad=lambda: lambda fn: fn,
+            distributed=dist,
+            npu=SimpleNamespace(set_device=Mock()),
+            device=Mock(return_value="npu:1"),
+        )
+        modules = {"torch": torch, "torch.distributed": dist, "torch_npu": Mock()}
+        with patch.dict(sys.modules, modules):
+            from experiments.megamoegrad.tests import run_megamoegrad as runner
+
+            def worker(args, cfg, dev, world):
+                self.assertEqual(world, 2)
+                self.assertEqual(cfg.local, 8)
+                group = SimpleNamespace(rank=lambda: 1, size=lambda: 2, barrier=Mock(), all_gather=lambda x, _: [x, x])
+                case = SimpleNamespace(enqueue_batch=Mock())
+                fixture = Mock(return_value=case)
+                window = Mock(return_value=(Mock(__getitem__=Mock()), (512, 1024)))
+                with (
+                    patch.object(runner.check_ep32, "prepare_ep32", fixture),
+                    patch.object(runner, "mapped_window", window),
+                ):
+                    self.assertIs(runner.run(args, cfg, dev, group, object()), case)
+                self.assertTrue(fixture.call_args.kwargs["skip_precision"])
+                case.enqueue_batch.assert_called_once_with()
+                group.barrier.assert_not_called()
+
+            with (
+                patch.multiple(runner, torch=torch, run_worker=worker),
+                patch.dict(runner.os.environ, WORLD_SIZE="2", LOCAL_RANK="1", MEGAMOEGRAD_PROFILE_WORKER="1"),
+                patch.object(sys, "argv", ["runner", "--ep", "2", "--perf"]),
+            ):
+                runner.main()
+            self.assertEqual(dist.init_process_group.call_args.args, ("hccl",))
+            dist.destroy_process_group.assert_called_once_with()
+
+    def test_kernel_details(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / f"rank{i}.csv" for i in range(2)]
+            for rank, path in enumerate(paths):
+                with path.open("w", newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(("Name", "Start Time(us)", "Duration(us)"))
+                    writer.writerow(("exp", 0, 1000))
+                    for i in reversed(range(1, 31)):
+                        writer.writerow(
+                            ("mega_moe_grad_timed", i * 1000, 99 if i <= 5 else 17 if i == 12 and rank else 10)
+                        )
+            result = timer.kernel_details(paths)
+            self.assertEqual(result["ranks"][0]["max_us"], 10)
+            self.assertEqual(result["ranks"][1]["outlier_steps"], [12])
+            self.assertEqual(result["outlier_ranks"], [1])
+            self.assertEqual(len(result["gaps"]), 25)
+            self.assertEqual(result["largest_gap"], dict(step=12, gap_us=7, slowest=1, fastest=0))
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                duplicate = paths[0].with_name("duplicate.csv")
+                duplicate.write_text(paths[0].read_text().replace(",30000,", ",29000,"))
+                timer.rank_details(duplicate, 0)
+            with self.assertRaisesRegex(ValueError, "expected 30"):
+                missing = paths[0].with_name("missing.csv")
+                missing.write_text("\n".join(paths[0].read_text().splitlines()[:-1]))
+                timer.rank_details(missing, 0)
+            with paths[0].open("a") as out:
+                out.write("mega_moe_grad_timed,50000,10\n")
+            with self.assertRaisesRegex(ValueError, "expected 30"):
+                timer.kernel_details(paths)
+
+    def test_stage_ids(self):
+        header = (ROOT / "csrc/ascend/timer.hpp").read_text()
+        stages = header.split("enum Stage : uint32_t {")[1].split("};")[0]
+        entries = re.findall(r"k(\w+) = (0x[\da-fA-F]+)", stages)
+        self.assertEqual(len(entries), len(timer.NAMES))
+        self.assertEqual({int(value, 16): name for name, value in entries}, timer.NAMES)
+        self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
+        source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
+        self.assertEqual(set(re.findall(r"timing::k(\w+)", source)), set(timer.NAMES.values()) | {"SharedSlot"})
+
+    def test_device_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "c_api").mkdir()
+            (root / "c_api/asc_simd.h").write_text("""
+#define __gm__
+#define __aicore__
+#define ASC_IS_AIV (role != 0)
+unsigned block_idx, role, drains;
+uint64_t cycles;
+unsigned asc_get_sub_block_id() { return role - 1; }
+uint64_t asc_get_system_cycle() { return ++cycles; }
+void asc_sync() { ++drains; }
+void asc_store_dev(uint64_t* p, uint64_t x) { *p = x; }
+""")
+            src = root / "writer.cpp"
+            src.write_text("""
+#include <ascend/timer.hpp>
+#include <cassert>
+#include <cstdio>
+using namespace deep_ep::mega_moe_grad::timing;
+int main() {
+    uint64_t raw[6][4][4]{};
+    PipelineTimer<false> disabled(0, 0);
+    disabled.end_metadata(disabled.begin_metadata());
+    disabled.begin();
+    disabled.issue(kPackX);
+    disabled.finish(0, 0);
+    assert(!cycles && !drains);
+    for (unsigned i = 0; i < 6; ++i) {
+        block_idx = i / 3;
+        role = i % 3;
+        PipelineTimer<true> t(uint64_t(raw), 2);
+        t.begin();
+        t.issue(0);
+        t.begin();
+        t.end(kSyncRoutes);
+        t.begin();
+        if (!role) t.issue(kDownDgrad, -1, 7, 13);
+        else t.end(role == 1 ? kSendW2 : kActivation, -1, 7, 13);
+        t.finish(2, 0);
+    }
+    assert(!drains);
+    fwrite(raw, sizeof(raw), 1, stdout);
+    block_idx = 0;
+    role = 1;
+    PipelineTimer<true> meta(uint64_t(raw), 2);
+    auto start = meta.begin_metadata();
+    meta.begin();
+    meta.end(kSyncPlan);
+    meta.end_metadata(start);
+    meta.finish(2, 0);
+    assert(raw[1][3][0] < raw[1][2][0] && raw[1][3][1] > raw[1][2][1]);
+    assert(uint32_t(raw[1][3][2]) == kMetadata);
+    block_idx = role = 0;
+    PipelineTimer<true> full(uint64_t(raw), 2);
+    for (int i = 0; i < 3; ++i) { full.begin(); full.end(kSyncPlan); }
+    full.finish(2, 0);
+    assert(raw[0][0][1] == 3 && raw[1][0][0] == kProtocol);
+}
+""")
+            exe = root / "writer"
+            subprocess.run(["c++", "-std=c++17", "-I", tmp, "-I", ROOT / "csrc", src, "-o", exe], check=True)
+            raw = np.frombuffer(subprocess.check_output([exe]), dtype=np.int64).reshape(6, 4, 4)
+            events = timer.decode(raw)
+            self.assertEqual([e.stage for e in events[2::3]], ["DownDgrad", "SendW2", "Activation"] * 2)
+            self.assertEqual([e.lane for e in events[2::3]], list(timer.LANES) * 2)
+            self.assertTrue(all((e.slot, e.x, e.y, e.duration_us) == (-1, 7, 13, 0.001) for e in events[2::3]))
+            self.assertEqual(events[-1].core, 1)
+            self.assertEqual(events[1].slot, -2)
+            timer.export_trace(raw, root)
+            with (root / "rank0002_step01.csv").open() as stream:
+                self.assertEqual(len(list(csv.DictReader(stream))), len(events))
+            with (root / "rank0002_step01.tasks.csv").open() as stream:
+                tasks = {row["stage"]: row for row in csv.DictReader(stream)}
+                self.assertEqual(int(tasks["SyncRoutes"]["records"]), 6)
+                gemm = tasks["DownDgrad"]
+                self.assertEqual(int(gemm["records"]), 2)
+                self.assertEqual(float(gemm["span_us"]), (events[11].end_cycle - events[2].start_cycle) / 1000)
+            data = json.loads((root / "rank0002_step01.json").read_text())
+            trace = data["traceEvents"]
+            self.assertEqual(data["metadata"]["timer_protocol"], timer.PROTOCOL)
+            self.assertEqual(data["metadata"]["raw_event_count"], len(events))
+            self.assertEqual(sum(e["ph"] == "X" for e in trace), len(events) - 6)
+            self.assertEqual(
+                [e["args"]["name"] for e in trace if e["name"] == "thread_name"],
+                [f"group_{core:02d}_{track}" for core in range(2) for track in timer.TRACKS],
+            )
+            self.assertEqual(
+                [e["args"]["sort_index"] for e in trace if e["name"] == "thread_sort_index"], list(range(10))
+            )
+            self.assertTrue(all(e["pid"] == 2 for e in trace))
+            markers = [e for e in trace if e["ph"] == "i"]
+            self.assertEqual(len(markers), 6)
+            self.assertTrue(
+                all(e["name"] == "KERNEL_TIMING" and e["s"] == "t" and "duration_us" in e["args"] for e in markers)
+            )
+            self.assertEqual([e["tid"] for e in trace if e["name"] == "AIC_SHARED_GMM2_DGRAD_ISSUE_0"], [0, 5])
+            self.assertEqual([e["tid"] for e in trace if e["name"] == "AIV_SHARED_SWIGLU_TILE_0"], [3, 8])
+            for coord, value, reason in (
+                ((0, 1, 2), 0, "header"),
+                ((0, 0, 0), 0, "header"),
+                ((2, 0, 1), 3, "overflow"),
+                ((2, 1, 3), 16, "status"),
+                ((2, 1, 1), 5, "header"),
+                ((3, 2, 2), 0, "bad timer"),
+                ((4, 2, 1), 1, "bad timer"),
+            ):
+                bad = raw.copy()
+                bad[coord] = value
+                with self.assertRaisesRegex(ValueError, reason):
+                    timer.decode(bad)
+            np.save(root / "batch.npy", np.repeat(raw[None], 30, axis=0))
+            subprocess.run([sys.executable, ROOT / "timer.py", root / "batch.npy", root / "result"], check=True)
+            self.assertEqual(
+                sorted(p.stem for p in (root / "result").glob("*.json")),
+                [f"rank0002_step{i:02d}" for i in range(6, 31)],
+            )
+
+    def test_insight_tracks(self):
+        raw = np.zeros((3, 6, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 4, 1000, 9000
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        ids = {name: code for code, name in timer.NAMES.items()}
+
+        def task(start, end, name, slot=-2, issue=False):
+            return start, end, (slot << 32) | ids[name] | (timer.ISSUE if issue else 0), (13 << 32) | 7
+
+        raw[0, 2:] = [
+            task(1500, 2000, "GateUpWgrad", 3, True),
+            task(2200, 2400, "GateUpWgrad", -1, True),
+            task(2600, 3100, "GateUpWgrad", 4, True),
+            task(4000, 6000, "SyncReturns"),
+        ]
+        raw[1, 2:] = [
+            task(1100, 1150, "InitMetadata"),
+            task(1150, 1300, "SyncPlan"),
+            task(1080, 1450, "Metadata"),
+            task(1500, 1900, "GetPair", 3),
+        ]
+        raw[2, 2:] = [
+            task(1200, 1500, "PackDy", 4, True),
+            task(2000, 3000, "ActivationGrad", 4),
+            task(5000, 6000, "SyncReturns"),
+            task(7000, 8000, "Combine", issue=True),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(timer.export_trace(raw, tmp), 8.0)
+            trace = json.loads((Path(tmp) / "rank0000_step01.json").read_text())["traceEvents"]
+        spans = {e["name"]: e for e in trace if e["ph"] == "X"}
+        self.assertEqual([e["tid"] for e in spans.values()], [0, 0, 0, 0, 1, 1, 2, 3, 4, 4])
+        self.assertEqual(spans["AIC_GMM1_WGRAD_ISSUE_0"]["ts"], 0.5)
+        self.assertEqual(spans["AIC_SHARED_GMM1_WGRAD_ISSUE_0"]["dur"], 0.2)
+        self.assertEqual(spans["AIC_GMM1_WGRAD_ISSUE_1"]["args"]["slot"], 4)
+        self.assertEqual(spans["AIC_GMM1_WGRAD_ISSUE_1"]["args"]["n_block"], 13)
+        self.assertEqual(spans["AIC_END_SYNC"]["cat"], "native_sync")
+        self.assertEqual(spans["AIV_METADATA"]["dur"], 0.37)
+        self.assertEqual(spans["AIV_DISPATCH_BLOCK_0"]["tid"], 1)
+        self.assertEqual(spans["AIV_DISPATCH_BLOCK_0"]["args"]["rows"], 13)
+        self.assertEqual(spans["AIV_GMM2_PROLOGUE_DY_ISSUE_0"]["cat"], "issue")
+        self.assertEqual(spans["AIV_SWIGLU_GRAD_TILE_0"]["cat"], "completion")
+        self.assertEqual(spans["AIV_COMBINE_ISSUE_0"]["args"]["lane"], "AIV1")
+        raw[1, 4, 0] = 1110
+        with self.assertRaisesRegex(ValueError, "bad timer event"):
+            timer.decode(raw)
+        raw[:, 0, 0] = 0x4D470001
+        raw[:, 0, 1] = 1
+        with self.assertRaisesRegex(ValueError, "bad timer event"):
+            timer.decode(raw)
+        raw[:, 2, 2] &= ~timer.ISSUE
+        self.assertFalse(any(e.issue for e in timer.decode(raw)))
+
+    def test_legacy_worker(self):
+        cycles = np.zeros((30, 3, 2, 1, 8), dtype=np.int64)
+        cycles[18] = 3000, 3200, 3500, 0, 512, 0x40000, 2, 0x800
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "worker-1.npz"
+            np.savez(path, cycles=cycles)
+            with self.assertRaisesRegex(ValueError, "step"):
+                timer.export_worker(path, path.parent, 5)
+            data = json.loads(timer.export_worker(path, path.parent, 19).read_text())
+            self.assertNotIn("kernel_span_us", data["metadata"])
+            events = [e for e in data["traceEvents"] if e["ph"] == "X"]
+            self.assertEqual([e["tid"] for e in events], [0, 5, 1, 6, 3, 8])
+            self.assertTrue(
+                all(e["dur"] == 0.2 and e["pid"] == 1 and e["args"]["joined_cycles"] == 500 for e in events)
+            )
+            self.assertEqual(events[2]["name"], "AIV_DISPATCH_PREFETCH_PAIR_0")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,7 +6,7 @@ import torch
 
 from experiments.megamoegrad import Layout, SymBuffer, save_metadata
 from experiments.megamoegrad.metadata import MAX_RANKS
-from .device_cases import DeviceCase, error_metrics, expect_pipeline
+from .device_cases import DeviceCase, error_metrics
 
 H, FFN, P, L, T, K = 3584, 1792, 32, 8, 4096, 8
 LAYOUT = Layout(H, FFN, L, T, K, replica_returns=L)
@@ -73,15 +73,14 @@ def gain_exponent(owner, slot):
     return (owner + 2 * slot + slot // 2) % 4
 
 
-def prepare_ep32(storage, peers, rank, tails=False, cfg=LAYOUT):
+def prepare_ep32(storage, peers, rank, tails=False, cfg=LAYOUT, *, skip_precision=False):
     dev = storage.device
     h, mid, n, local = cfg.h, cfg.i, cfg.capacity, cfg.local
     rows, ids, plan = forward_fixture(rank, tails, len(peers), cfg)
     x = torch.ones(n, h, dtype=torch.bfloat16, device=dev)
     prob = probabilities(cfg)
     # All ranks have identical physical slot sizes, independent of the EP size.
-    pipelined = expect_pipeline(cfg, [rows])
-    buf = SymBuffer(cfg, storage, x, ids.to(dev), prob.to(dev), rank=rank, peers=peers, cores=32 if pipelined else 0)
+    buf = SymBuffer(cfg, storage, x, ids.to(dev), prob.to(dev), rank=rank, peers=peers, cores=32)
     # One unit per W1 column and W2 row gives gate=up=1 for rectangular shapes too.
     w1 = torch.zeros(h, 2 * mid)
     cols = torch.arange(2 * mid)
@@ -112,6 +111,9 @@ def prepare_ep32(storage, peers, rank, tails=False, cfg=LAYOUT):
         shared_l1_weight=w1.bfloat16().to(dev),
         shared_l2_weight=w2.bfloat16().to(dev),
     )
+
+    if skip_precision:
+        return DeviceCase(meta, x, inputs, None)
 
     # All workers have the same physical slot masses. Each owner receives
     # exactly one remote partial for each local column of the plan.
@@ -144,7 +146,7 @@ def prepare_ep32(storage, peers, rank, tails=False, cfg=LAYOUT):
             for name, value in out.items()
         }
 
-    return DeviceCase(meta, x, inputs, check, pipelined=pipelined)
+    return DeviceCase(meta, x, inputs, check)
 
 
 def check_ep32(storage, peers, rank, barrier, *, tails=False, cfg=LAYOUT):

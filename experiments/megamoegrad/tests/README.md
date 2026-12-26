@@ -4,6 +4,8 @@
 
 ## CPU 基准
 
+可先运行 `python experiments/megamoegrad/tests/test_pipeline.py`。它用 C++17 编译实际调度器，模拟就绪信号，在 1、3、32、64 个核组下检查任务的坐标、覆盖和唯一性，包括单槽 8193 行、共享分支 16385 行、GateUp 重算和冻结共享梯度。该项不依赖 CANN 或 PyTorch。
+
 需要支持 `torch.float8_e4m3fn` 的 PyTorch、pytest 和 NumPy。CPU 用例不依赖 torch_npu，也不加载设备动态库。
 
 ```sh
@@ -26,7 +28,7 @@ runner=experiments/megamoegrad/tests/run_megamoegrad.py
 python "$runner" --seq 513 --shared-expert fused --save-gmm1-output none --swiglu-limit 1
 ```
 
-单卡覆盖保存与重算两路激活、BF16/MX 共享权重、仅请求共享第一层梯度、无有效 token、全丢弃路由和跨 256 行块累加。异常用例检查行索引越界、未分配副本、重复回传、上下文被覆盖及输入输出重叠。
+单卡覆盖保存与重算两路激活、BF16/MX 共享权重、仅请求共享第一层梯度、无有效 token、全丢弃路由、跨 256 行块累加和单槽 8193 行长链。异常用例检查行索引越界、未分配副本、重复回传、上下文被覆盖及输入输出重叠。
 
 ## 多卡随机精度
 
@@ -73,7 +75,7 @@ torchrun --standalone --nproc-per-node="$EP" "$runner" \
 - 默认 H=3584、I=1792、4096 个 token、TopK=8、每卡 L=8，启用共享分支并保存两路 BF16 激活。可通过 `--hidden`、`--ffn`、`--seq`、`--topk`、`--expert-per-rank` 调整。要求至少两卡，TopK 不超过 EP × L，每卡路由条数至少为 2L，确保所有原始槽和副本槽均有输入。
 - 每卡只持有 L 个原始专家。副本槽 j 从距离为 `1 + (L - 1 + j) % (EP - 1)` 的前序 rank 拉取其原始专家 j。每个专家恰有一份远端副本。EP2 的两张卡分别拉取专家 8 至 15 和 0 至 7。EP 较大时，L 个副本分散到多个对端。TopK 大于 EP 时同一 token 再次访问同一卡会换一个专家。
 - 默认每卡共 32768 条路由，16 个物理槽各 2048 行。报告的 `ranks[].replica_experts` 给出拉取的逻辑专家 ID，`ranks[].slot_rows` 按原始槽在前、副本槽在后的顺序列出行数。可用 `--routing-mode rank-balanced-tails` 调整部分槽的行数，同时保持每卡总行数不变。
-- 按 256 行切分，EP 卡数决定副本映射。默认规格下，EP2 和 EP32 均检查 `used_pipeline=true`，并逐字节比较重复运行的输出。超过每槽 8192 行或使用其他矩阵形状时，算子可流式执行相同的 256 行分块。报告中 `block_rows` 记录分块行数，`used_token256` 兼容原有读者。
+- 按 256 行切分，EP 卡数决定副本映射。默认规格下，EP2 和 EP32 均检查 `used_pipeline=true`，并逐字节比较重复运行的输出。小尺寸、重算和单槽超过 8192 行也都检查同一套就绪队列。报告中 `block_rows` 记录分块行数，`used_token256` 兼容原有读者。
 
 ### EP32 多节点示例
 
@@ -95,5 +97,54 @@ torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 - 每次启动检查 `status` 和 `used_pipeline`。覆盖模式将输出预填 NaN，累加模式将权重梯度预填 1。两种模式均独立启动两次，逐字节比较对应输出。
 - 小规模逐张量检查有限值，路由 dW 逐个原始专家检查。误差要求为 `||actual - ref||₂ ≤ 0.01 × ||ref||₂ + 1e-5`，额外检查被丢弃的 dP 为零，空专家权重梯度保持预期初值。`--case ep` 的 dX 和四项权重梯度要求精确相等，dP 的绝对和相对容差均为 `1e-5`。
-- 默认仅检查精度和确定性。追加 `--warmup 5 --loops 20` 对覆盖模式计时。单独计时可加 `--skip-precision`，此时不检查数值或确定性。各 rank 在事件区间外同步，使用 NPU Event 测量一次反向启动，每轮取所有 rank 的最大耗时，再计算均值和最近秩 P50、P95。单位为微秒。
-- rank 0 打印 JSON，`--output` 另存同一报告。报告记录配置、每个 rank 的物理行数、各梯度最大绝对误差和相对 L2 误差以及可选的原始耗时。任何状态、路径、精度或重复性检查失败都会使作业异常退出。
+- 默认检查精度和确定性。rank 0 打印 JSON，`--output` 另存同一报告。报告包括物理行数、各梯度最大绝对误差和相对 L2 误差。任何状态、路径、精度或重复性检查失败都会使作业异常退出。
+
+## 单算子性能测试
+
+在已加载 CANN 环境、`msprof` 可用的机器上运行。各 rank 由独立的 `msprof` 进程采集。修改 `EP` 可以切换模拟卡数。
+
+```sh
+runner=experiments/megamoegrad/tests/run_megamoegrad.py
+EP=2
+export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:19877
+torchrun --standalone --nproc-per-node="$EP" "$runner" \
+  --ep "$EP" --perf --profile-dir reports/raw --output "reports/ep${EP}-perf.json"
+# 单卡使用小规模用例
+python "$runner" --perf --output reports/small-perf.json
+```
+
+`--perf` 单独测普通核，跳过精度计算与校验。保留 `--loops 30` 作为等价入口。额外算子预热及其他正数循环次数会被拒绝。精度验证需单独执行一次不带性能参数的命令。
+
+采集进程预分配输入输出、工作区和两个 `[20000, 30000]` FP32 张量。各 rank 发起一次 HCCL AllReduce，随后仅调用一次 `torch.npu.synchronize()`。在同一条流上对相同输入连续下发 20 次 exp，再连续下发 30 次反向。批次内和末尾不打 Event、不读状态、不插入屏障或同步。性能子进程设置 `TASK_QUEUE_ENABLE=0`，让 PyTorch 的 exp 与直接调用 C 接口的反向按序下发，同时设置 `ASCEND_LAUNCH_BLOCKING=0`。
+
+批次提交函数直接返回。多卡独立进程退出时，DeepEP 的 `Runtime.close()` 会等待流完成以安全释放对称窗口，清理时间不计入目标核耗时。已有长驻运行时时可以直接调用 `case.enqueue_batch(group=hccl_group)`，窗口由调用方继续持有。
+
+父进程在采集进程退出后读取每个 rank 独立目录中的 `kernel_details*.csv`。独立 CANN msprof 导出 `op_summary*.csv` 时，使用其中目标核的 Task Start Time 和 Task Duration。只接受同一入口的 30 个独立时间戳，按时间排序后保留第 6～30 次。报告保留原始文件路径、每卡 25 个样本、最小值、中位数、最大值、变异系数、异常 rank 和轮次、每轮最快与最慢卡的耗时差以及最大差距。总体均值、P50、P95 使用各轮最慢卡耗时。详见下方离线分析。
+
+## 核内 Timer 采集与离线分析
+
+先重新运行 `bash build.sh`。在已有 HCCL 进程组和对称窗口的测试环境中，所有 rank 使用相同的窗口代次和调用顺序。以下示例复用已准备好的 `DeviceCase`。进程组必须和窗口的 rank 顺序一致，默认使用已初始化的 HCCL 全局组。仅用于 CPU 协调的 `StoreGroup` 不能执行 AllReduce。
+
+```python
+# case 来自 prepare_ep32(...) 或 prepare_random(...)
+traces = case.enqueue_timer(group=hccl_group, capacity=4096)
+```
+
+该接口提前分配输出、工作区、每次独立的 Timer 缓冲区及两个 `[20000, 30000]` FP32 张量。AllReduce 后执行唯一一次 `torch.npu.synchronize()`，在当前流连续下发 20 次 exp 和 30 次反向，直接返回设备张量。不要在采集过程中或末尾追加同步、精度检查、主机等待或读回。保留输入和映射至设备完成使用。
+
+快照导出放在采集流程外。可事先分配同形状、同类型的锁页 CPU 缓冲区 `snapshot`，在采集窗口外用同一条流异步提交 `snapshot.copy_(traces, non_blocking=True)`。仅在外部流程确认拷贝完成后保存 `np.save(f"rank{rank}.npy", snapshot.numpy())`，也可直接调用 `export_trace(snapshot[i], directory, step=i+1)`。解码器拒绝设备张量、异常状态、协议不匹配、缺失核和容量溢出。容量不足时增大 `capacity` 后重新采集。
+
+```sh
+cd experiments/megamoegrad
+python timer.py rank0.npy reports/timer
+python timer.py --kernel-details rank0/kernel_details.csv rank1/kernel_details.csv
+python tests/test_timer.py -v
+```
+
+- 单次快照导出第 1 次，连续采集只导出第 6～30 次。每轮的 `.csv` 保存逐核任务、原始 cycle、微秒、事件族和计时类别，`.summary.csv` 按核类型和任务汇总。每个 rank 的时间原点独立，不能直接对齐不同卡的绝对时间。
+- `.json` 可用 MindStudio Insight 或 Perfetto 打开。按 [DeepGEMM 的顺序](https://github.com/baimangmang3/DeepGEMM-Ascend-public/blob/5b92e1354ea343784a65ec564bdd7ff173cd4ca8/deep_gemm/mega/timer.py) 为每个 `group_XX` 排列 `AIC_0`、`AIV_0`、`AIV_1_Dispatch`、`AIV_1_SwiGLU`、`AIV_1_Combine`。反向的跨卡传输在 AIV0，AIV1 三轨分别展示输入准备、激活及梯度、结果归并。没有独立 CQE 任务时不建 CQE 轨。
+- 动态事件在各物理核内按事件族从 0 编号，共享专家单独编号。点击事件可查 `stage`、`slot`、`x`、`y` 和原始序号 `index`。整核区间和 AIV0 元数据子任务用同轨标记表示，时长在 `args.duration_us`。
+- `.tasks.csv` 给出每项任务最早起点到最晚终点的跨度，包含中间的等待或其他工作。带 `ISSUE` 的任务终点只代表下发结束。同一专家同一 GEMM 合并全部 tile，其他任务按专家槽和坐标分组。并行或嵌套任务的耗时不可相加作为算子延迟。
+- 历史波次数据可用 `python timer.py worker-0.npz reports/timer --worker-step 19` 单独转换第 19 轮。仅展示当时采集的专家任务活跃区间，`joined_cycles` 保存从波次开始到汇合的周期数。该格式没有完整的元数据、收尾和指令下发时间戳。
+- `--kernel-details` 使用外部 profiler 导出的文件，按 rank 顺序传入。每份文件应包含单一入口的 30 次调用。脚本按开始时间排序，剔除前 5 次，报告各 rank 的最小值、中位数、最大值和变异系数，并用 1.5 倍四分位距标记异常轮次。检查各轮最快与最慢 rank 的差距和最大差距所在轮次。样本不完整或混用普通与计时入口时应重新采集。
+- 离线测试使用 NumPy、Python 3.10+ 和 C++17 编译器。设备端结果一致性回归位于 `test_backward.py::test_timer_preserves_pipeline_results`，与性能采集分开执行。

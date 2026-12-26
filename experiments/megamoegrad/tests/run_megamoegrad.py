@@ -2,12 +2,15 @@
 
 import argparse
 import ctypes as ct
+from datetime import timedelta
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 
 import torch
 
@@ -16,6 +19,7 @@ if not __package__:
     sys.path.append(str(Path(__file__).resolve().parents[3]))
 
 from experiments.megamoegrad import Layout
+from experiments.megamoegrad.timer import CAPTURE_STEPS, DISCARD_STEPS, compare_ranks, rank_details
 from experiments.megamoegrad.tests import check_ep32
 from experiments.megamoegrad.tests.device_cases import prepare_random
 from experiments.megamoegrad.tests.reference import MODES
@@ -39,15 +43,19 @@ def parse_args(argv, world):
     parser.add_argument("--save-shared-gate-up", action=argparse.BooleanOptionalAction)
     parser.add_argument("--swiglu-limit", type=float)
     parser.add_argument("--skip-precision", action="store_true")
-    parser.add_argument("--warmup", type=int, default=3)
-    parser.add_argument("--loops", type=int, default=0, help="timed overwrite launches, disabled by default")
+    parser.add_argument("--perf", action="store_true", help="one isolated 30-launch profile, report steps 6..30")
+    parser.add_argument("--profile-dir", type=Path, default=Path("reports/megamoegrad"))
+    parser.add_argument("--warmup", type=int, choices=(0,), default=0, help="operator warmups are disabled")
+    parser.add_argument("--loops", type=int, choices=(0, CAPTURE_STEPS), default=0, help="--loops 30 implies --perf")
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     if not 1 <= world <= 64 or not 1 <= args.timeout <= 3600:
         parser.error("expected 1..64 ranks and timeout in [1,3600] seconds")
-    if args.loops < 0 or args.warmup < 0 or (args.skip_precision and not args.loops):
-        parser.error("use nonnegative iteration counts and enable precision or timing")
+    if args.perf or args.loops:
+        args.perf, args.skip_precision, args.loops = True, True, CAPTURE_STEPS
+    elif args.skip_precision:
+        parser.error("--skip-precision requires --perf")
     if args.swiglu_limit is not None and (not math.isfinite(args.swiglu_limit) or args.swiglu_limit <= 0):
         parser.error("--swiglu-limit must be finite and positive")
     if args.microbatch < 0 or (args.microbatch and not args.routes):
@@ -166,6 +174,69 @@ def timing_summary(samples):
     )
 
 
+def write_report(report, output):
+    encoded = json.dumps(report, indent=2, allow_nan=False)
+    if output:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(encoded + "\n", encoding="utf-8")
+    print(encoded, flush=True)
+
+
+def profile(args, world):
+    """Keep profiler startup, shutdown, CSV parsing and CPU aggregation outside the NPU worker."""
+    rank = int(os.environ.get("RANK", 0))
+    args.profile_dir.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix=f"rank{rank:04d}_", dir=args.profile_dir)).resolve()
+    # The kernel uses a direct C launch. Submit torch.exp directly too, so
+    # queued Python operators cannot be overtaken by the first mixed kernel.
+    env = dict(os.environ, MEGAMOEGRAD_PROFILE_WORKER="1", TASK_QUEUE_ENABLE="0", ASCEND_LAUNCH_BLOCKING="0")
+    subprocess.run(
+        [
+            "msprof",
+            f"--output={directory}",
+            "--type=text",
+            "--task-time=on",
+            sys.executable,
+            str(Path(__file__).resolve()),
+            *sys.argv[1:],
+        ],
+        env=env,
+        check=True,
+    )
+    local = rank_details(directory, rank)
+    if "timed" in local["name"].lower():
+        raise ValueError(f"unexpected instrumented kernel in ordinary performance capture: {directory}")
+    if world > 1:
+        from deep_ep._store import StoreGroup
+        from torch.distributed import TCPStore
+
+        store = TCPStore(
+            os.environ["MASTER_ADDR"],
+            int(os.environ["MASTER_PORT"]),
+            None,
+            False,
+            timedelta(seconds=args.timeout),
+            use_libuv=False,
+        )
+        # Use a different namespace from the worker's SHMEM bootstrap.
+        key = os.environ.get("TORCHELASTIC_RESTART_COUNT", "0")
+        group = StoreGroup(store, rank, world, prefix=f"megamoegrad/profiles/{key}", timeout=args.timeout, bf16=True)
+        results = group.all_gather(local, "profile")
+        group.close()
+    else:
+        results = [local]
+    if rank == 0:
+        report = compare_ranks(results)
+        report.update(
+            config=json.loads(json.dumps(vars(args), default=str)),
+            world=world,
+            capture_steps=CAPTURE_STEPS,
+            first_step=DISCARD_STEPS + 1,
+            timing=timing_summary([r["samples_us"] for r in results]),
+        )
+        write_report(report, args.output)
+
+
 def run(args, cfg, dev, group=None, runtime=None):
     rank, world = (group.rank(), group.size()) if group else (0, 1)
     barrier = group.barrier if group else lambda: None
@@ -182,38 +253,51 @@ def run(args, cfg, dev, group=None, runtime=None):
         peers = (storage.data_ptr(),)
     storage[:512].zero_()
     if args.case == "ep":
-        case = check_ep32.prepare_ep32(storage, peers, rank, args.routing_mode == "rank-balanced-tails", cfg)
+        case = check_ep32.prepare_ep32(
+            storage, peers, rank, args.routing_mode == "rank-balanced-tails", cfg, skip_precision=args.perf
+        )
     else:
         case = prepare_random(cfg, rank, storage, peers, args, ids)
+    if args.perf:
+        # HCCL and StoreGroup have different roles. No CPU validation,
+        # metadata reads or cross-rank reports in the performance worker.
+        case.enqueue_batch()
+        return case
     local = dict(rank=rank, rows=len(case.meta.rows))
     if args.case == "ep":
         local["replica_experts"] = case.meta.planned_input[rank].cpu().tolist()
         local["slot_rows"] = torch.bincount(case.meta.rows[:, 0].cpu().long(), minlength=2 * cfg.local).tolist()
-    if not args.skip_precision:
-        local["precision"] = case.validate(barrier)
-        local["bitwise_repeatable"] = True
-    if args.loops:
-        local["samples_us"] = case.measure(barrier, args.warmup, args.loops)
+    local["precision"] = case.validate(barrier)
+    local["bitwise_repeatable"] = True
     results = group.all_gather(local, "results") if group else [local]
-    report = dict(config=config, world=world, block_rows=256, used_pipeline=case.pipelined, ranks=results)
+    report = dict(config=config, world=world, block_rows=256, used_pipeline=case.used_pipeline, ranks=results)
     report["used_token256"] = report["used_pipeline"]  # Preserve existing report readers.
-    if args.loops:
-        report["timing"] = timing_summary([r["samples_us"] for r in results])
     if rank == 0:
-        encoded = json.dumps(report, indent=2, allow_nan=False)
-        if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(encoded + "\n", encoding="utf-8")
-        print(encoded, flush=True)
+        write_report(report, args.output)
 
 
 def main():
     world = int(os.environ.get("WORLD_SIZE", 1))
     args, cfg = parse_args(sys.argv[1:], world)
+    if args.perf and os.environ.get("MEGAMOEGRAD_PROFILE_WORKER") != "1":
+        return profile(args, world)
     import torch_npu  # noqa: F401
 
     dev = torch.device("npu", int(os.environ.get("LOCAL_RANK", 0)))
     torch.npu.set_device(dev)
+    if args.perf:
+        import torch.distributed as dist
+
+        init = dict(store=dist.HashStore(), rank=0, world_size=1) if world == 1 else {}
+        dist.init_process_group("hccl", timeout=timedelta(seconds=args.timeout), **init)
+    try:
+        _case = run_worker(args, cfg, dev, world)
+    finally:
+        if args.perf:
+            dist.destroy_process_group()
+
+
+def run_worker(args, cfg, dev, world):
     if world == 1:
         return run(args, cfg, dev)
     from deep_ep._store import StoreGroup
@@ -225,10 +309,14 @@ def main():
         capacity = (cfg.size + 511 + unit - 1) // unit * unit
         # bf16=True selects the training MTE window with support for >1 GiB.
         runtime = _MegaRuntime(group, capacity, timeout=args.timeout, bf16=True)
-        run(args, cfg, dev, group, runtime)
-        group.barrier("release-window")
+        case = run(args, cfg, dev, group, runtime)
+        # Resource teardown is separate from the enqueue-only workload. The
+        # training runtime owns the current stream and its mapped peer memory.
+        if not args.perf:
+            group.barrier("release-window")
         runtime.close()
         group.close()
+        return case
     except BaseException as exc:
         group.abort(str(exc))
         raise

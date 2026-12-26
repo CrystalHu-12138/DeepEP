@@ -4,7 +4,8 @@ import pytest
 import torch
 
 pytest.importorskip("torch_npu")
-from experiments.megamoegrad import Layout, SymBuffer, megamoe_backward, save_metadata
+from experiments.megamoegrad import Layout, SymBuffer, allocate_timer, megamoe_backward, save_metadata
+from experiments.megamoegrad.timer import decode
 from experiments.megamoegrad.tests.device_cases import prepare_random
 from experiments.megamoegrad.tests.reference import mx, ref
 from experiments.megamoegrad.tests.run_megamoegrad import parse_args
@@ -151,6 +152,14 @@ def test_gate_policies_and_determinism(options):
     case.validate(lambda: None)
 
 
+def test_more_than_eight_local_experts():
+    args, cfg = parse_args(["--seq", "41", "--expert-per-rank", "9", "--save-gmm1-output", "none"], 1)
+    storage = torch.zeros(cfg.size, dtype=torch.uint8, device="npu")
+    case = prepare_random(cfg, 0, storage, (storage.data_ptr(),), args)
+    case.meta.buffer.cores = 3
+    case.validate(lambda: None)
+
+
 def test_all_dropped_shared_only():
     args, cfg = parse_args(["--shared-expert", "fused", "--seq", "17"], 1)
     storage = torch.zeros(cfg.size, dtype=torch.uint8, device="npu")
@@ -189,7 +198,7 @@ def test_zero_effective_tokens(accumulate):
 
 
 def test_reject_overwritten_context_policy_and_aliasing():
-    args, cfg = parse_args(["--seq", "3", "--skip-precision", "--loops", "1"], 1)
+    args, cfg = parse_args(["--seq", "3", "--perf"], 1)
     storage = torch.zeros(cfg.size, dtype=torch.uint8, device="npu")
     case = prepare_random(cfg, 0, storage, (storage.data_ptr(),), args)
     b, out = case.meta.buffer, case.outputs(False)
@@ -201,15 +210,52 @@ def test_reject_overwritten_context_policy_and_aliasing():
         launch(out["dx"])
     with pytest.raises(ValueError, match="overlaps"):
         launch(b.x, **case.inputs)
+    with pytest.raises(ValueError, match="overlaps"):
+        launch(out["dx"], timer=out["dw1"], **case.inputs)
+    with pytest.raises(ValueError, match="timer"):
+        launch(out["dx"], timer=allocate_timer(b, capacity=16), **case.inputs)
     case.meta.rows.zero_()
     with pytest.raises(ValueError, match="overwritten"):
         launch(out["dx"], **case.inputs)
 
 
-@pytest.mark.parametrize("n", [3, 257, 513])
+def test_timer_preserves_pipeline_results():
+    # Correctness only. Make every output and input live through both launches.
+    args, cfg = parse_args(["--seq", "257", "--save-gmm1-output", "none"], 1)
+    storage = torch.zeros(cfg.size, dtype=torch.uint8, device="npu")
+    case = prepare_random(cfg, 0, storage, (storage.data_ptr(),), args)
+    b = case.meta.buffer
+    b.cores = 3
+    raw = allocate_timer(b, capacity=256)[0]
+    normal, timed = case.outputs(False), case.outputs(False)
+    for out, trace in ((normal, False), (timed, raw)):
+        megamoe_backward(
+            b, case.dy, out["dx"], out["dp"], out["dw1"], out["dw2"], case.meta, timer=trace, **case.inputs
+        )
+    for name in normal:
+        assert torch.equal(normal[name].view(torch.uint8), timed[name].view(torch.uint8))
+    events = decode(raw.cpu())
+    assert {e.path for e in events} == {"pipeline"}
+    assert {e.core for e in events if e.lane == "AIV0" and e.stage == "Metadata"} == set(range(b.cores))
+    assert all(e.issue for e in events if e.lane == "AIC" and e.slot != -2)
+    assert all(e.issue for e in events if e.stage in {"PackX", "GatherDp", "Combine"})
+    assert not any(e.issue for e in events if e.stage in {"ActivationGrad", "PutDx", "GetPair"})
+    assert {"DownDgrad", "Recompute", "GateUpDgrad", "DownWgrad", "GateUpWgrad"} <= {
+        e.stage for e in events if e.lane == "AIC"
+    }
+    assert {"GetPair", "PutDx", "PutDp"} <= {e.stage for e in events if e.lane == "AIV0"}
+    assert {"PackW2", "PackX", "PackW1Transposed", "ActivationGrad", "GatherDp", "Combine"} <= {
+        e.stage for e in events if e.lane == "AIV1"
+    }
+    for slot in range(cfg.local):
+        tiles = [(e.x, e.y) for e in events if e.slot == slot and e.stage == "DownDgrad"]
+        assert sorted(tiles) == [(0, 0), (1, 0)]
+        assert sum(e.stage == "Recompute" and e.slot == slot for e in events) == 4
+
+
+@pytest.mark.parametrize("n", [3, 257, 513, 8193])
 def test_l1_tile_ring(n):
-    # Dgrad chains have 6 and 8 physical K steps. Each 256-row Wgrad block
-    # has two steps, so the prefetch ring can span adjacent output tiles.
+    # Wgrad walks the complete K chain, including a 33rd partial panel at 8193 rows.
     args, cfg = parse_args(
         ["--hidden", "768", "--ffn", "512", "--expert-per-rank", "1", "--topk", "1", "--seq", str(n)], 1
     )
@@ -220,7 +266,7 @@ def test_l1_tile_ring(n):
     case.launch(first, False, lambda: None)
     case.check(first, False)
 
-    # Reassign output tiles to change slot reuse and the length of the last wave.
+    # Reassign the same output tiles to three workers and check deterministic reduction.
     again = case.outputs(False)
     case.meta.buffer.cores = 3
     case.launch(again, False, lambda: None)

@@ -8,7 +8,7 @@ import torch
 from experiments.megamoegrad import Layout
 from . import check_ep32 as full
 from . import reference as cpu
-from .device_cases import error_metrics, expect_pipeline
+from .device_cases import error_metrics
 from .run_megamoegrad import load_routes, parse_args, timing_summary
 
 
@@ -181,16 +181,9 @@ def test_ep_replica_coverage(world, local, n, k, tails):
 @pytest.mark.parametrize("tails", [False, True])
 def test_default_pipeline_is_independent_of_ep(world, tails):
     rows, ids, plan = full.forward_fixture(world - 1, tails, world)
-    assert expect_pipeline(full.LAYOUT, [rows])
+    assert rows.size(0) == full.T * full.K
     assert plan.numel() == world * full.L
     assert ids.shape == (full.T, full.K)
-
-
-def test_block_mask_capacity_is_collective():
-    rows = torch.zeros(8193, 4, dtype=torch.int32)
-    assert expect_pipeline(full.LAYOUT, [rows[:8192], rows[:257]])
-    assert not expect_pipeline(full.LAYOUT, [rows[:257], rows])
-    assert not expect_pipeline(full.LAYOUT, [rows[:257], rows[:0]])
 
 
 def test_ep_runner_uses_torchrun_world_and_dimensions():
@@ -238,6 +231,9 @@ def test_runner_shapes_and_unsupported_combinations():
     for options in (
         ["--case", "ep32"],
         ["--skip-precision"],
+        ["--perf", "--warmup", "1"],
+        ["--loops", "29"],
+        ["--loops", "31"],
         ["--swiglu-limit", "nan"],
         ["--save-shared-gate-up"],
         ["--topk", "17"],

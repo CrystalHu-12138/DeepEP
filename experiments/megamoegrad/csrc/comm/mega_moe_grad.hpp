@@ -7,9 +7,9 @@ namespace deep_ep::mega_moe_grad::comm {
 
 constexpr uint32_t kCopyStageBytes = 32 * 1024;
 constexpr uint64_t kPeerTimeoutCycles = 30'000'000'000ull;
-enum class Transfer : uint32_t { kWindow, kGetPair, kPutDx, kPutDp };
+enum class Transfer : uint32_t { kWindow, kGetPair, kPutDx };
 
-// AIV0 stripes contiguous weight windows across groups. For A12, A5 and
+// AIV0 stripes contiguous weight windows across groups. For A12 and
 // A7 each group owns entire rows and resolves the forward route on device.
 template <Transfer kOp>
 __aicore__ inline void transfer(const KernelArgs& args, const Workspace& workspace, uint64_t src, uint64_t dst,
@@ -34,8 +34,7 @@ __aicore__ inline void transfer(const KernelArgs& args, const Workspace& workspa
             } else {
                 const uint64_t route_idx = token_idx * config.num_topk + asc_load_dev(&row->topk_idx);
                 from += row_idx * num_bytes;
-                to = kOp == Transfer::kPutDx ? workspace.dx.address(peer, route_idx)
-                                             : workspace.dp.address(peer, route_idx);
+                to = workspace.dx.address(peer, route_idx);
             }
         }
         for (uint64_t offset = kWindow ? core_idx * kCopyStageBytes : 0; offset < num_bytes; offset += step) {
@@ -56,11 +55,16 @@ __aicore__ inline void transfer(const KernelArgs& args, const Workspace& workspa
 
 // Each peer is the only writer of its generation. A faster rank may
 // already have published the next generation by the time we poll.
-__aicore__ inline bool sync_peers(const KernelArgs& args, const Workspace& workspace)
+template <typename Timer>
+__aicore__ inline bool sync_peers(const KernelArgs& args, const Workspace& workspace, Timer& timer, timing::Stage stage)
 {
+    timer.begin();
     sync_groups();
     const auto& config = workspace.config;
-    if (config.num_ranks == 1) return true;
+    if (config.num_ranks == 1) {
+        timer.end(stage);
+        return true;
+    }
     const auto base = args.local_base();
     if ASC_IS_AIV {
         if (block_idx == 0 && asc_get_sub_block_id() == 0) {
@@ -81,38 +85,10 @@ __aicore__ inline bool sync_peers(const KernelArgs& args, const Workspace& works
         }
     }
     sync_groups();
+    timer.end(stage);
     return !(workspace.status.load(base) & layout::kPeerTimeout);
 }
 
-// W assigns one A68 slot per active (compute rank, replica) in rank order.
-__aicore__ inline void distribute_weights(const KernelArgs& args, const Workspace& workspace)
-{
-    const auto& config = workspace.config;
-    const auto base = args.local_base();
-    uint32_t count = 0;
-    for (uint32_t peer_idx = 0; peer_idx < config.num_ranks; ++peer_idx) {
-        const auto peer = args.peers[peer_idx];
-        if (peer_idx == config.rank_idx) continue;
-        for (uint32_t j = 0; j < config.num_local_experts; ++j) {
-            const uint32_t request = workspace.replica_request.load(peer, j);
-            if (!request || (request - 1) / config.num_local_experts != config.rank_idx) continue;
-            if (count == config.num_return_slots) {
-                if (block_idx == 0) workspace.error.store(base, workspace.error.load(base) | layout::kNoReturnSlot);
-                return;
-            }
-            const uint32_t home = (request - 1) % config.num_local_experts;
-            if (block_idx == 0) {
-                workspace.home_expert.store(base, home, count);
-                workspace.return_slot.store(peer, count, j);
-            }
-            transfer<Transfer::kWindow>(args, workspace, workspace.weights.address(base, home),
-                                        workspace.weights.address(peer, config.num_local_experts + j),
-                                        workspace.weights.stride_bytes);
-            ++count;
-        }
-    }
-    if (block_idx == 0) workspace.num_contributors.store(base, count);
-}
 }  // namespace deep_ep::mega_moe_grad::comm
 
 namespace deep_ep::mega_moe_grad::pipeline {
@@ -122,31 +98,39 @@ using comm::transfer;
 
 // Every AIV0 owns a disjoint stripe. Only the last completion publishes
 // both the weight and its scale to the remote AIV1 queue.
-__aicore__ inline void send_weight(const KernelArgs& a, const Workspace& w, uint32_t j, uint32_t part)
+template <typename Timer>
+__aicore__ inline void send_weight(const KernelArgs& a, const Workspace& w, uint32_t j, uint32_t part, Timer& timer)
 {
     const auto base = a.local_base();
-    auto q = &get_ptr<Arena>(a.scratch)->queues;
+    const uint32_t local = a.config.num_local_experts;
+    const auto& q = w.arena;
     uint32_t count = w.num_contributors.load(base);
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t target = load(&q->target[i]);
-        if (target % L != j) continue;
-        uint64_t peer = a.peers[target / L];
-        uint64_t src = w.weights.address(base, w.home_expert.load(base, i)), dst = w.weights.address(peer, L + j);
+        uint32_t target = q.target.load(a.scratch, i);
+        if (target % local != j) continue;
+        timer.begin();
+        uint64_t peer = a.peers[target / local];
+        const uint32_t home = w.home_expert.load(base, i);
+        uint64_t src = w.weights.address(base, home), dst = w.weights.address(peer, local + j);
         uint64_t data = part ? 0 : w.expert.w2, sf = part ? w.expert.sf1 : w.expert.sf2;
-        uint64_t bytes = part ? 2 * H * I : H * I;
+        uint64_t bytes = part ? 2 * w.weight_elements : w.weight_elements;
         transfer<Transfer::kWindow>(a, w, src + data, dst + data, bytes);
         transfer<Transfer::kWindow>(a, w, src + sf, dst + sf, bytes / 32);
         flush();
-        if (last(&q->weights[i][part], a.config.num_aic)) w.weight_ready.store(peer, 1, 2 * j + part);
+        if (last(q.sent.get_ptr(a.scratch, 2 * i + part), a.config.num_aic))
+            w.weight_ready.store(peer, 1, 2 * j + part);
+        timer.end(part ? timing::kSendW1 : timing::kSendW2, home, target / local, j);
     }
 }
 
-__aicore__ inline void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t b)
+template <typename Timer>
+__aicore__ inline void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t b, Timer& timer)
 {
-    transfer<Transfer::kGetPair>(a, w, 0, addr(&e.panels[b].pair[0][0]), w.pair.stride_bytes, e.first + b * B,
-                                 e.count(b));
+    timer.begin();
+    transfer<Transfer::kGetPair>(a, w, 0, e.panel(b).pair, w.pair.stride_bytes, e.first + b * B, e.count(b));
     flush();
-    if (last(&e.state->block[b].arrived, e.workers)) publish(&e.state->pairs, b);
+    if (last(&e.block[b].arrived, e.workers)) asc_atomic_add(&e.state->pairs, 1u);
+    timer.end(timing::kGetPair, e.slot, b, e.count(b));
 }
 
 __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t part, uint32_t i)
@@ -155,19 +139,19 @@ __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Exper
     if (part == kDp) {
         // A5 is a single FP32 per inverse route. Do not send line padding.
         auto rows = get_ptr<layout::SourceRow>(a.rows) + e.first + i * B;
-        auto src = get_ptr<uint32_t>(addr(e.panels[i].dp));
+        auto src = get_ptr<uint32_t>(e.panel(i).dp);
         for (uint32_t r = block_idx; r < e.count(i); r += e.workers) {
             uint64_t peer = a.peers[load(&rows[r].src_rank_idx)];
             uint32_t route = load(&rows[r].token_idx) * a.config.num_topk + load(&rows[r].topk_idx);
             asc_store_dev(get_ptr<uint32_t>(w.dp.address(peer, route)), load(src + r));
         }
     } else if (part == kDx) {
-        transfer<Transfer::kPutDx>(a, w, addr(&e.panels[i].wire[0][0]), 0, H * 2, e.first + i * B, e.count(i));
+        transfer<Transfer::kPutDx>(a, w, e.panel(i).pair, 0, e.h * 2, e.first + i * B, e.count(i));
     } else {
-        uint32_t j = e.slot - L, owner = (w.replica_request.load(base, j) - 1) / L;
+        uint32_t j = e.slot - e.local, owner = (w.replica_request.load(base, j) - 1) / e.local;
         uint64_t dst = w.dw.address(a.peers[owner], w.return_slot.load(base, j));
-        constexpr uint32_t bytes = 128 * H * sizeof(float);
-        uint64_t offset = (part == kDw2 ? 2ull * I * H * sizeof(float) : 0) + i * bytes;
+        const uint64_t bytes = 128ull * (part == kDw2 ? e.h : 2 * e.width) * sizeof(float);
+        uint64_t offset = (part == kDw2 ? 2 * w.weight_elements * sizeof(float) : 0) + i * bytes;
         transfer<Transfer::kWindow>(a, w, addr(e.dw1) + offset, dst + offset, bytes);
     }
     flush();
@@ -176,28 +160,44 @@ __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Exper
 // Each AIV0 keeps its own acknowledgements. A missing part does not
 // prevent other ready rows or slots from using this core's DMA banks.
 struct Returns {
-    uint32_t sent[4] = {};
+    Window jobs[4];
+    bool initialized = false;
 
-    __aicore__ bool complete(const Expert& e) const
+    __aicore__ bool complete(const Expert& e)
     {
-        return !e.blocks || (sent[kDp] == all(e.blocks) && sent[kDx] == all(e.blocks) &&
-                             (!e.replica || (sent[kDw2] == all(M2) && sent[kDw1] == all(M1))));
+        if (!e.blocks) return true;
+        if (!initialized) {
+            jobs[kDp].init(e.blocks);
+            jobs[kDx].init(e.blocks);
+            if (e.replica) {
+                jobs[kDw2].init(e.width / 128);
+                jobs[kDw1].init(e.h / 128);
+            }
+            initialized = true;
+        }
+        return !(jobs[kDp].bits | jobs[kDx].bits | jobs[kDw1].bits | jobs[kDw2].bits);
     }
 
-    __aicore__ bool issue(const KernelArgs& a, const Workspace& w, const Expert& e)
+    template <typename Timer>
+    __aicore__ bool issue(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer)
     {
         for (uint32_t part = 0; part < 4; ++part) {
-            const bool weight = part == kDw2 || part == kDw1;
-            if (weight && !e.replica) continue;
-            uint32_t ready = weight ? all(part == kDw2 ? M2 : M1) : load(part == kDp ? &e.state->dp : &e.state->dx);
-            ready &= ~sent[part];
-            while (ready) {
-                uint32_t i = __builtin_ctz(ready);
-                ready &= ready - 1;
-                if (weight && !pipeline::complete(part == kDw2 ? &e.state->dw2[i] : &e.state->dw1[i])) continue;
+            auto& job = jobs[part];
+            for (uint32_t mask = job.bits; mask; mask &= mask - 1) {
+                uint32_t i = job.index(mask);
+                const bool weight = part == kDw2 || part == kDw1;
+                if (weight) {
+                    uint32_t cols = part == kDw2 ? e.q : 2 * e.j;
+                    uint32_t first = part == kDw2 ? 0 : 2 * e.j * e.q;
+                    if (!pipeline::complete(e.dw_done + first + i * cols, cols)) continue;
+                } else if (!load(part == kDp ? &e.block[i].dp : &e.block[i].dx))
+                    continue;
                 asc_sync_data_barrier(DSB_DDR);
+                timer.begin();
                 send(a, w, e, part, i);
-                sent[part] |= 1u << i;
+                constexpr uint32_t stages[] = {timing::kPutDw2, timing::kPutDp, timing::kPutDx, timing::kPutDw1};
+                timer.end(stages[part], e.slot, i, weight ? 128 : e.count(i));
+                job.pop(mask);
                 return true;
             }
         }
@@ -212,39 +212,44 @@ __aicore__ inline bool expired(const KernelArgs& a, const Workspace& w, uint64_t
     return true;
 }
 
-__aicore__ inline void communicate(const KernelArgs& a, const Workspace& w)
+template <typename Timer>
+__aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Timer& timer)
 {
-    for (uint32_t j = 0; j < L; ++j) {
-        Expert e(a, w, L + j);
-        send_weight(a, w, j, 0);
-        if (e.blocks) dispatch(a, w, e, 0);
-        send_weight(a, w, j, 1);
-        for (uint32_t b = 1; b < e.blocks; ++b) dispatch(a, w, e, b);
+    const uint32_t local = a.config.num_local_experts;
+    for (uint32_t j = 0; j < local; ++j) {
+        Expert e(a, w, local + j);
+        send_weight(a, w, j, 0, timer);
+        if (e.blocks) dispatch(a, w, e, 0, timer);
+        send_weight(a, w, j, 1, timer);
+        for (uint32_t b = 1; b < e.blocks; ++b) dispatch(a, w, e, b, timer);
     }
-    Returns queue[2 * L]{};
-    uint32_t done = 0;
-    uint64_t start = asc_get_system_cycle();
-    while (done != all(2 * L)) {
-        bool progress = false;
-        for (uint32_t i = 0; i < 2 * L; ++i) {
-            if ((done & (1u << i)) || (i >= L && !(done & (1u << (i - L))))) continue;
-            Expert e(a, w, (i + L) % (2 * L));
-            if (queue[i].complete(e)) {
-                if (i < L) {
-                    Expert home(a, w, i);
-                    for (uint32_t b = 0; b < home.blocks; ++b) dispatch(a, w, home, b);
+    for (uint32_t first = 0; first < local; first += kSlotsPerWindow) {
+        const uint32_t count = local - first < kSlotsPerWindow ? local - first : kSlotsPerWindow;
+        Returns queue[2 * kSlotsPerWindow]{};
+        uint32_t done = 0;
+        uint64_t start = asc_get_system_cycle();
+        while (done != all(2 * count)) {
+            bool progress = false;
+            for (uint32_t i = 0; i < 2 * count; ++i) {
+                if ((done & (1u << i)) || (i >= count && !(done & (1u << (i - count))))) continue;
+                Expert e(a, w, first + (i < count ? local + i : i - count));
+                if (queue[i].complete(e)) {
+                    if (i < count) {
+                        Expert home(a, w, first + i);
+                        for (uint32_t b = 0; b < home.blocks; ++b) dispatch(a, w, home, b, timer);
+                    }
+                    done |= 1u << i;
+                    progress = true;
+                } else {
+                    progress = queue[i].issue(a, w, e, timer);
                 }
-                done |= 1u << i;
-                progress = true;
-            } else {
-                progress = queue[i].issue(a, w, e);
+                if (progress) break;
             }
-            if (progress) break;
+            if (progress)
+                start = asc_get_system_cycle();
+            else if (expired(a, w, start))
+                return;
         }
-        if (progress)
-            start = asc_get_system_cycle();
-        else if (expired(a, w, start))
-            return;
     }
 }
 
