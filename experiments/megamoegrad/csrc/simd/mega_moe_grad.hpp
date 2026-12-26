@@ -40,9 +40,18 @@ __simt_callee__ __aicore__ inline uint8_t encode_fp8(float x, uint32_t e)
 
 __simt_callee__ __aicore__ inline float decode_fp8(uint8_t q, uint8_t sf)
 {
-    uint32_t mag = q & 127;
-    float x = mag < 8 ? float(mag) * (1.0f / 512) : __uint_as_float((mag + 960u) << 20);
-    return ldexpf(q & 128 ? -x : x, int(sf) - 127);
+    const uint32_t mag = q & 127, sign = uint32_t(q & 128) << 24;
+    const uint32_t bits = mag < 8 ? __float_as_uint(float(mag) * 0x1p-9f) : (mag + 960u) << 20;
+    // E4M3 exponents range from -9 to +8. Scaling in this interval is exact.
+    if (uint32_t(sf) - 10u <= 236u)
+        return __uint_as_float(sign | bits) * __uint_as_float(uint32_t(sf) << 23);
+    if (!mag) return __uint_as_float(sign);
+    const int exp = int(bits >> 23) + int(sf) - 127;
+    const uint32_t mantissa = bits & 0x7fffffu;
+    // Even the smallest nonzero value is 2^-136. No significand bits are lost.
+    if (exp <= 0) return __uint_as_float(sign | ((0x800000u | mantissa) >> (1 - exp)));
+    if (exp >= 255) return __uint_as_float(sign | 0x7f800000u);
+    return __uint_as_float(sign | (uint32_t(exp) << 23) | mantissa);
 }
 
 // One warp writes a complete 32-element MX group. A12 holds two
@@ -72,7 +81,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_make_pair(__gm__ u
 // without a separate transpose or a global scale-permutation pass.
 // DX reduces along columns. DW threads own adjacent columns and each
 // thread reduces 32 successive rows to preserve coalesced GM accesses.
-template <bool kWeightGrad>
+template <bool kWeightGrad, bool kFullWeight = false>
 __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_pack(__gm__ uint8_t* src, __gm__ uint8_t* sf,
                                                                    __gm__ uint8_t* dst, Format format, uint32_t lines,
                                                                    uint32_t depth, uint32_t pitch, uint32_t tile,
@@ -82,18 +91,43 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_pack(__gm__ uint8_
     constexpr uint32_t kWorkers = kWeightGrad ? kNumThreads : kNumWarps;
     const uint32_t steps = kWeightGrad ? layout::BLOCK_M / kTileK : (depth + kTileK - 1) / kTileK;
     const uint32_t groups = steps * kGroupsPerTile;
-    const uint32_t padded = (lines + tile - 1) / tile * tile;
+    // All callers use 128 or 256 lines per tile.
+    const uint32_t padded = (lines + tile - 1) & ~(tile - 1);
     const uint32_t lane = threadIdx.x % kWarpSize;
     const uint32_t worker_idx = kWeightGrad ? threadIdx.x : threadIdx.x / kWarpSize;
-    for (uint32_t task = core_idx * kWorkers + worker_idx; task < padded * groups; task += num_aic * kWorkers) {
-        const uint32_t line = kWeightGrad ? task % padded : task / groups;
-        const uint32_t g = kWeightGrad ? task / padded : task % groups;
-        const uint32_t l = line % tile, j = g % kGroupsPerTile;
-        const uint64_t tile_idx = uint64_t(line / tile) * steps + g / kGroupsPerTile;
+    // Decompose the starting task and stride once. Carry into the next row
+    // without dividing by a runtime shape on each iteration.
+    const uint32_t span = kWeightGrad ? padded : groups;
+    if (!span) return;
+    const uint32_t first = core_idx * kWorkers + worker_idx, stride = num_aic * kWorkers;
+    const uint32_t advance = stride / span, delta = stride - advance * span;
+    uint32_t outer = first / span, inner = first - outer * span;
+    constexpr uint32_t rows = kFullWeight ? kMxGroupSize : 1;
+    while (outer < (kWeightGrad ? groups : padded / rows)) {
+        const uint32_t line = kWeightGrad ? inner : outer * rows;
+        const uint32_t g = kWeightGrad ? outer : inner;
+        inner += delta;
+        outer += advance + (inner >= span);
+        if (inner >= span) inner -= span;
+        const uint32_t l = line & (tile - 1), j = g % kGroupsPerTile;
+        const uint64_t tile_idx = uint64_t(line >> (tile == 128 ? 7 : 8)) * steps + g / kGroupsPerTile;
         auto out = dst + tile_idx * tile * (kTileK + kGroupsPerTile);
         // L1 scale layout [line / 16, K / 64, 16, 2], following the NZ data.
         const uint32_t s = tile * kTileK + ((l / 16 * (kGroupsPerTile / 2) + j / 2) * 16 + l % 16) * 2 + j % 2;
-        if constexpr (kWeightGrad) {
+        if constexpr (kFullWeight) {
+            // One warp rotates a 32x32 block from per-column to per-row
+            // scales. Reuse each column exponent across all 32 source rows.
+            const uint32_t k = g * kMxGroupSize + lane;
+            const uint8_t scale = sf[(line / kMxGroupSize) * depth + k];
+            const uint32_t pos = (j * tile + l) * kMxGroupSize + lane;
+#pragma unroll 4
+            for (uint32_t i = 0; i < kMxGroupSize; ++i) {
+                float x = decode_fp8(src[(line + i) * depth + k], scale);
+                uint32_t e = get_scale_exponent(asc_reduce_max(fabsf(x)));
+                out[pos + i * kMxGroupSize] = encode_fp8(x, e);
+                if (!lane) out[s + (i / 16) * 64 + (i % 16) * 2] = e;
+            }
+        } else if constexpr (kWeightGrad) {
             float values[kMxGroupSize];
             float amax = 0;
 #pragma unroll
@@ -266,6 +300,13 @@ template <bool kDw>
 __aicore__ inline void pack(uint64_t src, uint64_t dst, Format fmt, uint32_t lines, uint32_t depth, uint32_t tile,
                             uint32_t idx = 0, uint32_t workers = 1, uint64_t sf = 0, uint32_t pitch = 0)
 {
+    if constexpr (!kDw) {
+        if (fmt == Format::kWeight && !(lines & (tile - 1)) && !(depth % 128)) {
+            asc_vf_call<simd::vf_pack<false, true>>(cce::dim3(256), get_ptr<uint8_t>(src), get_ptr<uint8_t>(sf),
+                                                    get_ptr<uint8_t>(dst), fmt, lines, depth, pitch, tile, idx, workers);
+            return;
+        }
+    }
     asc_vf_call<simd::vf_pack<kDw>>(cce::dim3(256), get_ptr<uint8_t>(src), get_ptr<uint8_t>(sf), get_ptr<uint8_t>(dst),
                                     fmt, lines, depth, pitch, tile, idx, workers);
 }

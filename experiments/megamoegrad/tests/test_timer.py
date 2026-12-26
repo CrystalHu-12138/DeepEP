@@ -371,6 +371,17 @@ int main() {
         raw[:, 2, 2] &= ~timer.ISSUE
         self.assertFalse(any(e.issue for e in timer.decode(raw)))
 
+    def test_weight_pack_tracks(self):
+        for stage, name in (
+            ("PackW1", "GMM1_PROLOGUE_W1"),
+            ("PackW2", "GMM2_PROLOGUE_W2"),
+            ("PackW1Transposed", "GMM1_PROLOGUE_W1_TRANSPOSED"),
+        ):
+            for slot, prefix in ((-1, "AIV_SHARED_"), (0, "AIV_")):
+                event = timer.Event(0, "pipeline", 0, "AIV1", 0, stage, slot, 0, 0, 100, 150)
+                self.assertEqual(timer._family(event), (prefix + name, "completion"))
+                self.assertEqual(timer.TRACKS[timer._track(event)], "AIV_1_Dispatch")
+
     def test_legacy_worker(self):
         cycles = np.zeros((30, 3, 2, 1, 8), dtype=np.int64)
         cycles[18] = 3000, 3200, 3500, 0, 512, 0x40000, 2, 0x800
