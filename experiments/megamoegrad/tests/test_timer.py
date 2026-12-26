@@ -60,6 +60,10 @@ class TimerTest(unittest.TestCase):
                 event = timer.Event(0, "pipeline", 0, lane, 1, stage, 0, 0, 0, 100, 150, True)
                 self.assertEqual(timer._track(event), 2 if stage == "ClearReturns" and lane == "AIV1" else track)
                 self.assertEqual(timer._family(event)[1], "issue")
+                if stage == "GatherDp":
+                    drained = event._replace(issue=False)
+                    self.assertEqual(timer._family(drained), ("AIV_COMBINE_GATHER_DP", "completion"))
+                    self.assertEqual(timer._track(drained), track)
                 if stage == "Combine":
                     self.assertEqual(timer._family(event), ("AIV_COMBINE_ISSUE", "issue"))
                     self.assertEqual(timer._details(event)["implementation"], "SIMT")

@@ -6,7 +6,7 @@
 
 可先运行 `python experiments/megamoegrad/tests/test_pipeline.py`。它用 C++17 编译实际调度器，模拟就绪信号，在 1、3、32、64 个核组下检查任务的坐标、覆盖和唯一性，包括单槽 8193 行、共享分支 16385 行、GateUp 重算和冻结共享梯度。该项不依赖 CANN 或 PyTorch。
 
-运行 `python experiments/megamoegrad/tests/test_combine.py` 可用 C++17 在 CPU 上逐位对比八路 SIMD Combine 和原 SIMT 路径，覆盖共享分支、跨面板、尾列、舍入中点和 dW 槽隔离。
+运行 `python experiments/megamoegrad/tests/test_combine.py` 可用 C++17 在 CPU 上逐位对比八路 SIMD Combine 和原 SIMT 路径，覆盖共享分支、跨面板、尾列、舍入中点、低 16 KiB 保留区和 dW 事件隔离。
 
 后续参考测试需要支持 `torch.float8_e4m3fn` 的 PyTorch、pytest 和 NumPy。CPU 用例不依赖 torch_npu，也不加载设备动态库。
 

@@ -62,7 +62,7 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out, timer
 
 每组按 AIC、AIV0、AIV1 顺序记录。每个任务保存起止 cycle、任务 ID、专家槽和两个坐标。专家槽 −1 为共享专家，−2 为全局任务。协议 `0x4d470002` 用任务 ID 的第 31 位标记 `ISSUE`。离线工具兼容旧协议 `0x4d470001`，保留旧记录的计时边界。
 
-TopK 为 8 且 H 为 64 的倍数时，`AIV_COMBINE` 计时到三个 SIMD 槽全部写回完成。其他配置的 `AIV_COMBINE_ISSUE` 记录 SIMT 下发区间。
+TopK 为 8 且 H 为 64 的倍数时，`AIV_COMBINE` 计时到两个 SIMD 槽全部写回完成。GatherDp 在进入 Combine 前完成，dW 在 Combine 写回后复用 UB。其他配置的 `AIV_COMBINE_ISSUE` 记录 SIMT 下发区间。
 
 `ISSUE` 记录标量侧下发区间。Cube 从输入就绪屏障后计到 GEMM 调用返回，后续 `retire` 的写回同步和发布不计入该区间。已有完成点的 Vector 和通信任务计至原有完成点。AIV0 的 `AIV_METADATA` 覆盖整个元数据构建，包含内部等待。AIC 的 `AIC_END_SYNC` 对应计算结束后的 `SyncReturns`，多卡回收阶段另记 `AIC_RETIRE_SYNC`。
 
