@@ -81,12 +81,22 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_make_pair(__gm__ u
 // without a separate transpose or a global scale-permutation pass.
 // DX reduces along columns. DW threads own adjacent columns and each
 // thread reduces 32 successive rows to preserve coalesced GM accesses.
-template <bool kWeightGrad, bool kFullWeight = false>
+template <bool kWeightGrad, bool kFullWeight = false, uint32_t kStripeTile = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_pack(__gm__ uint8_t* src, __gm__ uint8_t* sf,
                                                                    __gm__ uint8_t* dst, Format format, uint32_t lines,
                                                                    uint32_t depth, uint32_t pitch, uint32_t tile,
                                                                    uint32_t core_idx, uint32_t num_aic)
 {
+    // Complete FP32 activation tiles have no padding. Fold the format, stride
+    // and ownership into the VF so each unrolled load has a constant offset.
+    if constexpr (kStripeTile) {
+        static_assert(kStripeTile == 128 || kStripeTile == 256);
+        format = Format::kFloat;
+        lines = depth = layout::BLOCK_M;
+        tile = kStripeTile;
+        core_idx = 0;
+        num_aic = 1;
+    }
     constexpr uint32_t kTileK = 128, kGroupsPerTile = kTileK / kMxGroupSize;
     constexpr uint32_t kWorkers = kWeightGrad ? kNumThreads : kNumWarps;
     const uint32_t steps = kWeightGrad ? layout::BLOCK_M / kTileK : (depth + kTileK - 1) / kTileK;
@@ -134,7 +144,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_pack(__gm__ uint8_
             for (uint32_t i = 0; i < kMxGroupSize; ++i) {
                 uint32_t k = g * kMxGroupSize + i;
                 float x = 0;
-                if (k < depth && line < lines) {
+                if (kStripeTile || (k < depth && line < lines)) {
                     if (format == Format::kPair) {
                         auto row = src + uint64_t(k) * pitch;
                         x = decode_fp8(row[line], row[lines + line / 32]);
@@ -156,7 +166,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void vf_pack(__gm__ uint8_
         } else {
             uint32_t k = g * kMxGroupSize + lane;
             uint32_t pos = (j * tile + l) * kMxGroupSize + lane;
-            bool valid = line < lines && k < depth;
+            bool valid = kStripeTile || (line < lines && k < depth);
             if (format == Format::kPair || format == Format::kWeightTransposed) {
                 // F1/F2 and saved forward weights already use this K axis.
                 auto row = src + uint64_t(line) * pitch;
@@ -304,6 +314,20 @@ template <bool kDw>
 __aicore__ inline void pack(uint64_t src, uint64_t dst, Format fmt, uint32_t lines, uint32_t depth, uint32_t tile,
                             uint32_t idx = 0, uint32_t workers = 1, uint64_t sf = 0, uint32_t pitch = 0)
 {
+    if (fmt == Format::kFloat && lines == B && depth == B && !idx && workers == 1) {
+        if constexpr (kDw) {
+            if (tile == 128) {
+                asc_vf_call<simd::vf_pack<true, false, 128>>(cce::dim3(256), get_ptr<uint8_t>(src), get_ptr<uint8_t>(sf),
+                    get_ptr<uint8_t>(dst), fmt, B, B, pitch, 128, 0, 1);
+                return;
+            }
+        }
+        if (tile == 256) {
+            asc_vf_call<simd::vf_pack<kDw, false, 256>>(cce::dim3(256), get_ptr<uint8_t>(src), get_ptr<uint8_t>(sf),
+                get_ptr<uint8_t>(dst), fmt, B, B, pitch, 256, 0, 1);
+            return;
+        }
+    }
     if constexpr (!kDw) {
         if (fmt == Format::kWeight && !(lines & (tile - 1)) && !(depth % 128)) {
             asc_vf_call<simd::vf_pack<false, true>>(cce::dim3(256), get_ptr<uint8_t>(src), get_ptr<uint8_t>(sf),

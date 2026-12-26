@@ -84,7 +84,31 @@ void check(unsigned lines, unsigned depth, unsigned tile, unsigned cores) {
     }
 }
 
+template<bool dw, unsigned tile>
+void check_stripe() {
+    std::vector<float> src(256 * 256);
+    std::mt19937 rng(17);
+    for (auto& f : src) f = int(rng()) * 0x1p-27f;
+    std::vector<uint8_t> expected(256 * 264, 0), actual(expected.size(), 0xa5);
+    for (int variant = 0; variant < 2; ++variant) {
+        auto run = variant ? vf_pack<dw, false, tile> : vf_pack<dw>;
+        for (unsigned w = 0; w < 8; ++w) {
+            maxima.clear();
+            for (unsigned t = 0; t < (dw ? 32 : 64); ++t) {
+                cursor = 0;
+                threadIdx.x = w * 32 + t % 32;
+                run(reinterpret_cast<uint8_t*>(src.data()), nullptr, (variant ? actual : expected).data(),
+                    Format::kFloat, 256, 256, 0, tile, 0, 1);
+            }
+        }
+    }
+    assert(expected == actual);
+}
+
 int main() {
+    check_stripe<true,128>();
+    check_stripe<true,256>();
+    check_stripe<false,256>();
     for (unsigned q = 0; q < 256; ++q)
         for (unsigned sf = 0; sf < 256; ++sf)
             assert(__float_as_uint(decode_fp8(q, sf)) == __float_as_uint(reference(q, sf)));
