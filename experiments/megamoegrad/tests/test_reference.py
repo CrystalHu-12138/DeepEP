@@ -129,6 +129,74 @@ def test_ep32_inverse_and_slot_counts(tails, rank):
     assert torch.equal(plan.flatten().sort().values, torch.arange(full.P * full.L))
 
 
+@pytest.mark.parametrize("tails", [False, True])
+@pytest.mark.parametrize(
+    "world,local,n,k",
+    [
+        (2, 8, 4096, 8),
+        (3, 5, 53, 7),
+        (4, 8, 128, 8),
+        (8, 3, 32, 5),
+        (16, 8, 17, 1),
+        (64, 2, 8, 3),
+        (2, 4, 2, 8),
+        (4, 8, 5, 7),
+    ],
+)
+def test_ep_replica_coverage(world, local, n, k, tails):
+    cfg = Layout(512, 256, local, n, k, replica_returns=local)
+    fixtures = [full.forward_fixture(rank, tails, world, cfg) for rank in range(world)]
+    ids = torch.stack([item[1] for item in fixtures])
+    sorted_ids = ids.sort(dim=-1).values
+    assert (sorted_ids[:, :, 1:] != sorted_ids[:, :, :-1]).all()
+    plan = fixtures[0][2]
+    assert plan.shape == (world, local)
+    assert (plan // local != torch.arange(world)[:, None]).all()
+    assert torch.equal(plan.flatten().sort().values, torch.arange(world * local))
+    if world == 2:
+        assert torch.equal(plan, torch.arange(2 * local).view(2, local).flip(0))
+    prob = full.probabilities(cfg)
+    assert (prob.sum(1) == 1).all()
+    seen = torch.zeros_like(ids)
+    expected = torch.bincount(
+        ids.flatten().long(), weights=prob.expand(world, n, k).reshape(-1), minlength=world * local
+    ).view(world, local)
+    for rank, (rows, _, peers) in enumerate(fixtures):
+        assert torch.equal(peers, plan)
+        slot, src, t, lane = rows.long().T
+        assert len(rows) == n * k and (slot[1:] >= slot[:-1]).all()
+        counts = torch.bincount(slot, minlength=2 * local)
+        assert (counts > 0).all()
+        if not tails and n % (2 * local) == 0:
+            assert (counts == n * k // (2 * local)).all()
+        logical = torch.where(slot < local, rank * local + slot, plan[rank, slot % local])
+        assert (ids[src, t, lane] == logical).all()
+        seen.index_put_((src, t, lane), torch.ones_like(src, dtype=seen.dtype), accumulate=True)
+        mass = torch.bincount(slot, weights=prob[t, lane]).view(2, local).sum(0)
+        torch.testing.assert_close(mass, expected[rank], rtol=0, atol=0)
+    assert (seen == 1).all()
+
+
+def test_ep_runner_uses_torchrun_world_and_dimensions():
+    for world in (2, 4, 8, 16, 32, 64):
+        for argv in (["--case", "ep"], ["--ep", str(world)], ["--case", f"ep{world}"]):
+            args, cfg = parse_args(argv, world)
+            assert args.ep == world and args.flexbal and args.shared_expert == "fused"
+            assert cfg == full.LAYOUT
+    _, cfg = parse_args(
+        ["--ep", "3", "--expert-per-rank", "5", "--seq", "53", "--topk", "7", "--hidden", "512", "--ffn", "256"], 3
+    )
+    assert cfg == Layout(512, 256, 5, 53, 7, replica_returns=5)
+    for argv, world in (
+        (["--ep", "4"], 2),
+        (["--case", "ep"], 1),
+        (["--ep", "2", "--seq", "1"], 2),
+        (["--ep", "2", "--topk", "17"], 2),
+    ):
+        with pytest.raises(SystemExit):
+            parse_args(argv, world)
+
+
 @pytest.mark.parametrize("suffix", ["npy", "npz"])
 def test_replay_routes(tmp_path, suffix):
     np = pytest.importorskip("numpy")

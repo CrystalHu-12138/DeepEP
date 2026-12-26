@@ -23,7 +23,8 @@ from experiments.megamoegrad.tests.reference import MODES
 
 def parse_args(argv, world):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=("small", "ep32"), default="small")
+    parser.add_argument("--case", metavar="small|ep", help="random reference or one remote replica per expert")
+    parser.add_argument("--ep", type=int, help="EP group size, must match torchrun WORLD_SIZE (selects --case ep)")
     parser.add_argument("--routing-mode", choices=MODES, default="balanced")
     for name in ("seq", "hidden", "ffn", "topk", "expert-per-rank"):
         parser.add_argument("--" + name, type=int)
@@ -52,9 +53,20 @@ def parse_args(argv, world):
     if args.microbatch < 0 or (args.microbatch and not args.routes):
         parser.error("--microbatch selects a nonnegative index from --routes")
 
-    full = args.case == "ep32"
+    # Keep --case ep32 and other epN spellings as size-checked aliases.
+    if args.case is None:
+        args.case = "ep" if args.ep is not None else "small"
+    if args.case.startswith("ep") and args.case[2:].isdecimal():
+        if int(args.case[2:]) != world:
+            parser.error("--case epN must match torchrun WORLD_SIZE")
+        args.case = "ep"
+    if args.case not in ("small", "ep") or (args.ep is not None and args.ep != world):
+        parser.error("use --case small or ep and match --ep to torchrun WORLD_SIZE")
+    args.ep = world
+    full = args.case == "ep"
     dims = ("hidden", "ffn", "expert_per_rank", "seq", "topk")
-    defaults = (3584, 1792, 8, 4096, 8) if full else (256, 256, 2, 129, 2)
+    model = check_ep32.LAYOUT
+    defaults = (model.h, model.i, model.local, model.capacity, model.topk) if full else (256, 256, 2, 129, 2)
     for key, value in zip(dims, defaults):
         if getattr(args, key) is None:
             setattr(args, key, value)
@@ -66,8 +78,9 @@ def parse_args(argv, world):
         parser.error("shared options require --shared-expert fused")
     if full:
         if (
-            world != 32
-            or shape != defaults
+            world < 2
+            or args.topk > world * args.expert_per_rank
+            or args.seq * args.topk < 2 * args.expert_per_rank
             or args.routing_mode not in ("balanced", "rank-balanced-tails")
             or args.routes
             or args.shared_weight != "bf16"
@@ -76,18 +89,18 @@ def parse_args(argv, world):
             or args.swiglu_limit is not None
         ):
             parser.error(
-                "ep32 requires EP32, fixed dimensions, fused BF16 shared weights, both saved gates, "
-                "no clamp and balanced or rank-balanced-tails routing"
+                "ep requires at least two ranks, topk <= EP * L, seq * topk >= 2 * L, fused BF16 shared weights, "
+                "both saved gates, no clamp and balanced or rank-balanced-tails routing"
             )
         args.flexbal = True
-        return args, check_ep32.LAYOUT
+        return args, Layout(*shape, replica_returns=args.expert_per_rank)
     if args.topk > world * args.expert_per_rank or (world == 1 and args.flexbal):
         parser.error("topk exceeds the expert count or --flexbal has no remote rank")
     if args.routing_mode.startswith("rank-balanced") and (args.topk > world or args.expert_per_rank < 2):
         parser.error("rank-balanced modes need topk <= world and at least two experts per rank")
     if args.routes and args.routing_mode != "balanced":
         parser.error("use either --routes or a generated routing mode")
-    if world == 32 and shape == (3584, 1792, 8, 4096, 8):
+    if world == check_ep32.P and shape == (model.h, model.i, model.local, model.capacity, model.topk):
         parser.error("use --case ep32 for the full Token256 shape")
     capacity = world - 1 if args.routing_mode == "imbalanced" else args.expert_per_rank
     return args, Layout(*shape, replica_returns=capacity if args.flexbal else 0)
@@ -168,11 +181,14 @@ def run(args, cfg, dev, group=None, runtime=None):
         storage = torch.empty(cfg.size, dtype=torch.uint8, device=dev)
         peers = (storage.data_ptr(),)
     storage[:512].zero_()
-    if args.case == "ep32":
-        case = check_ep32.prepare_ep32(storage, peers, rank, args.routing_mode == "rank-balanced-tails")
+    if args.case == "ep":
+        case = check_ep32.prepare_ep32(storage, peers, rank, args.routing_mode == "rank-balanced-tails", cfg)
     else:
         case = prepare_random(cfg, rank, storage, peers, args, ids)
     local = dict(rank=rank, rows=len(case.meta.rows))
+    if args.case == "ep":
+        local["replica_experts"] = case.meta.planned_input[rank].cpu().tolist()
+        local["slot_rows"] = torch.bincount(case.meta.rows[:, 0].cpu().long(), minlength=2 * cfg.local).tolist()
     if not args.skip_precision:
         local["precision"] = case.validate(barrier)
         local["bitwise_repeatable"] = True

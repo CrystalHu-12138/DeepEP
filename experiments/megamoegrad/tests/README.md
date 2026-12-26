@@ -58,7 +58,24 @@ torchrun --standalone --nproc-per-node=8 "$runner" \
 
 回放使用 `--routes path.npy` 读取 INT32 的 `[world, seq, topk]` 逻辑专家 ID，或用 `--routes path.npz --route-key skew --microbatch 0` 选择 `[microbatch, world, seq, topk]` 中的一批。形状须与命令行匹配，-1 代表丢弃。文件仅替换路由，权重和输入仍由种子生成。各 rank 在启动前核对所选路由的摘要。
 
-## EP32 Token256
+## 按 EP 卡数模拟原始专家与副本
+
+使用 `--case ep` 按 torchrun 的 `WORLD_SIZE` 生成路由和副本表。也可以只传 `--ep N` 选择此用例并核对实际卡数。原有 `--case ep32` 等价于 `--ep 32`。以下命令在两张卡上运行，每卡 8 个原始专家，并从另一张卡拉取 8 个专家。
+
+```sh
+EP=2
+runner=experiments/megamoegrad/tests/run_megamoegrad.py
+export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:19877
+torchrun --standalone --nproc-per-node="$EP" "$runner" \
+  --ep "$EP" --expert-per-rank 8 --output "reports/ep${EP}.json"
+```
+
+- 默认 H=3584、I=1792、4096 个 token、TopK=8、每卡 L=8，启用共享分支并保存两路 BF16 激活。可通过 `--hidden`、`--ffn`、`--seq`、`--topk`、`--expert-per-rank` 调整。要求至少两卡，TopK 不超过 EP × L，每卡路由条数至少为 2L，确保所有原始槽和副本槽均有输入。
+- 每卡只持有 L 个原始专家。副本槽 j 从距离为 `1 + (L - 1 + j) % (EP - 1)` 的前序 rank 拉取其原始专家 j。每个专家恰有一份远端副本。EP2 的两张卡分别拉取专家 8 至 15 和 0 至 7。EP 较大时，L 个副本分散到多个对端。TopK 大于 EP 时同一 token 再次访问同一卡会换一个专家。
+- 默认每卡共 32768 条路由，16 个物理槽各 2048 行。报告的 `ranks[].replica_experts` 给出拉取的逻辑专家 ID，`ranks[].slot_rows` 按原始槽在前、副本槽在后的顺序列出行数。可用 `--routing-mode rank-balanced-tails` 调整部分槽的行数，同时保持每卡总行数不变。
+- 使用实际的 EP 卡数和设备地址执行反向。EP2 等非 32 卡配置走算子原有通用路径，`used_token256` 为 false。只有符合原始 EP32 条件的用例才要求 Token256。不同 EP 的耗时反映各自的通信拓扑与执行路径。
+
+### EP32 Token256
 
 以下示例每节点 8 卡，共 4 个节点。各节点设置相同的 `MASTER_ADDR` 和不同的 `NODE_RANK`（0 至 3）。需要所有 rank 之间可通过 MTE 直接寻址。单机 32 卡可改成 `torchrun --standalone --nproc-per-node=32`。
 
@@ -70,13 +87,13 @@ torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
   --case ep32 --routing-mode rank-balanced-tails --output reports/ep32-tails.json
 ```
 
-[check_ep32.py](check_ep32.py) 固定 H=3584、I=1792、4096 个 token、TopK=8、每卡 8 个原始槽和 8 个副本槽，开启共享分支并保存两路 BF16 激活。使用单位矩阵和按专家变化的二次幂增益，直接推导六项梯度。首路概率为 0，第二路概率为 1/4，其余为 1/8。默认 `balanced` 每个物理槽 2048 行。`rank-balanced-tails` 将前两个槽改为 2040 和 2056 行，保持每卡共 32768 行。设备回退到通用路径时用例失败。
+[check_ep32.py](check_ep32.py) 用每列或每行仅一个非零元素的权重矩阵和按专家变化的二次幂增益，直接推导六项梯度。默认 TopK=8 时首路概率为 0，第二路为 1/4，其余为 1/8。EP32 默认形状的 `rank-balanced-tails` 将前两个物理槽改为 2040 和 2056 行。
 
 已有对称窗口时也可以直接调用 `check_ep32(storage, peers, rank, barrier, tails=True)`。每个 rank 须提供独占的全新窗口和同一组 peer 映射，`barrier` 在每次启动前同步所有 rank。命令行入口使用 DeepEP 训练运行时分配窗口，通过 [PyTorch 内部存储接口](https://github.com/pytorch/pytorch/blob/v2.8.0/torch/_C/__init__.pyi.in) 借用设备内存，依赖匹配的 PyTorch 与 torch_npu 版本。
 
 ## 判定与计时
 
 - 每次启动检查 `status` 和 `used_token256`。覆盖模式将输出预填 NaN，累加模式将权重梯度预填 1。两种模式均独立启动两次，逐字节比较对应输出。
-- 小规模逐张量检查有限值，路由 dW 逐个原始专家检查。误差要求为 `||actual - ref||₂ ≤ 0.01 × ||ref||₂ + 1e-5`，额外检查被丢弃的 dP 为零，空专家权重梯度保持预期初值。EP32 的 dX 和四项权重梯度要求精确相等，dP 的绝对和相对容差均为 `1e-5`。
+- 小规模逐张量检查有限值，路由 dW 逐个原始专家检查。误差要求为 `||actual - ref||₂ ≤ 0.01 × ||ref||₂ + 1e-5`，额外检查被丢弃的 dP 为零，空专家权重梯度保持预期初值。`--case ep` 的 dX 和四项权重梯度要求精确相等，dP 的绝对和相对容差均为 `1e-5`。
 - 默认仅检查精度和确定性。追加 `--warmup 5 --loops 20` 对覆盖模式计时。单独计时可加 `--skip-precision`，此时不检查数值或确定性。各 rank 在事件区间外同步，使用 NPU Event 测量一次反向启动，每轮取所有 rank 的最大耗时，再计算均值和最近秩 P50、P95。单位为微秒。
 - rank 0 打印 JSON，`--output` 另存同一报告。报告记录配置、每个 rank 的物理行数、各梯度最大绝对误差和相对 L2 误差以及可选的原始耗时。任何状态、路径、精度或重复性检查失败都会使作业异常退出。
