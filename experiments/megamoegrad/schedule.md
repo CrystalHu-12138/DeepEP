@@ -2,9 +2,12 @@
 
 目标是缩短输入可读到最后一个计算 rank 收齐分发数据的时间。**反向直接复用同一微批次正向保存的 metadata**。以下用 S 表示原 token 所在的源 rank，E 表示专家计算 rank，W 表示权重持有 rank。W22 对应原图 A3 的 W2 分片，W11 对应 A4 的 W1 分片。
 
+**每个 AIC 固定配一个通信 AIV0 和一个计算 AIV1。** AIV0 持续推进可执行的收发和完成通知。AIV1 和 AIC 按数据就绪事件启动计算。三核各有独立队列，任一块缺数据、缺额度或计算未完成时，只跳过受影响的任务。
+
 | 任务 | 访存方式 | 发起方和操作 | 数据流向 |
 | --- | --- | --- | --- |
 | A12 Dispatch(X, dO) | **读远端 GET** | E 从 S 的 GM 读取同一块的 D、XH 和两组 scale | S → E |
+| A5 路由梯度回传 | **写远端 PUT** | E 将归约完成的 dP 写回 S 上对应的 token 和 TopK 槽 | E → S |
 | A7 Combine(dX) | **写远端 PUT** | E 将每条有效路由的 dX 分块写到 S 的独立归并槽 | E → S |
 | A34 权重下发（A3 + A4） | **写远端 PUT** | W 将同一专家的 W1、W2、W1_scale、W2_scale 合并写入 E 的 symbuffer | W → E |
 | A68 权重梯度回传（A6 + A8） | **写远端 PUT** | E 合并回传 dW22、dW11，W 分别归约两组梯度 | E → W |
@@ -87,29 +90,49 @@ if g >= 0:
 | --- | --- |
 | 任务键 | `(epoch, S, E, chunk, slot_gen)`。chunk 标识正向收发范围内的一段行，S 和 E 按相同规则定位，允许乱序读取 |
 | 载荷 | F1 生成 D = QH(dO)，F2 生成 XH = QH(X)，dO 不乘 P。只读 D、XH 和各自的 scale，不重传路由表或 token 索引 |
-| 源端发布 | F1、F2 在 S 的同一个 GM 槽内写不同区间。两路数据及 scale 均对远端可见后，S 向 E 发布一次带代次的 `pair_ready`。S 不主动发送载荷 |
-| 计算端读取 | E 收到 `pair_ready` 后将一个 A12 加入本核就绪队列。有本地落点和读请求槽时发起 GET。连续布局优先一次读取，分段时所有段共用一个任务 |
-| 读完确认 | E 确认所有段本地可读且传输层不再访问源槽后，向 S 返回一次 `read_done`。直接落位时即可发布本地输入就绪，若需展开或转存则等相应行落位再发布 |
+| 源端发布 | S 的 AIV1 在同一个 GM 槽内分区写入 D、XH 和各自的 scale。相应写入完成后分别发布 `D_ready`、`XH_ready`。AIV0 确认同代两项齐备且远端可读后，向 E 发布一次 `pair_ready` |
+| 计算端读取 | E 的 AIV0 收到 `pair_ready` 后将一个 A12 加入自己的就绪队列。有本地落点和读请求槽时发起 GET。连续布局优先一次读取，分段时所有段共用一个任务 |
+| 读完确认 | E 的 AIV0 确认所有段本地可读且传输层不再访问源槽后，向 S 返回一次 `read_done`。直接落位即可通知计算核。需要按路由展开时，先通知 AIV1，待其完成展开后再发布对应行就绪 |
 | 多路命中 | 保持正向的去重和展开方式。若正向按目的 rank 对 token 去重，E 沿用原映射展开到各专家行。反向不重新去重 |
 
 **启动粒度**先试每块 8 或 16 行，稳态再扫 32 行，实际按 H、scale 和传输开销换算字节。分块只切分正向保存的收发范围，不改变行序。首块和尾块允许不满。量化边界要覆盖完整的 scale 分组。GET 不等 64 行 dX 或 128 行 dW。若正向路由按专家分散，E 用行位图拼 tile，优先读取能补齐一个 tile 的块。
 
-对块 i，S 上的两路数据最早在 `max(t_F1[i], t_F2[i])` 配齐。F1 仍单独唤醒共享专家 C1d。优先让两路 AIV 做同一批行，若只缺 F2，下一次可用的量化资源先补 F2，限制单边领先的块数。分开记录量化配齐、通知可见、GET 提交和读取完成四个时点。
+S 的同一个 AIV1 优先连续做完同一小块的 F1、F2，再准备下一块。F1 完成即可单独唤醒共享专家 C1d。若一个输入晚到，保留已就绪位，转去处理其他可配齐的块。输入到齐后优先补齐缺项，避免所有源槽都被只完成一项的块占满。不同组的 AIV1 可并行准备不同块。
 
 在现有队列上，S 的发布任务订阅同代次的 `D_ready` 和 `XH_ready`。E 的 A12 只订阅 `pair_ready`，读请求槽和本地落点由取任务时的可执行掩码检查。C3、F3、F4 订阅 E 的本地输入就绪事件，不能由源端通知直接触发。
 
-## 2. 1C2V 的职责和队列
+## 2. 每个 1C2V 组固定分工
 
-每个 AIC、AIV 保留自己的就绪位图。数据生产者只发布事件，队列所有者负责消费事件、扣减依赖和选任务。通信角色按 **rank 内少量 1C2V 组** 分配，组数由能否持续填满链路决定。全核都可以做准备和计算。
+所有组使用相同的分工，单组运行也不切换角色。每核独占自己的任务描述符和就绪位图。生产者向接收核发布带代次的事件，接收核更新依赖并从 `ready & resource_available` 中选任务。无需三核按同一块号同步前进。
 
-| 核组 | AIV0 | AIV1 | AIC |
-| --- | --- | --- | --- |
-| 通信组 | 按源 rank 选择 A12 GET，按目标 rank 选择 A7、A34、A68 PUT，在独立请求窗口内提交 | 推进读写完成、发布就绪事件、返回读完确认和写额度。空闲时帮忙补缺的量化块 | 承担能直接写 GM 的独立 tile，如一个 dW 累加块。只在输入与输出空间已具备时启动 |
-| 计算组 | 启动期优先 F1，稳态处理本半块的 F5、P1 等 | 启动期优先 F2，稳态处理另半块的 F5、P1 等 | 优先能产生下一批回传数据的 C3、C5，交错执行 C4、C6 和共享专家 |
+| 核与独立队列 | 职责 | 调度边界 |
+| --- | --- | --- |
+| **AIV0 通信** | A12 GET，A5、A7、A34、A68 PUT，处理就绪通知、完成、确认和额度 | 只负责传输和控制。即使空闲也不接量化、格式转换、向量归约或共享专家计算 |
+| **AIV1 向量计算** | F1～F5、V1、U1、P1，接收后的本地展开，dX 和 dW 归约、V4，S0～S2、F6 | 读写本地数据，发布数据就绪和槽已读完事件。跨 rank 提交、轮询和确认均交给 AIV0 |
+| **AIC 矩阵计算** | C3、C5 优先产生后续计算和回传所需数据，交错执行 C4、C6 与共享专家 C1d、C1w、C2d、C2w | 输入和输出槽齐备后启动。FIX 直写 GM 或只写 AIV1 的 UB，不占用 AIV0 的 UB |
 
-通信组不接要求两路 AIV 立即消费 UB 的长任务，也不借出预留的收发缓冲和事件。若只有一个 1C2V 组，AIV0 负责推进，AIV1 切小块交替做接收与 F1/F2，AIC 先走 GM 输出。双 AIV 都有空槽并且消费时间有界时再启用双 UB。
+### 三核握手
 
-计算组按 `(expert, 行块, N块)` 分摊工作，优先把新就绪的大专家 tile 分给预计剩余工作量较小的组。空闲组从其他组领取尚未启动的独立 tile，一次只转移一个所有权。已占用 L0C 的 K 累加序列固定在原 AIC，dW 固定输出块的归约所有者，避免跨核搬运半成品。若分割 dW 的 K，必须增加显式局部归约步骤。
+| 生产者 → 消费者 | 触发条件 | 消费者动作 |
+| --- | --- | --- |
+| AIV1 → AIV0 | D 与 XH 配齐，或 dP、需处理的 dX 已写入 GM 并可供通信读取 | 发布 A12 源就绪，或把 A5、A7 放入可写候选集 |
+| AIV0 → AIC / AIV1 | A12 在 E 直接落位，或 A34 对应权重及 scale 均可读 | 按实际所需行和区间唤醒消费者。需展开的 A12 先只通知 AIV1 |
+| AIV1 → AIC | D、DS、XS、US、ZH、ZS 等对应分块可读 | 与其余输入就绪位相交，启动可算的矩阵块 |
+| AIC → AIV1 | C3 的 dU 或其他需要向量处理的输出可读 | AIV1 消费，最后一次读取后返还槽给 AIC |
+| AIC → AIV0 | C5 的 dX 或 C4、C6 的 dW 已按传输格式写入 GM 且可读 | 直接将 A7 或 A68 对应段置为就绪，省去 AIV1 中转 |
+| AIV0 → AIV1 → AIV0 | S 收到 A7 或 W 收到 A68 的有效贡献 | AIV0 登记并通知，AIV1 本地归约后发布槽释放事件，AIV0 据此返还远端写额度 |
+
+### 让准备、收发和计算重叠
+
+源槽和接收槽各自从双缓冲起步，按实际在途字节数扩展。S 的 AIV1 准备块 i+1 时，S 的 AIV0 可发布块 i 并回收更早的源槽。E 的 AIV0 提交块 i 的 GET 时，E 的 AIC 和 AIV1 可处理已落位的块。若某块停滞，其他块仍按各自的就绪条件运行。
+
+为避免单个计算 AIV 供数不足，AIV1 在小块边界重新选任务。
+
+1. 接收槽或输出槽即将耗尽时，先完成能释放槽的展开、归约或最后一次读取。
+2. 按目的 E 统计待发布和已发布未读完的完整块字节数。低于供给水位时优先补齐该 E 的 F1、F2。初始水位按本组对该 E 的实测 A12 消耗速率乘以准备下一块的 P95 耗时估算，启动时先备一个完整块。
+3. 其余时间推进 F5、P1 和其他向量任务。各类任务都按等待时长提升优先级，防止持续补数推迟回传。
+
+**跨组均衡只在同类核之间进行。** AIV0 按对端和窗口分担字节量，AIV1 按行块分担准备与归约，AIC 按 `(expert, 行块, N块)` 分摊 tile。空闲核只领取尚未启动、未绑定本地缓冲的工作，同步转移事件归属，保证唯一提交者。在途传输、驻留 L0C 的 K 累加序列和已写 UB 的结果固定在原组。dW 固定输出块的归约所有者，若分割 K 则增加显式局部归约。
 
 ## 3. 关键流水与就绪条件
 
@@ -162,9 +185,9 @@ addr(rank, slot, field) = expert_base(rank, slot) + off[field]
 
 ### A7 Combine 由 E 发起远端写
 
-1. E 上的 C5 完成一个 dX 分块的 K 归约。FIX 写 GM 后等数据对通信方可见，走 UB 时等两路 AIV 完成各自负责的输出准备。
-2. E 按正向逆映射找到 S 及对应的 `(token, TopK 槽, H 分块)`，取得该槽的写额度后发起 PUT。不同专家的贡献写入不同位置，避免多个 rank 并发覆盖同一个 dX。
-3. 写入对 S 可见后，有序发布带代次的 `combine_ready`。S 只对首次到达的有效贡献计数。一个 token 的同一 H 分块收齐后本地求和，对应的共享专家结果也就绪时即可执行 V4，无需等其他 token。
+1. E 上的 C5 完成一个 dX 分块的 K 归约。若 FIX 可直接生成传输格式，写 GM 后直接通知 AIV0。需转换时由 AIV1 完成转换并写 GM。两条路径都在数据对通信方可见后发布就绪事件。
+2. E 的 AIV0 按正向逆映射找到 S 及对应的 `(token, TopK 槽, H 分块)`，有该槽的写额度即可发起 PUT。不同专家的贡献写入不同位置，避免多个 rank 并发覆盖同一个 dX。
+3. 写入对 S 可见后，有序发布带代次的 `combine_ready`。S 的 AIV0 只登记首次到达的有效贡献，交给 AIV1 按 token 和 H 分块在本地累加。每份贡献读完即可释放对应槽。该分块全部有效贡献累加完成且共享专家结果就绪时执行 V4，无需等其他 token。
 
 ### 数据依赖
 
@@ -183,7 +206,11 @@ addr(rank, slot, field) = expert_base(rank, slot) + off[field]
 
 在图示布局下，dX 用 64×256×128，dW 用 128×256×128，顺序为 M×N×K。**token 是 dX 的 M、dW 的 K**。同一块接收数据分别更新两套就绪掩码。尾块依据已知的有效行数补零，不能等待不存在的 token。dW 的单个驻留槽一次只容纳一个 C4 或 C6 输出 tile，优先完成已驻留的归约，避免把两个半成品相互覆盖。
 
-F5 和 P1 没有先后依赖。C3 通过双 UB 按 M 切分时，两路 AIV 各自负责一半行，在本地复用 dU 完成 F5 和 P1。不能让只拿到半块的 AIV 单独处理整块。若二者需要独立调度，C3 可把 dU 写入两者都能读取的 GM 工作区，代价是多一次中间结果落地。
+### C3 的 dU 只交给 AIV1
+
+F5 和 P1 没有先后依赖，两者在同一个 AIV1 上复用完整的 dU。按组内 AIV1 对应 SUB BLOCK1 的约定，[asc_copy_l0c2ub](https://gitcode.com/cann/asc-devkit/blob/aa78efd4b058d9d204ff675e7250c4ffbbdf6569/docs/en/api/SIMD-API/c_api/cube_datamove/cube_compute_store/asc_copy_l0c2ub.md) 采用 `asc_dual_dst_mode::DUAL_DST_DISABLE` 和 `sub_blockid = 1`，禁止沿 M 或 N 拆给两个 UB。一个 64×256 的 FP32 结果占 64 KiB，双缓冲仅 dU 就占 128 KiB。启动 C3 前先核算 AIV1 上的输入、临时量和输出空间。
+
+若 AIV1 的 UB 容量不足、没有空槽或后继输入尚未齐备而可能长期占槽，优先预留 GM 工作区让 FIX 整块写出。若 GM 也无可用槽，AIC 改选其他可执行 tile。F5、P1 分别释放 dU 读引用，最后一次读取完成才复用槽。AIV0 不参与这条握手。
 
 ### 一个有反压的例子
 
@@ -200,13 +227,13 @@ S2 的 Combine 写额度不参与从 S2 读取 B 的判断。反过来，即便�
 
 ## 4. 通信推进规则
 
-每核维护独立就绪位图。E 按**源 rank** 仲裁 A12 GET，按**目标 rank** 仲裁 A7 和 A68 PUT。W 按目标 E 仲裁 A34 PUT。每个合并描述符只有一个提交者。多个核分担同一对端时按窗口划分所有权，两段就绪事件投递给同一队列所有者。
+每个 AIV0 独立推进通信。E 按**源 rank** 仲裁 A12 GET，按**目标 rank** 仲裁 A5、A7 和 A68 PUT。W 按目标 E 仲裁 A34 PUT。每个合并描述符只有一个提交者。多个 AIV0 分担同一对端时按窗口划分所有权，两段就绪事件投递给同一队列所有者。
 
-1. 每轮先处理一小批完成通知和额度返还，再选择新的读写任务。为控制通知保留独立空间，避免数据窗口占满后无法推进。
-2. A12 的可执行条件为源块已发布、本地有落点、GET 窗口有余量。A7、A34、A68 的 PUT 要求本地数据已可读、目标槽有写额度、PUT 窗口有余量。A34、A68 逐段检查，任一段可发即可选中合并任务。
-3. 读写请求分别预留容量。A7、A34、A68 各保留最低服务份额。共享链路按实际提交的字节轮转，未用份额可借出。A12 尚在量化时可先写首块 W22。读请求开始积压时，限制连续权重写的字节数，在分块边界重新仲裁。
+1. 每轮先限量处理传输完成、跨核事件和控制消息，再限量提交新请求。完成通知使用预留的事件位或槽，计算核暂时忙时保留待处理位。AIV0 不阻塞等待某个 CV 信号、对端确认或队列空位。若事件涉及大量副本或分片，保存处理游标，超出本轮预算的部分留到下一轮。
+2. A12 的可执行条件为源块已发布、本地有落点、GET 窗口有余量。A5、A7、A34、A68 的 PUT 要求本地数据已可读、目标槽有写额度、PUT 窗口有余量。A34、A68 逐段检查，任一段可发即可选中合并任务。
+3. 读写请求分别预留容量。A5、A7、A34、A68 各保留最低服务份额。共享链路按实际提交的字节轮转，未用份额可借出。A12 尚在量化时可先写首块 W22。读请求开始积压时，限制连续权重写的字节数，在分块边界重新仲裁。
 4. 对可读源优先选择能补齐计算 tile 的块，再按剩余字节和有效速率估算拖尾，平局错位轮转。对可写目标优先服务能释放积压输出的 A7 和即将断供的 W22、W11。A5 独立推进，A68 按等待年龄提升优先级，避免大块梯度堆到末尾。
-5. S 限制单个 E 占用的已发布槽数量，防止慢读者挤占其他 E 的准备空间。只差一个量化输入的块优先补齐，通信核不在单一事件上自旋。
+5. S 限制单个 E 占用的已发布槽数量，防止慢读者挤占其他 E 的准备空间。接收端同样限制单个对端占用的落点。AIV0 只在资源齐备时提交，遇到忙返回就跳过受限资源，下一轮重试。没有可发请求时继续检查完成和控制事件。控制消息按对端轮转，为 `read_done` 和额度返还保留提交机会，避免被新一批 `pair_ready` 挤占。
 
 以下是调度语义伪代码。事件均校验微批次、块号及槽代次并去重。A34 的提交和完成位按物理区间维护，整槽 PUT 一次覆盖四个字段，分片 PUT 只更新实际覆盖的区间。计算就绪按权重及其 scale 成对判断。GET 和 PUT 的完成语义需由通信后端实现。
 
@@ -215,85 +242,105 @@ start_backward(forward_context, epoch):
     bind meta[epoch] to forward_context.metadata by read-only reference
     reuse planned_input, route_to_slot, slot_offsets and contributors from meta[epoch]
     initialize local readiness, counters, slot generations and read/write windows
-    schedule F1 and F2 over nonempty ranges in meta[epoch] as inputs become readable
+    enqueue F1 and F2 on AIV1 for nonempty ranges as inputs become readable
 
-on_pair_visible_at_source(S, E, chunk, version):
-    when D, XH and both scales are remotely readable:
-        publish pair_ready to E once
+AIV0.on_source_event(S, E, chunk, version, ready_bit):
+    merge ready_bit into the D/XH mask for this chunk and version
+    if both payloads and scales are visible and not yet announced:
+        if S == E: retain local source and signal placement once
+        else: queue pair_ready to E once
 
-on_pair_ready_at_compute(S, E, chunk, version):
-    if S == E: place local inputs and retain the source until its last local read
-    else: enqueue one A12 GET on E from S
+AIV0.on_remote_pair_ready(S, E, chunk, version):
+    enqueue one A12 GET on E from S
 
-on_all_get_segments_complete(S, E, chunk, version):
+AIV0.on_all_get_segments_complete(S, E, chunk, version):
     release local GET request resources
-    acknowledge read_done to S once the source is no longer accessed
-    publish local input rows after placement on E
+    queue read_done to S once the source is no longer accessed
+    if already in final layout: publish local input rows on E
+    else: signal AIV1 to expand rows and publish readiness after placement
 
-on_weight_range_ready(w, home_slot, window, field_range, epoch):
+AIV0.on_weight_range_ready(w, home_slot, window, field_range, epoch):
     g = w * L + home_slot
     for d, slot in meta[epoch].contributors[g]:
         if d == w: mark local range visible and test weight/scale pair readiness
         else: mark_ready_once(A34[epoch, w, d, g, window], field_range)
 
-on_reduced_gradient_visible_in_gm(d, slot, window, part, epoch):
+AIV0.on_reduced_gradient_visible_in_gm(d, slot, window, part, epoch):
     g = d * L + slot if slot < L else meta[epoch].planned_input[d, slot - L]
     if g < 0 or (d, slot) not in meta[epoch].contributors[g]: return
     w = g // L
-    if w == d: contribute locally to the reduction for part
+    if w == d: signal AIV1 to consume the local contribution for part
     else: mark_ready_once(A68[epoch, w, d, g, window], part)
 
 eligible_parts(task):
     return task.expected & task.ready & task.write_credit & ~(task.inflight | task.done)
 
-on_batch_completion(task, completed, version):
+AIV0.on_batch_completion(task, completed, version):
     validate descriptor key and slot generation for each completed part
     finished = completed & task.inflight
+    retain ordered remote notifications for finished parts until delivered
     task.inflight &= ~finished
     task.done |= finished
     if task.done == task.expected: retire the descriptor
 
-on_dx_output_ready(E, route, h_tile, version):
+AIV0.on_dx_output_ready(E, route, h_tile, version):
     S, slot = meta[version.epoch].inverse_route(route)
-    if S == E: place the local contribution and signal combine_ready
+    if S == E: signal AIV1 to consume the local contribution
     else: enqueue A7 PUT on E targeting S at (slot, h_tile)
 
-on_ordered_put_notification(task, version):
+AIV0.on_dp_output_ready(E, route, version):
+    S, slot = meta[version.epoch].inverse_route(route)
+    if S == E: publish the local dP result in its final slot
+    else: enqueue A5 PUT on E targeting S at slot
+
+AIV0.on_ordered_put_notification(task, version):
     if task is A34:
         mark only newly visible symbuffer ranges for this slot generation on E
         if W2 and W2_scale ranges of this tile are visible: publish W22_ready once
         if W1 and W1_scale ranges of this tile are visible: publish W11_ready once
-    for each newly visible part in this notification:
-        if task is A68: reduce that part once on W for this contributing E
-    if task is A7: mark this contribution ready on S and reduce when complete
+    if task is A7 or A68:
+        for each newly visible contribution: signal its AIV1 reduction owner once
+    if task is A5: mark the corresponding dP slot readable on S
 
-progress_step():
-    retire_completions_and_return_credits(bounded_batch)
+AIV1.on_contribution_ready(part, version):
+    accumulate the contribution once into the local dX or dW result
+    after last read: signal slot_consumed(part, version) to AIV0
+    if all expected contributions accumulated: publish the local reduction result
+
+AIV0.on_slot_consumed(part, version):
+    if local: release local storage
+    else: queue next write credit once for this consumed slot
+
+AIV0.progress_step():
+    clear this turn's temporary resource masks
+    poll_completions_and_retire_requests(completion_budget)
+    poll_local_and_remote_events(event_budget)
+    try_send_pending_notices_acks_and_credits(control_budget)
     for each submission opportunity within this turn:
-        reads  = get_ready & local_space & free_get_window
-        writes = eligible_A7_and_nonempty_A34_A68(eligible_parts, free_put_window)
-        other  = eligible_A5()
-        if empty(reads, writes, other): break
-        task = choose_class_then_peer_then_chunk(reads, writes, other)
+        reads  = get_ready & local_space & free_get_window & unmasked_get
+        writes = eligible_A5_A7_and_nonempty_A34_A68(eligible_parts, free_put_window, unmasked_put)
+        if empty(reads, writes): break
+        task = choose_class_then_peer_then_chunk(reads, writes)
         if task is A34 or A68:
-            accepted = try_post_batch(task, eligible_parts(task))
+            accepted = try_post_batch(task, eligible_parts(task) & unmasked_put)
             move only accepted parts to inflight and release unused reservations
             mask rejected parts for this turn and keep the same descriptor
         else if try_post(task): move task from ready to inflight
         else: restore reservation and mask only the blocked resource for this turn
 ```
 
-提交失败的任务保留在就绪队列。提交成功只表示操作在途，不能替代数据完成事件。若通信后端只有阻塞接口，需要隔离独立执行通路或提供可查询完成的异步操作。
+每次 `progress_step` 的轮询、控制消息和数据提交都设独立预算，循环调用直到本组没有待发、在途或待确认工作且预期事件全部收齐。暂时无法提交的任务保留在就绪队列。控制消息也保留至成功提交。提交成功只表示操作在途，不能替代数据完成事件。通信后端需要支持非阻塞提交与可查询的完成状态，或提供独立的异步执行通路。若只能同步等待某个对端，固定分工本身无法保证其他传输继续推进。
 
 ## 5. 缓冲区、握手与无环条件
 
 - **A12 源槽**由 S 本地写入并发布。收到本代全部预期读者的 `read_done` 且本地读者也已释放后才允许覆写。若每个 E 独占一个源槽，只需该 E 的确认。重复确认不重复减计数。
-- **A12 本地落点**由 E 在 GET 前预留。若先读入短环，转存结束后才复用短环。若直接读入专家输入区，保留至 C3、F3、F4 等实际读者完成。S 的源槽释放无需等待这些计算。
+- **A12 本地落点**由 E 在 GET 前预留。若先读入短环，AIV1 转存结束后才复用短环。若直接读入专家输入区，保留至 C3、F3、F4 等实际读者完成。S 的源槽释放无需等待这些计算。
+- **A5 回传槽**按有效路由独占，S 确认本代 dP 已消费或转存到最终输出后才允许复用。直接落入最终输出时保留至调用方释放。
 - **A7 归并槽**由 S 授信。E 在本地传输完成后可回收发送缓冲，S 收到有序完成通知并读完该贡献后才归还下一代写额度。每个有效路由槽只计入一次。
 - **A34 权重槽**由 E 按段授信。W 写入对应权重及 scale 后，二者在 E 均可见才发布该段就绪通知。E 完成本代最后一次读取后才归还对应区间。整槽写入前必须取得所有区间的写额度。
 - **A68 梯度槽**由 W 按贡献者和段分别授信。各副本写入独立槽，W 按 `(epoch, g, part, tile, d, slot, slot_gen)` 去重，将贡献累加到原始槽 `g % L` 对应的 FP32 梯度后返还额度。各段按正向保存的 `contributors[g]` 独立结束归约。
 - **防止互等**为可完成的计算窗口预留输入、所需权重和输出空间。A12 读完确认不等 A7 回传，A7 的写额度不依赖其他 A12 读完。控制消息不能与数据争用最后一个请求槽。
-- **核内与跨核**UnitFlag 负责最后一次 MMAD 和 FIXPIPE 的 L0C 读写配对。FIX 写 UB 完成后分别通知两路 AIV，分别确认最后一个消费者读完再复用对应槽。跨 rank 读写完成只认传输协议规定的可见性与代次。
+- **核内与跨核** UnitFlag 负责最后一次 MMAD 和 FIXPIPE 的 L0C 读写配对。FIX 写 UB 完成后只通知 AIV1，由 AIV1 在最后一次读取后向 AIC 返还槽。AIV0 独占通信缓冲与控制事件。跨 rank 读写完成只认传输协议规定的可见性与代次。
 - **结束**根据正向 metadata 确定预期集合。A12 按 E 上已落位的有效行统计，A7 按每个 token 和 H 分块的有效贡献统计，A5 按路由槽写回。A34、A68 在所有有效段的传输完成确认到达后回收各自的描述符。A68 的发送完成不代表 W 已收齐其他 E 的梯度。
 
 ## 6. 如何定量调优
@@ -302,10 +349,13 @@ progress_step():
 
 - GET 分别记录量化配齐、通知到达、等待读请求槽、读取和本地落位耗时。另记 S 等待读完确认的时间，判断是否需要增加源槽。
 - PUT 分别记录等待写额度、提交到远端可见、远端消费到归还额度的时间。单独统计已有合格请求却没有提交的空闲时间。
+- 每个 AIV0 记录连续两轮检查完成队列的最大间隔，以及请求满足全部条件到实际提交的 P95、P99。分别统计缺源数据、缺落点、缺写额度、窗口已满和后端忙的时间。每个 AIV1 记录 F1/F2 配齐耗时和待归约槽数，判断是否需要调小计算粒度或提高供给水位。
 - 对 A34、A68 分别统计描述符数、实际 PUT 次数、两段合并提交比例，以及首块 W22 可读和最后一个 dW 归约完成的时间。
 - 用各方向实测有效带宽乘以相应的 P95 窗口占用时间，估算 GET 和 PUT 各自所需的在途字节数。共享链路按并发读写时的实际带宽调参。
 
 用正向保存的 metadata 回放均衡、热点源、热点目标、单侧量化晚到、零 token 专家、尾块和乱序完成。验证两个微批次交错时映射不串用，延迟某个源的发布不阻塞其他 GET，耗尽某个目标的写额度不阻塞 GET，乱序或重复通知不导致早释放和重复累加。检查每个块只提交一次，全部槽最终归还，反向没有新增计数交换或路由表传输。
+
+针对固定分工，暂停一个组的 AIV1 消费 dU 和归约槽，保留另一个对端可用的落点、数据和额度。检查同组 AIV0 仍能发出 GET、PUT 和读完确认，未消费的槽不提前返还额度。恢复 AIV1 后应能排空积压。分别覆盖单组、多组、UB 无空槽转 GM 和所有数据窗口占满但仍有控制消息的情况。
 
 针对 A34、A68，覆盖两段同时就绪、任一段晚到、单段无额度、尾窗仅一段、批量提交部分成功和多 E 乱序回传。检查每个窗口每个方向只有一个描述符，已接受的段不重发，dW22、dW11 分别与独立归约结果一致。
 
