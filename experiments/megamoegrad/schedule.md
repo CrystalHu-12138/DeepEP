@@ -20,11 +20,66 @@ GET 和 PUT 表示数据访问方向。就绪通知、读完确认和额度返�
 | 任务 | 直接复用的正向信息 | 反向用途 |
 | --- | --- | --- |
 | A12 合并分发 | 各 rank 的收发范围、有效行数、源端排列和专家内行号 | S 上的 F1、F2 按同一排列写入本地 GM，E 按原行号读取并落位，与已保存的 O1、P 对齐。空范围直接跳过 |
-| A34 权重下发 | 专家归属、计算 rank 及分片映射 | W 按原分配为 W22、W11 生成一个下发任务 |
+| A34 权重下发 | 正向保存的 `planned_input` 及副本槽映射 | W 将 W22、W11 合并写入 E 的副本槽。本地原始专家直接使用已有权重 |
 | A5、A7 回传 | 专家行到源 rank、原 token、TopK 槽的逆映射和有效路由 | dP 写回原 TopK 槽，dX 按原 token 汇合有效贡献 |
-| A68 权重梯度回传 | 同一专家分片与权重持有端的对应关系 | E 沿 A34 的反方向将 dW22、dW11 合并回传至 W |
+| A68 权重梯度回传 | 同一份副本槽映射和每个逻辑专家的实际贡献者集合 | E 沿 A34 的反方向将 dW22、dW11 合并回传至 W，按逻辑专家归约 |
 
 复用的是逻辑行号和映射。反向用本次缓冲区基址和布局定位数据，独立维护就绪位、完成计数、槽代次和可写额度。正向的完成标记不能当作反向数据已就绪的依据。
+
+### 负载均衡计划 planned_input
+
+正向决定哪些路由由原始专家执行、哪些交给副本。**权重分配表采用 MoonEP 的 `MoonEPCommPlan.experts_to_copy`，执行编号采用 MegaMoE FlexBal W8A8 的固定归属规则。** 权重归属保持不变，负载均衡只改变路由的执行位置。
+
+定义 `R` 为 EP 组的 rank 数，`G` 为全局路由专家数，`L = G / R` 为每个 rank 的原始专家数。这里要求 `G % R == 0`，共享专家不参与编号。下文用 `d` 表示计算 rank E 的组内编号，用 `w` 表示权重持有 rank W 的组内编号。
+
+| 项目 | 约定 |
+| --- | --- |
+| 计划字段 | `planned_input = plan.experts_to_copy`，连续、行主序的 `int32[R, L]`，步长为 `(L, 1)`，共 `4 * R * L` 字节 |
+| 行、列 | `planned_input[d, j]` 对应计算 rank `d` 的第 `j` 个副本槽，线性下标为 `d * L + j` |
+| 元素值 | `-1` 表示空槽，其他值为全局逻辑专家号 `g ∈ [0, G)`。原始专家由 rank 隐式确定，不写入副本表 |
+| 输入约束 | 同一行内有效 `g` 不能重复，也不能归属当前 rank。不同 rank 可复制同一个 `g`。同一微批次的各参与 rank 使用一致的表和槽序 |
+
+沿用 [正向接口](api.md) 的 `planner_inputs` 参数名。`planned_input` 专指计划中的权重分配表，可直接引用 MoonEP 的该字段。正向完成计划后，将表与执行映射一起保存在 `saved_metadata`。内部规划路径也产生相同格式，关闭副本时表全为 `-1`。反向不再传入或生成这张表。
+
+副本表只描述权重放置。每条路由去哪个槽由正向的路由计划决定。若正向使用 FlexBal 的 `source_quota[s, g, d]`，按源 rank 内 token、TopK 槽的顺序为每个逻辑专家的路由编号，再按各目的 rank 的累计配额选择执行位置。每个 `(s, g)` 的配额之和必须等于实际有效路由数。每条路由恰好执行一次，不能向所有副本广播同一条路由。正向只激活有实际执行行的副本，超出容量时调整正向分配或报错，不能静默截断。
+
+数据结构依据 [MoonEP 计划定义](https://github.com/MoonshotAI/MoonEP/blob/d86fda40329de4002e0cade6817df7b4b5512ee5/moonep/planning.py#L31-L61)、[副本表生成](https://github.com/MoonshotAI/MoonEP/blob/d86fda40329de4002e0cade6817df7b4b5512ee5/moonep/planning.py#L806-L843)和[权重预取接口](https://github.com/MoonshotAI/MoonEP/blob/d86fda40329de4002e0cade6817df7b4b5512ee5/moonep/prefetch.py#L635-L653)。
+
+### 原始专家和副本专家编号
+
+每个 rank 固定保留 `L` 个原始槽和 `L` 个副本槽，物理槽跨度 `stride = 2 * L`。即使部分副本槽为空，跨度也不变。`symbuffer.indices` 保存全局逻辑专家号，正向将每条路由实际选中的物理编号单独保存。
+
+| 执行位置 | rank 内物理槽 slot | 全局物理编号 physical_id | 对应的全局逻辑编号 g |
+| --- | --- | --- | --- |
+| 原始专家 | `i ∈ [0, L)` | `d * stride + i` | `d * L + i` |
+| 副本专家 | `L + j`，其中 `j ∈ [0, L)` | `d * stride + L + j` | `planned_input[d, j]` |
+
+```text
+d, slot = divmod(physical_id, 2 * L)                    # 实际执行 rank 与本地槽
+g = d * L + slot if slot < L else planned_input[d, slot - L]
+if g >= 0:
+    w, home_slot = divmod(g, L)                        # 权重归属与原始槽
+```
+
+即 `physical_to_logical[d, :L]` 依次为本地原始专家号，`physical_to_logical[d, L:] = planned_input[d, :]`。保留原表中的列序，不因空槽或调度顺序而重排。查到 `-1` 时跳过该槽，禁止据此计算权重地址或等待梯度。编号依据 [FlexBal W8A8 的 BuildReplicaMapSimt](https://github.com/wanhaozhang/DeepEP/blob/162c2abd19694287264ab0023ef6f54592c067ef/experiments/megamoe/csrc/kernels/mega_moe/moonep_rank.cpp#L578-L599) 与 [固定归属参考实现](https://github.com/wanhaozhang/DeepEP/blob/162c2abd19694287264ab0023ef6f54592c067ef/experiments/megamoe/python/deep_ep_experimental/megamoe/balancing_plan.py#L149-L204)。
+
+**示例。** 取 `R = 4`、`G = 8`、`L = 2`，每个 rank 有 4 个物理槽。
+
+| 计算 rank d | planned_input[d] | 物理槽 0、1、2、3 对应的逻辑专家 | 全局物理编号范围 |
+| --- | --- | --- | --- |
+| 0 | `[-1, -1]` | `[0, 1, -1, -1]` | 0–3 |
+| 1 | `[0, 6]` | `[2, 3, 0, 6]` | 4–7 |
+| 2 | `[-1, -1]` | `[4, 5, -1, -1]` | 8–11 |
+| 3 | `[0, -1]` | `[6, 7, 0, -1]` | 12–15 |
+
+逻辑专家 6 的原始槽为 rank 3 的槽 0，物理编号为 12。它在 rank 1 的副本列为 1，对应槽 3、物理编号 7。A34 将权重从 rank 3 的槽 0 写到 rank 1 的槽 3，A68 将该副本的梯度写回 rank 3 的独立梯度槽。逻辑专家 0 有两个副本，物理编号分别为 6 和 14，最终由 rank 0 归约。
+
+### 正向保存与反向复用
+
+- 正向保存 `planned_input`、各有效路由的 `physical_id` 或等价行映射、各槽有效行数与偏移、逆映射以及按 `g` 组织的贡献者集合。所有引用与微批次绑定，计划缓冲复用前要保留对应版本。
+- A12 按正向选定的 `(d, slot)` 读取并落位。A5、A7 按逆映射回到原 token 和 TopK 槽。核间均衡只能调整同一 rank 内的执行核和顺序。
+- A34 由 `w` 遍历本地专家对应的有效 `(d, j)`，将权重写到 `d` 的槽 `L+j`。原始槽直接读本地权重。同一份副本权重供多个源 rank 的 token 使用，不按源 rank 重复下发。
+- A68 只收集实际有有效行的 `(d, slot)` 贡献。同一逻辑专家可以同时有原始槽与多个副本参与。原始槽零行时不等待本地计算，权重归属和梯度归约仍在 `w`。无任何贡献时按接口的覆盖或累加语义处理。
 
 ### A12 由 S 准备数据，E 发起远端读
 
@@ -83,7 +138,7 @@ expert_base(rank, slot) = symbuffer_base(rank) + weights_offset + slot * expert_
 addr(rank, slot, field) = expert_base(rank, slot) + off[field]
 ```
 
-各 rank 的权重区首地址 `symbuffer_base(rank) + weights_offset` 必须按 512 B 对齐。等规格专家使用固定步长。`slot` 由正向专家映射定位，源槽与目标槽的编号可以不同。若专家规格不同，初始化时保存每个专家的对齐起始偏移，用该偏移替代 `slot * expert_stride`。反向直接引用已保存的映射。
+各 rank 的权重区首地址 `symbuffer_base(rank) + weights_offset` 必须按 512 B 对齐。等规格专家使用固定步长，权重区按这套编号预留 `2 * L * expert_stride` 字节。对于 `g = planned_input[d, j] >= 0`，A34 源基址为 `expert_base(g // L, g % L)`，目标基址为 `expert_base(d, L + j)`。地址使用 rank 内槽号，不能直接以全局 `physical_id` 或副本列号 `j` 作槽号。若专家规格不同，初始化时为各槽保存对齐偏移，副本槽容量须覆盖可放入该槽的专家。反向直接引用正向保存的映射。
 
 例如四段有效大小依次为 16,384、8,192、512、256 B，起始偏移依次为 0、16,384、24,576、25,088 B，专家步长为 25,600 B。最后 256 B 是对齐填充，不参与计算。
 
@@ -96,7 +151,7 @@ addr(rank, slot, field) = expert_base(rank, slot) + off[field]
 | A34，W → E | W2 与 W2_scale 的对应分片均在 E 可读后发布 `W22_ready`，配合 D 启动 C3 | W1 与 W1_scale 的对应分片均在 E 可读后发布 `W11_ready`，配合 ZH 启动 C5 |
 | A68，E → W | C4 完成本地 K 归约后提交 dW22 段，W 按贡献者归约到 dW22 | C6 完成本地 K 归约后提交 dW11 段，W 按贡献者归约到 dW11 |
 
-**窗口与提交。** 描述符键为 `(epoch, W, E, expert, window, direction)`。窗口内两段各自记录分片范围、源和目标偏移、有效字节数、槽代次与完成状态。两组矩阵形状可以不同，无需按相同 tile 编号一一配对。尾窗缺失的段不计入预期集合。
+**窗口与提交。** 描述符键为 `(epoch, w, d, g, window, direction)`，同时记录正向选定的执行槽 `slot`。窗口内两段各自记录分片范围、源和目标偏移、有效字节数、槽代次与完成状态。两组矩阵形状可以不同，无需按相同 tile 编号一一配对。尾窗缺失的段不计入预期集合。
 
 - A34 传整份专家权重时，四段均就绪且目标整槽可写，优先从 W 的源槽基址向 E 的目标槽基址提交一次连续 PUT，长度为 `expert_stride`。源槽的对齐填充预先清零，传输范围只覆盖该专家，不额外拼包。
 - 分片传输时，W11 对应 W1 和 W1_scale 两个区间，W22 对应 W2 和 W2_scale 两个区间。各区间按 `addr + 字段内字节偏移` 定位，共用 A34 描述符。只提交需要的区间，不能跨过中间字段做覆盖式写入。
@@ -158,6 +213,7 @@ S2 的 Combine 写额度不参与从 S2 读取 B 的判断。反过来，即便�
 ```text
 start_backward(forward_context, epoch):
     bind meta[epoch] to forward_context.metadata by read-only reference
+    reuse planned_input, route_to_slot, slot_offsets and contributors from meta[epoch]
     initialize local readiness, counters, slot generations and read/write windows
     schedule F1 and F2 over nonempty ranges in meta[epoch] as inputs become readable
 
@@ -174,13 +230,18 @@ on_all_get_segments_complete(S, E, chunk, version):
     acknowledge read_done to S once the source is no longer accessed
     publish local input rows after placement on E
 
-on_weight_range_ready(W, E, expert, window, range, version):
-    if W == E: mark local range visible and test weight/scale pair readiness
-    else: mark_ready_once(A34[version.epoch, W, E, expert, window], range)
+on_weight_range_ready(w, home_slot, window, field_range, epoch):
+    g = w * L + home_slot
+    for d, slot in meta[epoch].contributors[g]:
+        if d == w: mark local range visible and test weight/scale pair readiness
+        else: mark_ready_once(A34[epoch, w, d, g, window], field_range)
 
-on_reduced_gradient_visible_in_gm(E, W, expert, window, part, version):
-    if W == E: contribute locally to the reduction for part
-    else: mark_ready_once(A68[version.epoch, W, E, expert, window], part)
+on_reduced_gradient_visible_in_gm(d, slot, window, part, epoch):
+    g = d * L + slot if slot < L else meta[epoch].planned_input[d, slot - L]
+    if g < 0 or (d, slot) not in meta[epoch].contributors[g]: return
+    w = g // L
+    if w == d: contribute locally to the reduction for part
+    else: mark_ready_once(A68[epoch, w, d, g, window], part)
 
 eligible_parts(task):
     return task.expected & task.ready & task.write_credit & ~(task.inflight | task.done)
@@ -230,7 +291,7 @@ progress_step():
 - **A12 本地落点**由 E 在 GET 前预留。若先读入短环，转存结束后才复用短环。若直接读入专家输入区，保留至 C3、F3、F4 等实际读者完成。S 的源槽释放无需等待这些计算。
 - **A7 归并槽**由 S 授信。E 在本地传输完成后可回收发送缓冲，S 收到有序完成通知并读完该贡献后才归还下一代写额度。每个有效路由槽只计入一次。
 - **A34 权重槽**由 E 按段授信。W 写入对应权重及 scale 后，二者在 E 均可见才发布该段就绪通知。E 完成本代最后一次读取后才归还对应区间。整槽写入前必须取得所有区间的写额度。
-- **A68 梯度槽**由 W 按贡献者 E 和段分别授信。不同 E 写入独立槽，W 按 `(epoch, expert, part, tile, E, slot_gen)` 去重，将贡献累加到该段的 FP32 结果后返还额度。各段按正向分片映射确定预期贡献者，独立结束归约。
+- **A68 梯度槽**由 W 按贡献者和段分别授信。各副本写入独立槽，W 按 `(epoch, g, part, tile, d, slot, slot_gen)` 去重，将贡献累加到原始槽 `g % L` 对应的 FP32 梯度后返还额度。各段按正向保存的 `contributors[g]` 独立结束归约。
 - **防止互等**为可完成的计算窗口预留输入、所需权重和输出空间。A12 读完确认不等 A7 回传，A7 的写额度不依赖其他 A12 读完。控制消息不能与数据争用最后一个请求槽。
 - **核内与跨核**UnitFlag 负责最后一次 MMAD 和 FIXPIPE 的 L0C 读写配对。FIX 写 UB 完成后分别通知两路 AIV，分别确认最后一个消费者读完再复用对应槽。跨 rank 读写完成只认传输协议规定的可见性与代次。
 - **结束**根据正向 metadata 确定预期集合。A12 按 E 上已落位的有效行统计，A7 按每个 token 和 H 分块的有效贡献统计，A5 按路由槽写回。A34、A68 在所有有效段的传输完成确认到达后回收各自的描述符。A68 的发送完成不代表 W 已收齐其他 E 的梯度。
@@ -249,3 +310,5 @@ progress_step():
 针对 A34、A68，覆盖两段同时就绪、任一段晚到、单段无额度、尾窗仅一段、批量提交部分成功和多 E 乱序回传。检查每个窗口每个方向只有一个描述符，已接受的段不重发，dW22、dW11 分别与独立归约结果一致。
 
 针对 symbuffer，检查四段起址及相邻专家起址的 512 B 对齐、区间不重叠和最后一段不越界。分别回放整槽写、单独写 W2 与 W2_scale，以及 scale 先到和晚到的情况。确认分片写不改动其他字段或相邻专家，权重和 scale 齐备后只发布一次对应就绪事件。
+
+针对负载均衡，回放全空副本表、单专家多副本、原始槽零行、两轮交换副本槽位等情况。逐路由验证逻辑编号经物理槽反查后保持一致，核对 A34 的目标槽和 A68 的归约归属。拒绝越界编号、同 rank 重复副本、复制本地原始专家以及副本表与实际路由不一致的计划。
