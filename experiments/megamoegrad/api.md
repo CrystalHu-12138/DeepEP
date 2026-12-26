@@ -2,6 +2,10 @@
 
 目标场景为路由专家、一个可选的共享专家和 Clipped SwiGLU。沿用调用方预分配输出、算子原地写入的方式。下列签名用于讨论接口，尚未绑定设备实现。
 
+## 路由专家正反向计算图
+
+[![MegaMoE 路由专家的正反向计算流程，包含量化、Dispatch、两层 GMM、SwiGLU、Combine 和梯度计算](figures/megamoe-forward-backward.png)](figures/megamoe-forward-backward.png)
+
 ## 建议签名
 
 ```python
