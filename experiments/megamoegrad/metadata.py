@@ -8,6 +8,8 @@ from operator import index
 
 import torch
 
+MAX_RANKS = 64
+
 
 def check(x, shape, dtype, device, name):
     if not (isinstance(x, torch.Tensor) and x.device == device and x.dtype == dtype
@@ -68,7 +70,7 @@ class SymBuffer:
         check(indices, (layout.capacity, layout.topk), torch.int32, dev, "indices")
         check(prob, indices.shape, torch.float32, dev, "prob")
         self.peers = tuple(map(index, peers)) if peers is not None else (storage.data_ptr(),)
-        if not 0 <= self.rank < len(self.peers) <= 64 or self.peers[self.rank] != storage.data_ptr():
+        if not 0 <= self.rank < len(self.peers) <= MAX_RANKS or self.peers[self.rank] != storage.data_ptr():
             raise ValueError("need 1..64 mapped windows including the local allocation")
         if any(p <= 0 or p % 512 or p + layout.size >= 2**63 for p in self.peers):
             raise ValueError("invalid mapped peer window or alignment")

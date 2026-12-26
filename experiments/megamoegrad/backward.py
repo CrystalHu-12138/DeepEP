@@ -5,23 +5,38 @@ from pathlib import Path
 
 import torch
 
-from .metadata import check
+from .metadata import MAX_RANKS, check
 
 
-class _Args(ct.Structure):
-    _fields_ = ([(key, ct.c_uint64) for key in
-                 "x dy dx dp dw1 dw2 rows rowProb prob plan gate sharedGate sw1 sw2 ss1 ss2 sdw1 sdw2 scratch".split()]
-                + [("peers", ct.c_uint64 * 64)]
-                + [(key, ct.c_uint32) for key in
-                   "h i local capacity topk returns rank world cores tokens count shared accumulate".split()]
-                + [("limit", ct.c_float)])
+class _Config(ct.Structure):
+    """Scalar launch parameters in the order of layout::Config."""
+
+    _fields_ = [
+        (key, ct.c_uint32)
+        for key in (
+            "hidden", "intermediate_hidden", "num_local_experts", "num_max_tokens_per_rank",
+            "num_topk", "num_return_slots", "rank_idx", "num_ranks", "num_aic", "num_tokens",
+            "num_rows", "shared_intermediate_hidden", "accumulate_weight_grad",
+        )
+    ] + [("activation_clamp", ct.c_float)]
+
+
+class _KernelArgs(ct.Structure):
+    _fields_ = [
+        (key, ct.c_uint64)
+        for key in (
+            "x", "dy", "dx", "dp", "dw1", "dw2", "rows", "row_prob", "prob", "plan", "gate",
+            "shared_gate", "shared_w1", "shared_w2", "shared_sf1", "shared_sf2", "shared_dw1",
+            "shared_dw2", "scratch",
+        )
+    ] + [("peers", ct.c_uint64 * MAX_RANKS), ("config", _Config)]
 
 
 @functools.lru_cache(maxsize=None)
 def _launcher(device):
     lib = ct.CDLL(str(Path(__file__).with_name("libmegamoegrad.so")))
     fn = lib.megamoegrad_launch
-    fn.argtypes = [ct.c_void_p, ct.POINTER(_Args)]
+    fn.argtypes = [ct.c_void_p, ct.POINTER(_KernelArgs)]
     fn.restype = ct.c_int
     cores = lib.megamoegrad_cores(device.index)
     if cores <= 0:
@@ -111,10 +126,14 @@ def megamoe_backward(symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, sav
         workspace = torch.empty(size, dtype=torch.uint8, device=dev)
         tensors = (b.x, y_grad, x_grad, prob_grad, w1_grad, w2_grad, meta.rows, meta.row_prob,
                    b.prob, meta.planned_input, gate_up_out, shared_gate_up_out, *sw, *sg, workspace)
-        args = _Args(*(x.data_ptr() if x is not None else 0 for x in tensors),
-                     (ct.c_uint64 * 64)(*b.peers), h, mid, cfg.local, cfg.capacity, cfg.topk,
-                     cfg.replica_returns, b.rank, world, b.cores or available,
-                     n, count, width, bool(accumulate_weight_grad), meta.activation_clamp)
+        config = _Config(
+            h, mid, cfg.local, cfg.capacity, cfg.topk, cfg.replica_returns, b.rank, world,
+            b.cores or available, n, count, width, bool(accumulate_weight_grad), meta.activation_clamp,
+        )
+        args = _KernelArgs(
+            *(x.data_ptr() if x is not None else 0 for x in tensors),
+            (ct.c_uint64 * MAX_RANKS)(*b.peers), config,
+        )
         if timer:
             start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
             start.record()
