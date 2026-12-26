@@ -1,4 +1,4 @@
-"""Run the device pack loops on CPU with a two-pass SIMT max reduction."""
+"""Compare SIMD and SIMT MXFP8 weight packing against an independent CPU reference."""
 
 from pathlib import Path
 import subprocess
@@ -25,10 +25,14 @@ namespace layout { constexpr unsigned BLOCK_M = 256; }
 struct { unsigned x; } threadIdx;
 uint32_t __float_as_uint(float x) { uint32_t v; memcpy(&v, &x, 4); return v; }
 float __uint_as_float(uint32_t x) { float v; memcpy(&v, &x, 4); return v; }
-// Fingerprint the FP32 input to the unchanged CANN conversion intrinsic.
+// E4M3 finite saturation with round-to-nearest, ties-to-even.
 uint8_t __asc_cvt_float_to_fp8(float x, int, int) {
-    uint32_t u = __float_as_uint(x);
-    return (u ^ (u >> 8) ^ (u >> 16) ^ (u >> 24)) & 255;
+    unsigned sign = std::signbit(x) ? 128 : 0;
+    x = fabsf(x);
+    if (x >= 448) return sign | 126;
+    if (x < 0x1p-6f) return sign | unsigned(std::nearbyint(x * 512));
+    unsigned u = __float_as_uint(x);
+    return sign | (((u + 0x7ffff + ((u >> 20) & 1)) >> 20) - 960);
 }
 std::vector<float> maxima;
 unsigned cursor;
@@ -46,11 +50,22 @@ float reference(unsigned q, unsigned sf) {
     return std::ldexp(q & 128 ? -x : x, int(sf) - 127);
 }
 
-void check(unsigned lines, unsigned depth, unsigned tile, unsigned cores) {
+void check(unsigned lines, unsigned depth, unsigned tile, unsigned cores, bool sweeping = false) {
     std::mt19937 rng(lines * depth + cores);
     std::vector<uint8_t> src(lines * depth), sf(src.size() / 32);
     for (auto& v : src) v = rng();
     for (auto& v : sf) v = rng();
+    if (sweeping) {
+        // Every E4M3 byte at each of 256 scales as a group peak. Exercise
+        // both parities, mixed magnitudes, signed zero and rounding ties.
+        for (unsigned k=0; k<depth; ++k) {
+            for (unsigned r=0; r<lines; ++r) {
+                sf[r/32*depth+k] = k/32;
+                unsigned col = k % 32;
+                src[r*depth+k] = col == (r % 32) ? r : (r & 128) | std::min(col, r & 127u);
+            }
+        }
+    }
     std::vector<uint8_t> expected(src.size() + sf.size());
     for (unsigned r = 0; r < lines; ++r) {
         for (unsigned k = 0; k < depth; k += 32) {
@@ -66,6 +81,12 @@ void check(unsigned lines, unsigned depth, unsigned tile, unsigned cores) {
             for (unsigned i = 0; i < 32; ++i)
                 p[(j * tile + l) * 32 + i] = encode_fp8(a[i], e);
         }
+    }
+    if (tile == 256) {
+        std::vector<uint8_t> out(expected.size(), 0xa5);
+        for (unsigned c = 0; c < cores; ++c)
+            deep_ep::mega_moe_grad::simd::pack_mx_weight(src.data(), sf.data(), out.data(), lines, depth, c, cores);
+        assert(out == expected);
     }
     for (bool full : {false, true}) {
         std::vector<uint8_t> out(expected.size(), 0xa5);
@@ -115,6 +136,7 @@ int main() {
     check(128, 128, 128, 1);
     check(256, 256, 256, 64);
     check(512, 768, 256, 3);
+    check(256, 8192, 256, 5, true);
     check(1792, 3584, 256, 32);
     check(3584, 3584, 256, 32);
 }
@@ -126,11 +148,16 @@ class MxPackTest(unittest.TestCase):
         source = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
         body = source[source.index("constexpr uint32_t kNumThreads") : source.index("void vf_gather_prob_grad")]
         body = body[: body.rindex("__simt_vf__")]
+        mx = (ROOT / "csrc/simd/mx_weight.hpp").read_text()
+        mx = mx[mx.index("namespace deep_ep") :].replace(
+            "reinterpret_cast<__ubuf__ uint8_t*>(slot * 2 * bytes)", "ub + slot * 2 * bytes"
+        )
+        mock_simd = (ROOT / "tests/mx_weight_mock.hpp").read_text()
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "pack"
             subprocess.run(
-                ["c++", "-std=c++17", "-O2", "-x", "c++", "-", "-o", exe],
-                input=MOCK + body + CHECK,
+                ["c++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-x", "c++", "-", "-o", exe],
+                input=MOCK + mock_simd + mx + body + CHECK,
                 text=True,
                 check=True,
             )

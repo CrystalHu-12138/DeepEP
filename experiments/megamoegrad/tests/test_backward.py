@@ -243,11 +243,16 @@ def test_timer_preserves_pipeline_results():
     assert {"DownDgrad", "Recompute", "GateUpDgrad", "DownWgrad", "GateUpWgrad"} <= {
         e.stage for e in events if e.lane == "AIC"
     }
-    assert {"GetPair", "PutDx", "PutDp"} <= {e.stage for e in events if e.lane == "AIV0"}
-    assert {"PackW2", "PackX", "PackW1Transposed", "ActivationGrad", "GatherDp", "Combine"} <= {
+    assert {"GetPair", "PutDx", "PutDp", "PackX"} <= {e.stage for e in events if e.lane == "AIV0"}
+    assert {"PackW2", "PackW1", "PackW1Transposed", "ActivationGrad", "GatherDp", "Combine"} <= {
         e.stage for e in events if e.lane == "AIV1"
     }
     for slot in range(cfg.local):
+        # Four W1 tiles use SIMD. Two W2 tiles retain warp striping across three cores.
+        for stage, simd in (("PackW1", 1), ("PackW2", 0), ("PackW1Transposed", 0)):
+            packs = [e for e in events if e.slot == slot and e.stage == stage]
+            assert sorted(e.core for e in packs) == list(range(b.cores))
+            assert all(not e.issue and e.x == simd for e in packs)
         tiles = [(e.x, e.y) for e in events if e.slot == slot and e.stage == "DownDgrad"]
         assert sorted(tiles) == [(0, 0), (1, 0)]
         assert sum(e.stage == "Recompute" and e.slot == slot for e in events) == 4

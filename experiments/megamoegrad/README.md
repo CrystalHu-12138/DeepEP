@@ -67,7 +67,7 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out, timer
 | 范围 | 任务与坐标 |
 | --- | --- |
 | Cube | C3 DownDgrad、C4 DownWgrad、C5 GateUpDgrad、C6 GateUpWgrad 和 Recompute。每个输出 tile 记录 `(m, n)` |
-| Vector | 元数据、MakePair、打包、激活与反向、dP 归约、dX 转换、Combine、权重梯度累加。就绪队列使用 `(行块号, 条带号或分片号)`，归并远端权重梯度时 x 为贡献槽 |
+| Vector | 元数据、MakePair、打包、激活与反向、dP 归约、dX 转换、Combine、权重梯度累加。就绪队列使用 `(行块号, 条带号或分片号)`，归并远端权重梯度时 x 为贡献槽。PackW1 和 PackW2 的 x 为 1 表示 SIMD，0 表示 SIMT，时间线详情显示 `implementation` |
 | 通信 | 每次权重发送记录 `(目标 rank, 副本编号)`，GetPair、PutDp、PutDx、PutDw1、PutDw2 记录 `(块号, 行数)`。Sync 事件包含组内汇合和跨 rank 等待 |
 
 [采集与导出指南](tests/README.md#核内-timer-采集与离线分析)给出连续 30 次采集及离线波动检查方法。

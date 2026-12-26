@@ -2,6 +2,7 @@
 
 #include <ascend/sync.hpp>
 #include <scheduler/mega_moe_grad.hpp>
+#include <simd/mx_weight.hpp>
 #include <simt_api/asc_simt.h>
 #include <simt_api/asc_fp8.h>
 
@@ -471,11 +472,20 @@ __aicore__ inline bool pack_weight(const KernelArgs& a, const Workspace& w, cons
         timer.end(timing::kPackW1Transposed, e.trace_slot());
         asc_atomic_add(&e.state->transposed, 1u);
     }
+    const uint32_t lines = kDown ? e.width : e.h, depth = kDown ? e.h : 2 * e.width;
+    const uint64_t dst = kDown ? e.w2 : e.w1;
+    // H and I are multiples of 256. Keep warp striping for small matrices
+    // where assigning whole tiles would leave workers idle.
+    static_assert(B == 256);
+    const bool use_simd = sf && (lines / B) * (depth / 128) >= e.workers;
     timer.begin();
-    pack<false>(data, kDown ? e.w2 : e.w1, sf ? Format::kWeight : Format::kBfloat16, kDown ? e.width : e.h,
-                kDown ? e.h : 2 * e.width, B, idx, e.workers, sf);
+    if (use_simd)
+        simd::pack_mx_weight(get_ptr<uint8_t>(data), get_ptr<uint8_t>(sf), get_ptr<uint8_t>(dst), lines, depth, idx,
+                             e.workers);
+    else
+        pack<false>(data, dst, sf ? Format::kWeight : Format::kBfloat16, lines, depth, B, idx, e.workers, sf);
     flush();
-    timer.end(kDown ? timing::kPackW2 : timing::kPackW1, e.trace_slot());
+    timer.end(kDown ? timing::kPackW2 : timing::kPackW1, e.trace_slot(), use_simd);
     asc_atomic_add(kDown ? &e.state->packed2 : &e.state->packed1, 1u);
     return true;
 }

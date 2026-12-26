@@ -398,6 +398,9 @@ int main() {
                 event = timer.Event(0, "pipeline", 0, "AIV1", 0, stage, slot, 0, 0, 100, 150)
                 self.assertEqual(timer._family(event), (prefix + name, "completion"))
                 self.assertEqual(timer.TRACKS[timer._track(event)], "AIV_1_Dispatch")
+                self.assertEqual(timer._details(event)["implementation"], "SIMT")
+                if stage != "PackW1Transposed":
+                    self.assertEqual(timer._details(event._replace(x=1))["implementation"], "SIMD")
 
     def test_legacy_worker(self):
         cycles = np.zeros((30, 3, 2, 1, 8), dtype=np.int64)
