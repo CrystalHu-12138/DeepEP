@@ -2,7 +2,7 @@
 
 #include <ascend/sync.hpp>
 #include <scheduler/mega_moe_grad.hpp>
-#include <simd/mx_weight.hpp>
+#include <simd/mx_tokens.hpp>
 #include <simt_api/asc_simt.h>
 #include <simt_api/asc_fp8.h>
 
@@ -442,13 +442,18 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
     }
     if (e.dw2) {
         timer.begin();
-        pack<true>(d, p.ds, Format::kPair, e.h, n, B, idx, kPackShards, 0, pitch);
+        if (e.shared)
+            pack<true>(d, p.ds, Format::kPair, e.h, n, B, idx, kPackShards, 0, pitch);
+        else
+            simd::pack_mx_tokens<B>(get_ptr<uint8_t>(d), get_ptr<uint8_t>(p.ds), e.h, n, pitch, idx, kPackShards);
         timer.issue(timing::kPackDyTokens, e.trace_slot(), b, idx);
     }
     if (e.dw1) {
         timer.begin();
-        pack<true>(e.shared ? a.x + uint64_t(b) * B * e.h * 2 : pair, p.xs,
-                   e.shared ? Format::kBfloat16 : Format::kPair, e.h, n, 128, idx, kPackShards, 0, pitch);
+        if (e.shared)
+            pack<true>(a.x + uint64_t(b) * B * e.h * 2, p.xs, Format::kBfloat16, e.h, n, 128, idx, kPackShards);
+        else
+            simd::pack_mx_tokens<128>(get_ptr<uint8_t>(pair), get_ptr<uint8_t>(p.xs), e.h, n, pitch, idx, kPackShards);
         timer.issue(timing::kPackXTokens, e.trace_slot(), b, idx);
     }
     flush();

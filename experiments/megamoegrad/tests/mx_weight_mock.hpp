@@ -1,4 +1,4 @@
-// CPU model of the C API subset in mx_weight.hpp, including masked zeroing,
+// CPU model of the C API subset in the MX packers, including masked zeroing,
 // block reduction, strided NZ stores and DMA. No CANN install needed.
 #include <array>
 #define __ubuf__
@@ -105,6 +105,22 @@ vector_uint16_t asc_loadalign(uint16_t* p)
     memcpy(out.data(), p, 256);
     return out;
 }
+vector_uint8_t asc_loadalign_brc_datablock(uint8_t* p)
+{
+    return map_lanes<vector_uint8_t>([&](unsigned i) { return p[i % 32]; });
+}
+constexpr int VST_VLD = 0;
+void asc_mem_bar(int) {}
+void asc_storealign(uint16_t* p, const vector_uint16_t& x, const vector_bool& m)
+{
+    for (unsigned i = 0; i < 128; ++i)
+        if (m[i]) p[i] = x[i];
+}
+void asc_storealign(uint16_t* p, const vector_uint16_t& x, unsigned stride, int, const vector_bool& m)
+{
+    for (unsigned i = 0; i < 128; ++i)
+        if (m[i]) p[i / 16 * stride * 16 + i % 16] = x[i];
+}
 void asc_scatter(uint16_t* p, const vector_uint16_t& x, const vector_uint16_t& idx, const vector_bool& m)
 {
     for (unsigned i = 0; i < 128; ++i)
@@ -138,5 +154,4 @@ struct Event {
         set[i] = false;
     }
 } kUbEmpty, kInputFull, kOutputFull;
-alignas(256) uint8_t ub[16384 + 2 * 2 * 256 * 132];
-
+alignas(256) uint8_t ub[248 * 1024];

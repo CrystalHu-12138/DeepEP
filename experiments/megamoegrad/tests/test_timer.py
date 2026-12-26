@@ -30,6 +30,10 @@ class TimerTest(unittest.TestCase):
                 event = timer.Event(0, "pipeline", 0, lane, 1, stage, 0, 3, 7, 100, 150, True)
                 self.assertEqual(timer._track(event), 1 if lane == "AIV0" else 2)
                 self.assertEqual(timer._details(event)["shard"], 7)
+                self.assertEqual(timer._details(event)["m_block"], 3)
+                self.assertEqual(timer._family(event)[1], "issue")
+                if stage in ("PackXTokens", "PackDyTokens"):
+                    self.assertEqual(timer._details(event)["tile_lines"], 128 if stage == "PackXTokens" else 256)
         for shard in range(4):
             event = timer.Event(0, "pipeline", 0, "AIV1", 1, "CastDx", 0, 3, shard, 100, 150)
             self.assertEqual(timer._details(event)["shard"], shard)

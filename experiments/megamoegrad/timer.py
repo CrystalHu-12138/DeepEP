@@ -265,6 +265,8 @@ def _details(e):
         args.update(m_block=e.x, n_block=e.y)
     elif e.stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
         args.update(m_block=e.x, shard=e.y)
+        if e.stage in ("PackXTokens", "PackDyTokens"):
+            args.update(tile_lines=128 if e.stage == "PackXTokens" else 256)
     elif e.stage in ("SendW1", "SendW2"):
         args.update(target_rank=e.x, replica=e.y)
     elif e.stage in TRANSFERS:

@@ -1,4 +1,4 @@
-"""Compare SIMD and SIMT MXFP8 weight packing against an independent CPU reference."""
+"""Compare SIMD and SIMT MXFP8 weight, pair and activation packing on CPU."""
 
 from pathlib import Path
 import subprocess
@@ -126,7 +126,44 @@ void check_stripe() {
     assert(expected == actual);
 }
 
+template<unsigned Tile>
+void check_tokens(unsigned hidden, unsigned rows, unsigned shards) {
+    unsigned width = hidden + hidden / 32;
+    unsigned pitch = (2 * width + 31) & ~31u;
+    std::mt19937 rng(rows * hidden + Tile);
+    std::vector<uint8_t> pair(pitch * rows);
+    for (auto& v : pair) v = rng();
+    auto src = pair.data() + (Tile == 256 ? width : 0);
+    for (unsigned r = 0; r < rows; ++r) {
+        auto p = src + r * pitch;
+        // Include signed zero, isolated extrema and close exponents.
+        p[0] = (r % 2) << 7;
+        if (r < 32) for (unsigned c = 0; c < hidden / 32; ++c) p[hidden + c] = 119 + rng() % 17;
+    }
+    std::vector<uint8_t> expected(hidden * 264, 0x5a), actual(expected.size(), 0xa5);
+    for (unsigned s = 0; s < shards; ++s) {
+        for (unsigned i = 0; i < 256; ++i) {
+            threadIdx.x = i;
+            vf_pack<true>(src, nullptr, expected.data(), Format::kPair, hidden, rows, pitch, Tile, s, shards);
+        }
+    }
+    memset(ub, 0xcd, sizeof(ub));
+    for (unsigned s = shards; s--;) {
+        deep_ep::mega_moe_grad::simd::pack_mx_tokens<Tile>(src, actual.data(), hidden, rows, pitch, s, shards);
+        for (unsigned i = 0; i < 16384; ++i) assert(ub[i] == 0xcd);
+    }
+    assert(expected == actual);
+}
+
 int main() {
+    for (unsigned n : {1u, 31u, 32u, 33u, 127u, 128u, 129u, 255u, 256u}) {
+        check_tokens<128>(256, n, 8);
+        check_tokens<256>(768, n, 3);
+    }
+    for (unsigned n : {255u, 256u}) {
+        check_tokens<128>(3584, n, 8);
+        check_tokens<256>(3584, n, 8);
+    }
     check_stripe<true,128>();
     check_stripe<true,256>();
     check_stripe<false,256>();
@@ -152,6 +189,10 @@ class MxPackTest(unittest.TestCase):
         mx = mx[mx.index("namespace deep_ep") :].replace(
             "reinterpret_cast<__ubuf__ uint8_t*>(16384 + slot * 2 * bytes)", "ub + 16384 + slot * 2 * bytes"
         )
+        tokens = (ROOT / "csrc/simd/mx_tokens.hpp").read_text()
+        mx += tokens[tokens.index("namespace deep_ep") :].replace(
+            "reinterpret_cast<__ubuf__ uint8_t*>(16384 + slot * bytes)", "ub + 16384 + slot * bytes"
+        )
         mock_simd = (ROOT / "tests/mx_weight_mock.hpp").read_text()
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "pack"
@@ -166,4 +207,3 @@ class MxPackTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

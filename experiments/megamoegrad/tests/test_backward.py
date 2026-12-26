@@ -248,6 +248,10 @@ def test_timer_preserves_pipeline_results():
         e.stage for e in events if e.lane == "AIV1"
     }
     for slot in range(cfg.local):
+        for stage in ("PackDyTokens", "PackXTokens"):
+            packs = [e for e in events if e.slot == slot and e.stage == stage]
+            assert all(e.lane == "AIV0" and e.issue for e in packs)
+            assert sorted((e.x, e.y) for e in packs) == [(b, s) for b in range(2) for s in range(8)]
         # Four W1 tiles use SIMD. Two W2 tiles retain warp striping across three cores.
         for stage, simd in (("PackW1", 1), ("PackW2", 0), ("PackW1Transposed", 0)):
             packs = [e for e in events if e.slot == slot and e.stage == stage]
