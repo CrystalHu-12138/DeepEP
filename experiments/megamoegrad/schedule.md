@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | A12 Dispatch(X, dO) | **读远端 GET** | E 从 S 的 GM 读取同一块的 D、XH 和两组 scale | S → E |
 | A7 Combine(dX) | **写远端 PUT** | E 将每条有效路由的 dX 分块写到 S 的独立归并槽 | E → S |
-| A34 权重下发（A3 + A4） | **写远端 PUT** | W 合并传输 W22、W11 及各自的 scale，写入 E 的权重槽 | W → E |
+| A34 权重下发（A3 + A4） | **写远端 PUT** | W 将同一专家的 W1、W2、W1_scale、W2_scale 合并写入 E 的 symbuffer | W → E |
 | A68 权重梯度回传（A6 + A8） | **写远端 PUT** | E 合并回传 dW22、dW11，W 分别归约两组梯度 | E → W |
 
 GET 和 PUT 表示数据访问方向。就绪通知、读完确认和额度返还走独立的控制通路。同 rank 的分支直接使用本地数据并发布相同的就绪事件。
@@ -58,21 +58,52 @@ GET 和 PUT 表示数据访问方向。就绪通知、读完确认和额度返�
 
 ## 3. 关键流水与就绪条件
 
+### 每个专家在 symbuffer 中的连续布局
+
+每个专家占用一段连续的 **symbuffer** 空间。W 和 E 使用相同的字段顺序与相对偏移。**四个字段的起始地址均按 512 B 对齐**，每段独立补齐到 512 B 的整数倍。最后一段也补齐，保证下一个专家的起始地址对齐。就绪标记、代次和额度放在独立控制区。
+
+```text
+symbuffer 权重区
+  expert 0  [ W1 | pad ][ W2 | pad ][ W1_scale | pad ][ W2_scale | pad ]
+  expert 1  [ W1 | pad ][ W2 | pad ][ W1_scale | pad ][ W2_scale | pad ]
+  ...
+```
+
+按实际存储格式取四个字段的有效字节数，包含各自格式要求的内部填充。下面的偏移和长度均以字节为单位，使用 64 位无符号整数，在初始化 symbuffer 时计算并检查边界。
+
+```text
+align512(n)  = ((n + 511) // 512) * 512
+off.W1       = 0
+off.W2       = off.W1       + align512(bytes.W1)
+off.W1_scale = off.W2       + align512(bytes.W2)
+off.W2_scale = off.W1_scale + align512(bytes.W1_scale)
+expert_stride                = off.W2_scale + align512(bytes.W2_scale)
+
+expert_base(rank, slot) = symbuffer_base(rank) + weights_offset + slot * expert_stride
+addr(rank, slot, field) = expert_base(rank, slot) + off[field]
+```
+
+各 rank 的权重区首地址 `symbuffer_base(rank) + weights_offset` 必须按 512 B 对齐。等规格专家使用固定步长。`slot` 由正向专家映射定位，源槽与目标槽的编号可以不同。若专家规格不同，初始化时保存每个专家的对齐起始偏移，用该偏移替代 `slot * expert_stride`。反向直接引用已保存的映射。
+
+例如四段有效大小依次为 16,384、8,192、512、256 B，起始偏移依次为 0、16,384、24,576、25,088 B，专家步长为 25,600 B。最后 256 B 是对齐填充，不参与计算。
+
 ### A34 合并下发 W22、W11，A68 合并回传 dW22、dW11
 
 按正向映射中的同一对 W、E 和同一专家，将两组权重组织在同一个传输窗口。每个窗口只分配 **一个 A34 描述符和一个 A68 描述符**。两个方向各自占一个队列位，互不等待。跨不同对端的分片分别进入对应窗口。
 
 | 合并任务 | 22 段 | 11 段 |
 | --- | --- | --- |
-| A34，W → E | W22 和 scale 在 E 可读后发布 `W22_ready`，配合 D 启动 C3 | W11 和 scale 在 E 可读后发布 `W11_ready`，配合 ZH 启动 C5 |
+| A34，W → E | W2 与 W2_scale 的对应分片均在 E 可读后发布 `W22_ready`，配合 D 启动 C3 | W1 与 W1_scale 的对应分片均在 E 可读后发布 `W11_ready`，配合 ZH 启动 C5 |
 | A68，E → W | C4 完成本地 K 归约后提交 dW22 段，W 按贡献者归约到 dW22 | C6 完成本地 K 归约后提交 dW11 段，W 按贡献者归约到 dW11 |
 
 **窗口与提交。** 描述符键为 `(epoch, W, E, expert, window, direction)`。窗口内两段各自记录分片范围、源和目标偏移、有效字节数、槽代次与完成状态。两组矩阵形状可以不同，无需按相同 tile 编号一一配对。尾窗缺失的段不计入预期集合。
 
-- 两段都就绪且有写额度时，一次仲裁、一次批量提交。源和目标均连续时可合为一次 PUT，否则按段描述地址，避免为拼包复制整份权重。
+- A34 传整份专家权重时，四段均就绪且目标整槽可写，优先从 W 的源槽基址向 E 的目标槽基址提交一次连续 PUT，长度为 `expert_stride`。源槽的对齐填充预先清零，传输范围只覆盖该专家，不额外拼包。
+- 分片传输时，W11 对应 W1 和 W1_scale 两个区间，W22 对应 W2 和 W2_scale 两个区间。各区间按 `addr + 字段内字节偏移` 定位，共用 A34 描述符。只提交需要的区间，不能跨过中间字段做覆盖式写入。
+- A68 使用独立的 FP32 梯度槽，不覆盖 symbuffer 中的权重和 scale。dW22、dW11 同时可发时合并批量提交，源和目标均连续时可合为一次 PUT。
 - 只有一段可发时，沿用同一描述符先提交该段。另一段就绪后更新原队列位，不新建任务，也不重发已提交的段。每段可独立提交、完成和归还额度。
 - A34 优先保障首批 W22，尽早启动 C3。W11 可与 C3、F5 重叠传输。C4 完成的 dW22 经 FIX 搬到 GM 后即可释放 dW 累加槽供 C6 使用，A68 可同时回传 dW22。两组梯度各自保留 FP32 结果，互不相加。
-- 一次物理 PUT 只在整次写入可见后通知相应各段。若合并会推迟首个 C3，优先独立提交首块 W22。整个描述符在全部有效段完成后回收，单段消费者不等整个窗口完成。
+- 一次物理 PUT 只在整次写入可见后通知相应各段。若整槽写会推迟首个 C3，优先提交首块 W2 及其 W2_scale 的两个区间。调度优先级不改变 symbuffer 的物理布局。整个描述符在全部有效段完成后回收，单段消费者不等整个窗口完成。
 
 ### A7 Combine 由 E 发起远端写
 
@@ -122,7 +153,7 @@ S2 的 Combine 写额度不参与从 S2 读取 B 的判断。反过来，即便�
 4. 对可读源优先选择能补齐计算 tile 的块，再按剩余字节和有效速率估算拖尾，平局错位轮转。对可写目标优先服务能释放积压输出的 A7 和即将断供的 W22、W11。A5 独立推进，A68 按等待年龄提升优先级，避免大块梯度堆到末尾。
 5. S 限制单个 E 占用的已发布槽数量，防止慢读者挤占其他 E 的准备空间。只差一个量化输入的块优先补齐，通信核不在单一事件上自旋。
 
-以下是调度语义伪代码。事件均校验微批次、块号及槽代次并去重。GET 和 PUT 的完成语义需由通信后端实现。
+以下是调度语义伪代码。事件均校验微批次、块号及槽代次并去重。A34 的提交和完成位按物理区间维护，整槽 PUT 一次覆盖四个字段，分片 PUT 只更新实际覆盖的区间。计算就绪按权重及其 scale 成对判断。GET 和 PUT 的完成语义需由通信后端实现。
 
 ```text
 start_backward(forward_context, epoch):
@@ -143,9 +174,9 @@ on_all_get_segments_complete(S, E, chunk, version):
     acknowledge read_done to S once the source is no longer accessed
     publish local input rows after placement on E
 
-on_weight_segment_ready(W, E, expert, window, part, version):
-    if W == E: publish local weight readiness for part
-    else: mark_ready_once(A34[version.epoch, W, E, expert, window], part)
+on_weight_range_ready(W, E, expert, window, range, version):
+    if W == E: mark local range visible and test weight/scale pair readiness
+    else: mark_ready_once(A34[version.epoch, W, E, expert, window], range)
 
 on_reduced_gradient_visible_in_gm(E, W, expert, window, part, version):
     if W == E: contribute locally to the reduction for part
@@ -167,8 +198,11 @@ on_dx_output_ready(E, route, h_tile, version):
     else: enqueue A7 PUT on E targeting S at (slot, h_tile)
 
 on_ordered_put_notification(task, version):
+    if task is A34:
+        mark only newly visible symbuffer ranges for this slot generation on E
+        if W2 and W2_scale ranges of this tile are visible: publish W22_ready once
+        if W1 and W1_scale ranges of this tile are visible: publish W11_ready once
     for each newly visible part in this notification:
-        if task is A34: publish W22_ready or W11_ready for that part on E
         if task is A68: reduce that part once on W for this contributing E
     if task is A7: mark this contribution ready on S and reduce when complete
 
@@ -195,7 +229,7 @@ progress_step():
 - **A12 源槽**由 S 本地写入并发布。收到本代全部预期读者的 `read_done` 且本地读者也已释放后才允许覆写。若每个 E 独占一个源槽，只需该 E 的确认。重复确认不重复减计数。
 - **A12 本地落点**由 E 在 GET 前预留。若先读入短环，转存结束后才复用短环。若直接读入专家输入区，保留至 C3、F3、F4 等实际读者完成。S 的源槽释放无需等待这些计算。
 - **A7 归并槽**由 S 授信。E 在本地传输完成后可回收发送缓冲，S 收到有序完成通知并读完该贡献后才归还下一代写额度。每个有效路由槽只计入一次。
-- **A34 权重槽**由 E 按段授信。W 写入对应权重及 scale 后，二者在 E 均可见才发布该段就绪通知。E 对本代权重槽的最后一次读取完成后才允许 W 覆写。
+- **A34 权重槽**由 E 按段授信。W 写入对应权重及 scale 后，二者在 E 均可见才发布该段就绪通知。E 完成本代最后一次读取后才归还对应区间。整槽写入前必须取得所有区间的写额度。
 - **A68 梯度槽**由 W 按贡献者 E 和段分别授信。不同 E 写入独立槽，W 按 `(epoch, expert, part, tile, E, slot_gen)` 去重，将贡献累加到该段的 FP32 结果后返还额度。各段按正向分片映射确定预期贡献者，独立结束归约。
 - **防止互等**为可完成的计算窗口预留输入、所需权重和输出空间。A12 读完确认不等 A7 回传，A7 的写额度不依赖其他 A12 读完。控制消息不能与数据争用最后一个请求槽。
 - **核内与跨核**UnitFlag 负责最后一次 MMAD 和 FIXPIPE 的 L0C 读写配对。FIX 写 UB 完成后分别通知两路 AIV，分别确认最后一个消费者读完再复用对应槽。跨 rank 读写完成只认传输协议规定的可见性与代次。
@@ -213,3 +247,5 @@ progress_step():
 用正向保存的 metadata 回放均衡、热点源、热点目标、单侧量化晚到、零 token 专家、尾块和乱序完成。验证两个微批次交错时映射不串用，延迟某个源的发布不阻塞其他 GET，耗尽某个目标的写额度不阻塞 GET，乱序或重复通知不导致早释放和重复累加。检查每个块只提交一次，全部槽最终归还，反向没有新增计数交换或路由表传输。
 
 针对 A34、A68，覆盖两段同时就绪、任一段晚到、单段无额度、尾窗仅一段、批量提交部分成功和多 E 乱序回传。检查每个窗口每个方向只有一个描述符，已接受的段不重发，dW22、dW11 分别与独立归约结果一致。
+
+针对 symbuffer，检查四段起址及相邻专家起址的 512 B 对齐、区间不重叠和最后一段不越界。分别回放整槽写、单独写 W2 与 W2_scale，以及 scale 先到和晚到的情况。确认分片写不改动其他字段或相邻专家，权重和 scale 齐备后只发布一次对应就绪事件。
