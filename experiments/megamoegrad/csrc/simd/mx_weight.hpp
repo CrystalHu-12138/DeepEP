@@ -108,7 +108,7 @@ __aicore__ inline void pack_mx_weight(__gm__ uint8_t* src, __gm__ uint8_t* sf, _
     kUbEmpty.notify(1);
     for (uint32_t t = core, slot = 0; t < tiles; t += workers, slot ^= 1) {
         const uint32_t row = t / steps * 256, col = t % steps * 128;
-        auto in = reinterpret_cast<__ubuf__ uint8_t*>(slot * 2 * bytes);
+        auto in = reinterpret_cast<__ubuf__ uint8_t*>(16384 + slot * 2 * bytes);
         auto out = in + bytes;
         kUbEmpty.wait(slot);
         asc_copy_gm2ub_align(in, src + row * depth + col, 256, 128, 0, 0, false, cache, depth, 128);
@@ -126,3 +126,4 @@ __aicore__ inline void pack_mx_weight(__gm__ uint8_t* src, __gm__ uint8_t* sf, _
 }
 
 }  // namespace deep_ep::mega_moe_grad::simd
+

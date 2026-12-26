@@ -138,4 +138,5 @@ struct Event {
         set[i] = false;
     }
 } kUbEmpty, kInputFull, kOutputFull;
-alignas(256) uint8_t ub[2 * 2 * 256 * 132];
+alignas(256) uint8_t ub[16384 + 2 * 2 * 256 * 132];
+

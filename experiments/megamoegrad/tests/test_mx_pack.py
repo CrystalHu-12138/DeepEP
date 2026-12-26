@@ -150,7 +150,7 @@ class MxPackTest(unittest.TestCase):
         body = body[: body.rindex("__simt_vf__")]
         mx = (ROOT / "csrc/simd/mx_weight.hpp").read_text()
         mx = mx[mx.index("namespace deep_ep") :].replace(
-            "reinterpret_cast<__ubuf__ uint8_t*>(slot * 2 * bytes)", "ub + slot * 2 * bytes"
+            "reinterpret_cast<__ubuf__ uint8_t*>(16384 + slot * 2 * bytes)", "ub + 16384 + slot * 2 * bytes"
         )
         mock_simd = (ROOT / "tests/mx_weight_mock.hpp").read_text()
         with tempfile.TemporaryDirectory() as tmp:
@@ -166,3 +166,4 @@ class MxPackTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
