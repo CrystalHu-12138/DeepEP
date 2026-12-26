@@ -20,7 +20,7 @@ cd experiments/megamoegrad
 bash build.sh
 ```
 
-使用 CANN 9.2.1、Bisheng 和 `--npu-arch=dav-3510`，生成当前目录的 `libmegamoegrad.so`。更新设备代码后请重新构建动态库。Python 侧需要 PyTorch 和 torch_npu。单卡数值与设备端输入检查用例在仓库根目录通过 `python -m pytest experiments/megamoegrad/tests/test_backward.py` 运行。跨 rank 可见性需另行上板验证。
+使用 CANN 9.2.1、Bisheng 和 `--npu-arch=dav-3510`，生成当前目录的 `libmegamoegrad.so`。更新设备代码后请重新构建动态库。Python 侧需要 PyTorch 和 torch_npu。[测试指南](tests/README.md)提供 CPU 基准、单卡数值与设备输入检查、`torchrun` 多卡路由回放、EP32 Token256 精度与确定性验证，以及可选的 NPU Event 计时。
 
 ## 正向接入
 
@@ -62,7 +62,7 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out)
 - AIC、AIV1 从共享分支开始，优先处理副本。AIC 按 C4、C3、C5、C6 选择就绪 Tile。Dgrad 使用 256×256×128，Wgrad 使用 128×256×256，保持一个 Tile 的整个 K 链在同一 AIC 上。分列依赖和固定归约次序见[调度说明](schedule.md)。
 - [工作区](csrc/layout/token256.hpp)按实际行数预留尾块空间。均衡实例每卡 32768 条路由，临时空间约 2.36 GiB，累加模式约 3.01 GiB，另需对称窗口和输入输出。Host 只查询容量，核内判断路径、解析正向表并绑定任务。
 - 所有 rank 共同选择路径。任一 rank 不满足条件、单槽超过 8192 行或计划分配了无有效行的副本时，整组使用通用路径。流完成后，`buf.used_token256` 为 1 表示使用专用路径，0 表示使用通用路径。先检查 `buf.status`。
-- [多卡检查](tests/check_ep32.py)供 32 个 rank 的设备环境调用。为每个 rank 提供专用、全新、已映射的 `LAYOUT.size` 字节测试窗口及对应的基址表。各 rank 调用 `check_ep32(storage, peers, rank, barrier)`，其中 `barrier` 用于首次初始化。该用例覆盖循环路由、共享分支、权重持有端归约、覆盖与累加模式，并逐字节比较两次输出。
+- [多卡检查](tests/check_ep32.py)供 32 个 rank 的设备环境调用。为每个 rank 提供专用、全新、已映射的 `LAYOUT.size` 字节测试窗口及对应的基址表。各 rank 调用 `check_ep32(storage, peers, rank, barrier)`，其中 `barrier` 在每次启动前同步所有 rank。该用例覆盖循环路由、共享分支、权重持有端归约、覆盖与累加模式，并逐字节比较两次输出。
 
 ### 通用路径
 

@@ -1,0 +1,82 @@
+# MegaMoEGrad 测试
+
+用例沿用 [DeepEP FlexBal 训练测试](https://github.com/wanhaozhang/DeepEP/tree/162c2abd19694287264ab0023ef6f54592c067ef/experiments/megamoe/tests/w8a8) 的路由生成、物理槽参考计算、权重归并和多卡统计方式，按本分支的 MXFP8 反向接口构造输入。以下命令从仓库根目录执行。
+
+## CPU 基准
+
+需要支持 `torch.float8_e4m3fn` 的 PyTorch、pytest 和 NumPy。CPU 用例不依赖 torch_npu，也不加载设备动态库。
+
+```sh
+python -m pytest -q experiments/megamoegrad/tests/test_reference.py
+```
+
+[reference.py](reference.py) 生成正向留存数据。路由表按计算 rank 的物理槽排列，记录来源 rank、token 和 TopK 位置。每个槽独立执行 32 元素分组的 MX 量化、SwiGLU 反向和两层矩阵乘。dX、dP 按逆映射回到源 token。dW 先计算本地原始槽，再按计算 rank 和副本槽顺序累加到权重持有端。跨槽合并后再量化会改变 Wgrad 结果。
+
+CPU 测试用自动求导核对激活截断、边界点和零概率下的 dP，并检查 MX 尾组、逆映射唯一性、四个物理槽归并到一个专家、EP32 行数、回放文件和计时统计。测试生成的 `rows`、`row_prob`、`planned_input` 和可选激活模拟正向输出。它不调用真实的正向算子或 FlexBal 规划器。反向算子的元数据解析和任务调度仍全部在设备端执行。
+
+## 单卡
+
+在 950 DT 上准备匹配的 CANN、PyTorch、torch_npu，先构建本分支的反向动态库。
+
+```sh
+source /usr/local/Ascend/cann/set_env.sh
+(cd experiments/megamoegrad && bash build.sh)
+python -m pytest -q experiments/megamoegrad/tests/test_backward.py
+runner=experiments/megamoegrad/tests/run_megamoegrad.py
+python "$runner" --seq 513 --shared-expert fused --save-gmm1-output none --swiglu-limit 1
+```
+
+单卡覆盖保存与重算两路激活、BF16/MX 共享权重、仅请求共享第一层梯度、无有效 token、全丢弃路由和跨 512 行块累加。异常用例检查行索引越界、未分配副本、重复回传、上下文被覆盖及输入输出重叠。
+
+## 多卡随机精度
+
+多卡额外需要从本分支以 `DEEPEP_BUILD_MEGAMOE=ON` 构建并安装 DeepEP wheel。每个进程绑定一张可见 NPU。各 rank 使用同一 `DEEPEP_SHMEM_ENDPOINT`，选择 rank 0 可达的 IPv4 地址与空闲端口，和 torchrun 的端口分开。运行脚本时应使用已安装的 DeepEP 原生扩展。
+
+```sh
+runner=experiments/megamoegrad/tests/run_megamoegrad.py
+export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:19877
+torchrun --standalone --nproc-per-node=8 "$runner" \
+  --routing-mode imbalanced --flexbal --shared-expert fused --shared-weight mx \
+  --save-shared-gate-up --swiglu-limit 1 --output reports/ep8-hot.json
+torchrun --standalone --nproc-per-node=8 "$runner" \
+  --routing-mode rank-balanced-empty --flexbal --save-gmm1-output none \
+  --shared-expert fused --no-save-shared-gate-up --output reports/ep8-empty.json
+```
+
+小规模默认每卡 129 个 token、H=I=256、TopK=2、两个本地专家。每个进程用相同的种子生成各 rank 的 CPU 输入，适合随机精度回归。用 `--seq`、`--hidden`、`--ffn`、`--topk`、`--expert-per-rank` 和 `--seed` 调整。
+
+| `--routing-mode` | 覆盖范围 |
+| --- | --- |
+| `balanced` | 全局轮转 |
+| `random` | 每个 token 随机选择互不重复的专家 |
+| `imbalanced` | 所有 rank 访问专家 0，TopK 大于 1 时丢弃最后一个 token 的末路 |
+| `rank-balanced-random` | 各目标 rank 的总行数相同，rank 内随机选专家 |
+| `rank-balanced-empty` | 仅使用各目标 rank 的第一个专家 |
+| `rank-balanced-tails` | 各目标 rank 的首个专家仅接收 TopK 行，其余行进入第二个专家 |
+
+`--flexbal` 将同一逻辑专家的行分配给原始槽和远端副本。热点模式把专家 0 分到所有 rank，其他模式为每个专家安排至多一个远端副本。三种 rank-balanced 分布在切分前保证各 rank 负载相等。
+
+回放使用 `--routes path.npy` 读取 INT32 的 `[world, seq, topk]` 逻辑专家 ID，或用 `--routes path.npz --route-key skew --microbatch 0` 选择 `[microbatch, world, seq, topk]` 中的一批。形状须与命令行匹配，-1 代表丢弃。文件仅替换路由，权重和输入仍由种子生成。各 rank 在启动前核对所选路由的摘要。
+
+## EP32 Token256
+
+以下示例每节点 8 卡，共 4 个节点。各节点设置相同的 `MASTER_ADDR` 和不同的 `NODE_RANK`（0 至 3）。需要所有 rank 之间可通过 MTE 直接寻址。单机 32 卡可改成 `torchrun --standalone --nproc-per-node=32`。
+
+```sh
+runner=experiments/megamoegrad/tests/run_megamoegrad.py
+export DEEPEP_SHMEM_ENDPOINT="tcp://${MASTER_ADDR}:19877"
+torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port=19876 "$runner" \
+  --case ep32 --routing-mode rank-balanced-tails --output reports/ep32-tails.json
+```
+
+[check_ep32.py](check_ep32.py) 固定 H=3584、I=1792、4096 个 token、TopK=8、每卡 8 个原始槽和 8 个副本槽，开启共享分支并保存两路 BF16 激活。使用单位矩阵和按专家变化的二次幂增益，直接推导六项梯度。首路概率为 0，第二路概率为 1/4，其余为 1/8。默认 `balanced` 每个物理槽 2048 行。`rank-balanced-tails` 将前两个槽改为 2040 和 2056 行，保持每卡共 32768 行。设备回退到通用路径时用例失败。
+
+已有对称窗口时也可以直接调用 `check_ep32(storage, peers, rank, barrier, tails=True)`。每个 rank 须提供独占的全新窗口和同一组 peer 映射，`barrier` 在每次启动前同步所有 rank。命令行入口使用 DeepEP 训练运行时分配窗口，通过 [PyTorch 内部存储接口](https://github.com/pytorch/pytorch/blob/v2.8.0/torch/_C/__init__.pyi.in) 借用设备内存，依赖匹配的 PyTorch 与 torch_npu 版本。
+
+## 判定与计时
+
+- 每次启动检查 `status` 和 `used_token256`。覆盖模式将输出预填 NaN，累加模式将权重梯度预填 1。两种模式均独立启动两次，逐字节比较对应输出。
+- 小规模逐张量检查有限值，路由 dW 逐个原始专家检查。误差要求为 `||actual - ref||₂ ≤ 0.01 × ||ref||₂ + 1e-5`，额外检查被丢弃的 dP 为零，空专家权重梯度保持预期初值。EP32 的 dX 和四项权重梯度要求精确相等，dP 的绝对和相对容差均为 `1e-5`。
+- 默认仅检查精度和确定性。追加 `--warmup 5 --loops 20` 对覆盖模式计时。单独计时可加 `--skip-precision`，此时不检查数值或确定性。各 rank 在事件区间外同步，使用 NPU Event 测量一次反向启动，每轮取所有 rank 的最大耗时，再计算均值和最近秩 P50、P95。单位为微秒。
+- rank 0 打印 JSON，`--output` 另存同一报告。报告记录配置、每个 rank 的物理行数、各梯度最大绝对误差和相对 L2 误差以及可选的原始耗时。任何状态、路径、精度或重复性检查失败都会使作业异常退出。

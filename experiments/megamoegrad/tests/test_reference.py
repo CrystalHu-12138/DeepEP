@@ -1,0 +1,177 @@
+"""CPU-only checks of the numerical oracle, forward fixtures and runner."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from experiments.megamoegrad import Layout
+from . import check_ep32 as full
+from . import reference as cpu
+from .device_cases import error_metrics
+from .run_megamoegrad import load_routes, parse_args, timing_summary
+
+
+@pytest.mark.parametrize("width", [1, 31, 32, 33, 127, 128, 129, 255, 256, 257, 513])
+def test_mx_groups_and_padding(width):
+    x = torch.zeros(3, width)
+    x[1, ::32] = 448
+    x[2, ::32] = -0.125
+    if width > 32:
+        x[1, 32] = 2.0**-15  # would vanish with a scale shared across groups
+    torch.testing.assert_close(cpu.mx(x), x, rtol=0, atol=0)
+    torch.testing.assert_close(
+        cpu.mx(torch.tensor([[1.0625, 1.1875, 448.0]])), torch.tensor([[1.0, 1.25, 448.0]]), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("limit", [1.0, float("inf")])
+def test_swiglu_derivative_against_autograd(limit):
+    gate = torch.tensor([[1.0, -2.0, 1.0, -1.0], [2.0, 0.5, 3.0, -0.5], [-1.0, 2.0, 1.0, 0.5]])
+    p = torch.tensor([[0.0], [0.5], [1.0]])
+    w1, w2 = torch.eye(4), torch.eye(4)[:2]
+    x, dy = torch.ones(3, 4), torch.ones(3, 4)
+    dx, dp, dw1, dw2 = cpu.ref(x, dy, w1, w2, p, gate.bfloat16(), limit=limit)
+    saved, prob = gate.requires_grad_(), p.requires_grad_()
+    g, v = saved.chunk(2, -1)
+    u = torch.nn.functional.silu(g.clamp(max=limit)) * v.clamp(-limit, limit) * prob
+    dz, expected_dp = torch.autograd.grad(((u @ w2) * dy).sum(), (saved, prob))
+    torch.testing.assert_close(dp, expected_dp[:, 0])
+    torch.testing.assert_close(dx, cpu.mx(dz))
+    torch.testing.assert_close(dw1, x.T @ cpu.mx(dz.T).T)
+    torch.testing.assert_close(dw2, cpu.mx(u.T) @ dy)
+    assert dp[0] != 0 and dx[0].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("mode", cpu.MODES)
+@pytest.mark.parametrize("replicas", [False, True])
+def test_routes_have_one_inverse_and_valid_owners(mode, replicas):
+    cfg = Layout(256, 256, 3, 17, 2)
+    world = 4
+    ids = cpu.routes(cfg, world, mode, 91)
+    assert torch.equal(ids, cpu.routes(cfg, world, mode, 91))
+    plan, tables = cpu.placement(ids, cfg.local, replicas, hot=mode == "imbalanced")
+    seen = torch.zeros_like(ids)
+    for rank, rows in enumerate(tables):
+        slot, src, t, lane = rows.long().T
+        assert (slot[1:] >= slot[:-1]).all()
+        assert ((slot >= 0) & (slot < 2 * cfg.local)).all()
+        owners = torch.cat((rank * cfg.local + torch.arange(cfg.local), plan[rank]))
+        assert (owners[slot] >= 0).all()
+        assert (owners[slot] == ids[src, t, lane]).all()
+        assert ((plan[rank] // cfg.local) != rank).all()
+        assert (plan[rank] >= 0).sum() == slot[slot >= cfg.local].unique().numel()
+        seen.index_put_((src, t, lane), torch.ones_like(src, dtype=seen.dtype), accumulate=True)
+    assert torch.equal(seen, (ids >= 0).int())
+    if not replicas:
+        assert (plan == -1).all()
+    if mode == "imbalanced":
+        assert (ids[:, -1, -1] == -1).all()
+        if replicas:
+            assert (plan == 0).sum() == world - 1
+    if not replicas and mode.startswith("rank-balanced"):
+        assert all(len(rows) == cfg.capacity * cfg.topk for rows in tables)
+    if mode == "rank-balanced-empty":
+        assert (ids % cfg.local == 0).all()
+
+
+@pytest.mark.parametrize("values", [[0, 0], [0, 2], [-2, 0]])
+def test_invalid_route_ids(values):
+    with pytest.raises(ValueError):
+        cpu.placement(torch.tensor([[values]], dtype=torch.int32), 2, False)
+
+
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_missing_or_duplicate_inverse(duplicate):
+    cfg = Layout(256, 256, 1, 2, 1)
+    batch = cpu.make_batch(cfg, 1, "balanced", 19)
+    rows = batch.rows[0]
+    batch.rows[0] = torch.cat((rows, rows[:1])) if duplicate else rows[:1]
+    with pytest.raises(ValueError, match="inverse route"):
+        cpu.reference(batch, cfg, 0, shared=False, limit=1)
+
+
+def test_fold_all_replicas_into_one_owner(monkeypatch):
+    # Four physical slots hold the same logical expert. Each contributes
+    # exactly three rows. Each source must see only its own three dX and dP.
+    cfg = Layout(256, 256, 1, 3, 1)
+    batch = cpu.make_batch(cfg, 4, "imbalanced", 0)
+    batch.x.fill_(1)
+    batch.dy.fill_(1)
+    batch.prob.fill_(0.5)
+    w1, w2 = torch.cat((torch.eye(256), torch.eye(256)), 1), torch.eye(256)
+    monkeypatch.setattr(cpu, "weight_pair", lambda *_: ((w1,), (w2,)))
+    for rank in (0, 1):
+        grads = cpu.reference(batch, cfg, rank, shared=False, limit=1)
+        rows = 12 if rank == 0 else 0
+        assert (grads["dw1"][..., :256] == rows * 15 / 32).all()
+        assert (grads["dw1"][..., 256:] == rows * 3 / 8).all()
+        assert (grads["dw2"] == rows * 3 / 8).all()
+        assert (grads["dx"] == 27 / 32).all()
+        torch.testing.assert_close(grads["dp"], torch.full_like(grads["dp"], 256 * torch.sigmoid(torch.tensor(1.0))))
+
+
+@pytest.mark.parametrize("tails", [False, True])
+@pytest.mark.parametrize("rank", [0, 31])
+def test_ep32_inverse_and_slot_counts(tails, rank):
+    rows, ids, plan = full.forward_fixture(rank, tails)
+    slot, src, t, lane = rows.long().T
+    counts = torch.full((2 * full.L,), 2048)
+    if tails:
+        counts[0], counts[1] = 2040, 2056
+    assert torch.equal(slot.bincount(), counts)
+    assert (slot[1:] >= slot[:-1]).all()
+    assert ((src + t + lane) % full.P == rank).all()
+    assert (t * full.K + lane).unique().numel() == full.T * full.K
+    dst = (rank + t + lane) % full.P
+    owner = torch.where(slot < full.L, dst * full.L + slot, plan[dst, slot % full.L])
+    assert (ids[t, lane] == owner).all()
+    assert torch.equal(plan.flatten().sort().values, torch.arange(full.P * full.L))
+
+
+@pytest.mark.parametrize("suffix", ["npy", "npz"])
+def test_replay_routes(tmp_path, suffix):
+    np = pytest.importorskip("numpy")
+    path = tmp_path / ("ids." + suffix)
+    cfg = Layout(256, 256, 1, 5, 2)
+    ids = cpu.routes(cfg, 2, "balanced", 0)
+    if suffix == "npy":
+        np.save(path, ids.numpy())
+    else:
+        np.savez(path, skew=torch.stack((ids.flip(-1), ids)).numpy())
+    args = SimpleNamespace(routes=path, route_key="skew", microbatch=int(suffix == "npz"))
+    assert torch.equal(load_routes(args, cfg, 2), ids)
+    args.microbatch += 1
+    with pytest.raises(ValueError, match="int32"):
+        load_routes(args, cfg, 2)
+
+
+def test_runner_shapes_and_unsupported_combinations():
+    args, cfg = parse_args(["--case", "ep32"], 32)
+    assert cfg == full.LAYOUT and args.save_shared_gate_up and args.flexbal
+    _, cfg = parse_args(["--flexbal", "--routing-mode", "imbalanced"], 8)
+    assert cfg.replica_returns == 7
+    for options in (
+        ["--case", "ep32"],
+        ["--skip-precision"],
+        ["--swiglu-limit", "nan"],
+        ["--save-shared-gate-up"],
+        ["--topk", "17"],
+    ):
+        with pytest.raises(SystemExit):
+            parse_args(options, 8)
+
+
+def test_compare_per_expert_and_aggregate_per_round():
+    gold = torch.tensor([[[1000.0]], [[1.0]]])
+    bad = gold.clone()
+    bad[1] = 0
+    with pytest.raises(AssertionError, match=r"dw1\[1\]"):
+        error_metrics("dw1", bad, gold)
+    with pytest.raises(AssertionError, match="NaN"):
+        error_metrics("dp", torch.tensor([float("nan")]), torch.ones(1))
+    summary = timing_summary([[5, 2, 4], [3, 6, 1]])
+    assert summary == dict(round_max_us=[5, 6, 4], mean_us=5, p50_us=5, p95_us=6)
+    for samples in ([], [[1], [1, 2]], [[float("inf")]], [[0]]):
+        with pytest.raises(ValueError):
+            timing_summary(samples)
