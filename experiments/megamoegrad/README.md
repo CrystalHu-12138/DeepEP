@@ -1,6 +1,6 @@
 # MegaMoEGrad · Ascend 950 DT
 
-本目录包含 [MXFP8 反向入口](backward.py)、[正向保存的映射](metadata.py) 和 [1C2V 混合核](csrc/backward.asc)。接口沿用 [api.md](api.md)，调用方预分配输出。设备代码作为仓库实验独立构建，不改变 DeepEP 安装包。
+每次 [megamoe_backward](backward.py) 只启动一次 [megaMoeBackward 混合核](csrc/backward.asc)。Host 检查张量、申请一块临时空间并传入地址和形状。设备端处理[行映射与副本](csrc/metadata.hpp)、[工作区划分](csrc/layout.hpp)、[任务选择](csrc/schedule.hpp)和[跨 rank 同步](csrc/transfer.hpp)。接口沿用 [api.md](api.md)，调用方预分配输出。
 
 ## 编译设备代码
 
@@ -10,11 +10,11 @@ cd experiments/megamoegrad
 bash build.sh
 ```
 
-使用 CANN 9.2.1、Bisheng 和 `--npu-arch=dav-3510`，生成当前目录的 `libmegamoegrad.so`。主机架构变化时需在目标环境重新构建。Python 侧需要 PyTorch 和 torch_npu。运行数值对照时，在仓库根目录执行 `python -m pytest experiments/megamoegrad/tests/test_backward.py`。该用例覆盖单卡计算和副本地址构造，不能验证跨卡可见性。
+使用 CANN 9.2.1、Bisheng 和 `--npu-arch=dav-3510`，生成当前目录的 `libmegamoegrad.so`。本版修改了启动 ABI，更新 Python 和设备代码后请一起重新构建。Python 侧需要 PyTorch 和 torch_npu。单卡数值与设备端输入检查用例在仓库根目录通过 `python -m pytest experiments/megamoegrad/tests/test_backward.py` 运行。跨 rank 可见性需另行上板验证。
 
 ## 正向接入
 
-正向按本轮实际执行顺序导出 `rows_by_slot`，含 L 个原始槽和 L 个副本槽。每槽只列有效行，每行是 `(源 rank, token, TopK 槽)`，槽内顺序与 `gate_up_out` 相同。以下示例使用调用方已有的正向输入和路由结果，完整的构造示例见[数值用例](tests/test_backward.py)。
+正向保留原始 NPU 张量 `rows`，类型为 INT32[M,4]。每行依次存放本地物理槽、源 rank、原 token、TopK 槽。有效行按物理槽递增排列，同一槽内严格沿用正向的顺序，与 `gate_up_out` 和 `row_prob` 逐行对应。槽 0 至 L−1 属于本地原始专家，L 至 2L−1 为副本。无效路由和填充行不进入此表。`save_metadata` 只保留设备引用和正向配置，不接受 Python 行列表、专家计数或预计算的远端地址。
 
 ```python
 from experiments.megamoegrad import Layout, SymBuffer, save_metadata, megamoe_backward
@@ -26,7 +26,7 @@ buf.w1[:L].copy_(w1)
 buf.w2[:L].copy_(w2)
 buf.scale_1[:L].copy_(scale_1)
 buf.scale_2[:L].copy_(scale_2)
-meta = save_metadata(buf, rows_by_slot, num_tokens=T, activation_clamp=limit, save_gate=True)
+meta = save_metadata(buf, rows, num_tokens=T, activation_clamp=limit, save_gate=True)
 megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out)
 ```
 
@@ -38,15 +38,19 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out)
 
 ## 跨 rank 与调度
 
-多卡需要已初始化的 MTE 对称窗口。各 rank 使用相同的 Layout，`replica_returns` 至少为任一权重持有 rank 收到的活动副本数上限。`SymBuffer.from_shmem` 可接收当前 SHMEM 实例的 ctypes 动态库句柄、已分配的对称张量及 rank、world。也可以显式传入本进程映射的 `peers` 地址和有序的 `fence()` 回调。普通远端进程的 data_ptr 不能直接使用。
+多卡需要可由 MTE 和标量指令直接访问的对称窗口。各 rank 使用相同的 Layout，`replica_returns` 至少为任一权重持有 rank 收到的活动副本数上限。`SymBuffer.from_shmem` 在创建窗口时解析当前 SHMEM 实例的映射。也可以传入本进程已映射的 `peers` 基址。普通远端进程的 data_ptr 不能直接使用。当前支持至多 64 个 rank。
 
-正向传入一致的 `planned_input` 和 `active_replicas` 两张 [R,L] 表，按计算端行序传入 FP32 `row_prob`。正向需保证每个有效路由在全组只执行一次。反向沿用行表和副本归属，不再读取 indices 或交换计数。A12 当前逐条展开读取，相同源 token 命中多个本地专家时会重复 GET。
+**多卡初始化**时，各 rank 在窗口首次发布前一次性清零 storage 的前 512 字节，并确保所有窗口初始化完毕。该区域保存设备端递增的代次，后续调用之间不得清零。所有 rank 必须按相同顺序使用同一组窗口，零 token 的 rank 也参与。反向调用期间无需 Host 屏障。
 
-1. AIV1 打包 X 和 dO，AIV0 合并下发 A34。所有 rank 在源行和副本权重就绪后执行第一次流上屏障。
-2. AIV0 用双缓冲预取下一槽 A12，并回传 A5、A7 和 A68。AIC 通过 [C API](csrc/gemm.hpp) 执行 C3/C4/C5/C6，dX 用 64×256×128，dW 用 128×256×128。C3 的 FIX 写 GM，AIV1 复用 dU 计算激活梯度和 dP。
-3. 第二次流上屏障确认回传可见后，AIV1 在 W 端逐份累加 FP32 dW，在 S 端合并路由和共享 dX。无效路由的 dP、dX 贡献为零。
+有副本时向 `save_metadata` 传入正向保存的 NPU INT32[R,L] 张量 `planned_input`，空槽填 −1。多卡计算端还需保留 FP32[M] 的 `row_prob`。单卡可由核内依据行映射从原始 prob 读取。正向需保证每个有效路由在全组只执行一次。A12 当前逐条展开读取，相同源 token 命中多个本地专家时会重复 GET。
 
-按 [DeepGEMM 的布局](https://github.com/baimangmang3/DeepGEMM-Ascend-public/blob/5b92e1354ea343784a65ec564bdd7ff173cd4ca8/deep_gemm/include/deep_gemm/layout/mega_moe.hpp) 分离缓冲区偏移和行映射。参考[昇腾 SIMD 优化指南](https://asc.gitcode.com/guide/operator_practice/simd_operator_optimization/simd_operator_optimization.html)和[混合编程优化指南](https://asc.gitcode.com/guide/operator_practice/simd_simt_hybrid_optimization/overview.html)，连续归并用 SIMD，跨行量化、布局映射和离散回写用 SIMT。当前按专家提交固定阶段，核内使用组内握手和全 AIV 同步。[schedule.md](schedule.md) 的按 tile 动态选任务、分片额度与 URMA 非直访传输尚未接入。
+1. AIV1 直接在正向行表中定位槽边界，并按实际行数发布活动副本。AIV0 在 W 端分配 A68 回传槽并向 E 下发 A34，同时 AIV1 量化 X 和 dO。空专家的覆盖清零也在核内完成。
+2. 设备调度器逐槽处理最多 512 行的块。每轮按未完成的依赖位选择至多一个通信任务、一个向量任务和一个矩阵任务。AIV0 交替使用两个 A12 接收区并回传 A5、A7 和 A68。AIC 通过 [C API](csrc/gemm.hpp) 执行矩阵计算，dX 用 64×256×128，dW 用 128×256×128。C3 的 FIX 写 GM，AIV1 复用 dU 计算激活梯度和 dP。
+3. 跨块 dW 先在计算端以 FP32 累加。设备端握手确认回传已完成后，W 端逐份归约副本 dW，S 端合并路由和共享 dX。无效路由的 dP、dX 贡献为零。
+
+异步状态张量 `buf.status` 在流执行完成后读取。0 表示设备检查通过。位值 1 表示行顺序或索引错误，2 表示副本计划无效，4 表示 A68 槽不足，8 表示同一计算 rank 内有重复回传目标，16 表示跨 rank 等待超时。状态非零时梯度无效。超时后应结束本轮分布式作业并重新初始化窗口。
+
+按 [DeepGEMM 的布局](https://github.com/baimangmang3/DeepGEMM-Ascend-public/blob/5b92e1354ea343784a65ec564bdd7ff173cd4ca8/deep_gemm/include/deep_gemm/layout/mega_moe.hpp) 分离缓冲区偏移和行映射。参考[昇腾 SIMD 优化指南](https://asc.gitcode.com/guide/operator_practice/simd_operator_optimization/simd_operator_optimization.html)和[混合编程优化指南](https://asc.gitcode.com/guide/operator_practice/simd_simt_hybrid_optimization/overview.html)，连续归并用 SIMD，跨行量化、布局映射和离散回写用 SIMT。当前依赖选择以行块为单位，每轮通过组内握手和全 AIV 同步确认完成。[schedule.md](schedule.md) 中逐 tile 独立推进和分片额度尚未接入。
 
 ## 独立的 CPU 就绪队列模型
 

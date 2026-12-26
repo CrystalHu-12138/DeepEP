@@ -48,7 +48,7 @@ def weights(buf, slot):
     return out
 
 
-@pytest.mark.parametrize("n,saved,shared,cores", [(3, True, False, 1), (129, False, True, 0)])
+@pytest.mark.parametrize("n,saved,shared,cores", [(3, True, False, 1), (129, False, True, 0), (513, False, True, 0)])
 def test_routed(n, saved, shared, cores):
     torch.manual_seed(19)
     dev = torch.device("npu")
@@ -89,13 +89,17 @@ def test_routed(n, saved, shared, cores):
         kwargs.update(shared_l1_weight=w1.bfloat16().to(dev), shared_l2_weight=w2.bfloat16().to(dev),
                       shared_gate_up_out=gate.to(dev))
     expected[0] = dx.bfloat16()
-    meta = save_metadata(buf, rows, activation_clamp=1, shared=shared,
+    # Stand-in for forward's saved device tensor. Backward never sees a Python slot list.
+    row_map = torch.tensor([(s, *r) for s, group in enumerate(rows) for r in group],
+                           dtype=torch.int32, device=dev)
+    meta = save_metadata(buf, row_map, activation_clamp=1, shared=shared,
                          save_gate=saved, save_shared_gate=shared)
     outputs = [torch.full_like(x, 7, device=dev) for x in expected]
     if shared:
         kwargs["shared_l1_weight_grad"] = outputs[4]
     for accumulate in (False, True):
         megamoe_backward(buf, dy.to(dev), *outputs[:4], meta, accumulate_weight_grad=accumulate, **kwargs)
+        assert buf.status.item() == 0
         for i, (out, target) in enumerate(zip(outputs, expected)):
             actual = out.cpu().float()
             gold = target.float() * (2 if accumulate and i >= 2 else 1)
@@ -106,21 +110,24 @@ def test_routed(n, saved, shared, cores):
         assert not outputs[3][-1].count_nonzero().item()
 
 
-def test_replica_plan():
-    # Address arithmetic only. The two local windows do not emulate peer visibility.
-    cfg = Layout(H, I, 1, 1, 1, replica_returns=1)
-    mem = [torch.empty(cfg.size, dtype=torch.uint8, device="npu") for _ in range(2)]
-    peers = [t.data_ptr() for t in mem]
-    x = torch.empty(1, H, dtype=torch.bfloat16, device="npu")
-    ids = torch.zeros(1, 1, dtype=torch.int32, device="npu")
-    prob = torch.ones(1, 1, device="npu")
-    bufs = [SymBuffer(cfg, mem[r], x, ids, prob, rank=r, peers=peers, fence=lambda: None) for r in range(2)]
-    plan = dict(planned_input=[[-1], [0]], active_replicas=[[False], [True]])
-    owner = save_metadata(bufs[0], [[], []], **plan)
-    replica = save_metadata(bufs[1], [[], [(0, 0, 0)]], row_prob=prob.flatten(), **plan)
-    assert owner.weight_puts == ((peers[0], peers[1] + cfg.stride),)
-    assert owner.grad_inputs == ((0, cfg.dw),)
-    assert replica.experts[0].remote_grad == peers[0] + cfg.dw
-    assert replica.routes.tolist() == [[peers[0] + offset for offset in (cfg.pair, cfg.dx, cfg.dp)]]
-    with pytest.raises(ValueError, match="duplicate return route"):
-        save_metadata(bufs[0], [[(0, 0, 0), (0, 0, 0)], []])
+@pytest.mark.parametrize("raw,code", [
+    ([], 0),
+    ([(0, 0, 1, 0)], 1),  # token past the effective count
+    ([(1, 0, 0, 0)], 2),  # unassigned replica
+    ([(0, 1, 0, 0)], 1),  # invalid source rank
+    ([(0, 0, 0, 0), (0, 0, 0, 0)], 8),  # duplicate destination
+])
+def test_device_metadata(raw, code):
+    cfg = Layout(H, I, 1, 1, 1)
+    dev = torch.device("npu")
+    x = torch.zeros(1, H, dtype=torch.bfloat16, device=dev)
+    buf = SymBuffer(cfg, torch.empty(cfg.size, dtype=torch.uint8, device=dev), x,
+                    torch.zeros(1, 1, dtype=torch.int32, device=dev), torch.ones(1, 1, device=dev))
+    rows = torch.tensor(raw, dtype=torch.int32, device=dev).reshape(-1, 4)
+    meta = save_metadata(buf, rows)
+    outputs = [torch.ones_like(x), torch.ones(1, 1, device=dev),
+               torch.ones(1, H, 2*I, device=dev), torch.ones(1, I, H, device=dev)]
+    megamoe_backward(buf, x, *outputs, meta)
+    assert buf.status.item() == code
+    if not code:
+        assert all(t.count_nonzero().item() == 0 for t in outputs)
