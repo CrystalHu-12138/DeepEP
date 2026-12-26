@@ -1,0 +1,111 @@
+# MegaMoEGrad · Ascend 950 DT
+
+每次 [megamoe_backward](backward.py) 只启动一次 [mega_moe_grad_impl 混合核](csrc/backward.asc)。Host 检查张量、申请一块临时空间并传入地址和形状。设备端处理[行映射与副本](csrc/comm/metadata.hpp)、[工作区划分](csrc/layout/mega_moe_grad.hpp)、[任务选择](csrc/scheduler/mega_moe_grad.hpp)和[跨 rank 同步](csrc/comm/mega_moe_grad.hpp)。接口沿用 [api.md](api.md)，调用方预分配输出。
+
+[主流程](csrc/mega_moe_grad.hpp)将设备任务分给 AIC、AIV0 和 AIV1。目录组织参考 [DeepGEMM MegaMoE](https://github.com/baimangmang3/DeepGEMM-Ascend-public/tree/5b92e1354ea343784a65ec564bdd7ff173cd4ca8/deep_gemm/include/deep_gemm)，实现位于 `deep_ep::mega_moe_grad`，编译时无需安装 DeepGEMM。
+
+| 模块 | 职责 |
+| --- | --- |
+| [layout](csrc/layout/mega_moe_grad.hpp) | `Config` 定义形状，`Workspace` 用 `Buffer<T>` 描述对称窗口，`LocalWorkspace` 管理本地复用区 |
+| [scheduler](csrc/scheduler/mega_moe_grad.hpp) | 256 行分块、各核就绪队列、分块流式执行 |
+| [comm](csrc/comm/mega_moe_grad.hpp) | 解析行表，分发权重，执行 GET、PUT 和跨 rank 握手 |
+| [simd](csrc/simd/mega_moe_grad.hpp) | SIMD 与 SIMT 向量函数，覆盖量化、激活反向和归约 |
+| [ascend](csrc/ascend/gemm.hpp) | Cube C API、L1/L0 分块和[流水事件](csrc/ascend/sync.hpp) |
+
+## 编译设备代码
+
+```sh
+source /usr/local/Ascend/cann/set_env.sh
+cd experiments/megamoegrad
+bash build.sh
+```
+
+使用 CANN 9.2.1、Bisheng 和 `--npu-arch=dav-3510`，生成当前目录的 `libmegamoegrad.so`。更新设备代码后请重新构建动态库。Python 侧需要 PyTorch 和 torch_npu。[测试指南](tests/README.md)提供 CPU 基准、单卡数值与设备输入检查、`torchrun` 多卡路由回放、跨 EP 的 256 行分块精度与确定性验证，以及可选的 NPU Event 计时。
+
+[Cube L1 流水](schedule.md#cube-的-l1-多槽流水)默认使用 4 槽。编译时可用 `MEGAMOEGRAD_L1_SLOTS=6 bash build.sh` 调整槽数，支持 2 至 6。更换槽数后请用新进程加载动态库。在仓库根目录运行 `python -m pytest -q experiments/megamoegrad/tests/test_backward.py -k l1_tile_ring` 可检查流式执行的短链、回绕和多核分配。就绪队列的跨 panel 情况使用[多卡 EP 用例](tests/README.md#按-ep-卡数模拟原始专家与副本)检查。
+
+## 正向接入
+
+正向保留原始 NPU 张量 `rows`，类型为 INT32[M,4]。每行依次存放本地物理槽、源 rank、原 token、TopK 槽。有效行按物理槽递增排列，同一槽内严格沿用正向的顺序，与 `gate_up_out` 和 `row_prob` 逐行对应。槽 0 至 L−1 属于本地原始专家，L 至 2L−1 为副本。无效路由和填充行不进入此表。`save_metadata` 只保留设备引用和正向配置，不接受 Python 行列表、专家计数或预计算的远端地址。
+
+```python
+from experiments.megamoegrad import Layout, SymBuffer, save_metadata, megamoe_backward
+
+cfg = Layout(H, I, L, capacity, topk)
+storage = torch.empty(cfg.size, dtype=torch.uint8, device=x.device)
+buf = SymBuffer(cfg, storage, x, indices, prob)
+buf.w1[:L].copy_(w1)
+buf.w2[:L].copy_(w2)
+buf.scale_1[:L].copy_(scale_1)
+buf.scale_2[:L].copy_(scale_2)
+meta = save_metadata(buf, rows, num_tokens=T, activation_clamp=limit, save_gate=True)
+megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out)
+```
+
+- H、I 和共享中间维为 256 的正整数倍，TopK 在 1 至 32 之间。T 可以为零，专家行数可任意，尾块由打包核补零。默认使用设备报告的 Cube 核数，可用 `cores` 指定更小的值。
+- `x` 为 BF16，`indices` 为 INT32，`prob` 为 FP32，按容量分配。输出按有效 T 分配，形状见 [API](api.md)。使用 ND 连续张量，起始地址对齐 32 B。每个微批次独占 512 B 对齐的 storage。输出之间、输出与输入之间不能重叠。
+- 单专家 W1、W2 采用 E4M3FN 原始字节，形状为 [H, 2I]、[I, H]。E8M0 原始字节形状为 [H/32, 2I]、[I/32, H]。四段按此顺序独立对齐 512 B。反向解码后沿实际归约轴重新量化。动态量化每 32 个值使用可容纳组内最大绝对值的最小二次幂 scale，零组使用 1。输入应为有限值。
+- 第一层输出按 gate、up 两半连续排列。gate 只裁上界，up 双边裁剪，边界等号保留导数。未保存时复用正向 X 和 W1 重算并舍入到 BF16。共享专家由 `shared=True` 开启，可独立指定 `save_shared_gate`。共享权重可传 BF16 或同格式 MXFP8，省略某层梯度输出即冻结该层。
+- `timer=True` 返回当前流的起止事件。调用异步提交，所有输入、保存量、对称窗口和映射必须保持有效至流执行完成。保存后不要重绑定或原地修改输入。原始地址写入不受 PyTorch 版本计数器保护。
+
+## 跨 rank 与调度
+
+多卡需要可由 MTE 和标量指令直接访问的对称窗口。各 rank 使用相同的 Layout，`replica_returns` 至少为任一权重持有 rank 收到的活动副本数上限。`SymBuffer.from_shmem` 在创建窗口时解析当前 SHMEM 实例的映射。也可以传入本进程已映射的 `peers` 基址。普通远端进程的 data_ptr 不能直接使用。当前支持至多 64 个 rank。
+
+**多卡初始化**时，各 rank 在窗口首次发布前一次性清零 storage 的前 512 字节，并确保所有窗口初始化完毕。该区域保存设备端递增的代次，后续调用之间不得清零。所有 rank 必须按相同顺序使用同一组窗口，零 token 的 rank 也参与。反向调用期间无需 Host 屏障。
+
+有副本时向 `save_metadata` 传入正向保存的 NPU INT32[R,L] 张量 `planned_input`，空槽填 −1。多卡计算端还需保留 FP32[M] 的 `row_prob`。单卡可由核内依据行映射从原始 prob 读取。正向需保证每个有效路由在全组只执行一次。A12 当前逐条展开读取，相同源 token 命中多个本地专家时会重复 GET。
+
+### 默认按 256 行切分
+
+[设备入口](csrc/mega_moe_grad.hpp)对每个专家槽按 256 行分块。Dgrad 使用 256×256×128，Wgrad 使用 128×256×256，每个 Wgrad 归约步对应两次 K=128 的 MX 指令。尾块补零，只回传有效行。切分与 EP 卡数无关，工作区的 512 字节对齐要求保持不变。
+
+[设备调度器](csrc/scheduler/mega_moe_grad.hpp)复用同一套切分，按各 rank 的输入条件选择执行方式。
+
+- **就绪队列**适用于 H=3584、I=共享 I=1792、8 个原始槽、32 至 64 个 1C2V 组。需提供副本表、逐行路由概率、两路保存的激活和两层共享权重梯度。共享和各物理槽分别最多容纳 32 块，即 8192 行。未使用的副本槽在计划中填 −1。默认模型规格下 EP2 和 EP32 使用同一套队列。
+- AIV0 每槽按 W2 与 scale、首个 A12 块、W1 与 scale、其余 A12 块推进。回传按就绪情况选择 dW2、dP、dX、dW1，完成 Ri 后补入 Hi。A7 传 BF16，A5 和 A68 传 FP32。AIC、AIV1 从共享分支开始，优先处理副本。AIC 按 C4、C3、C5、C6 选择就绪 Tile，保持一个 Tile 的 K 链在同一 AIC 上。
+- **流式执行**用于任一 rank 没有本地 token、没有收到路由行或不满足上述条件的情况，例如需要重算激活、冻结某层共享梯度或单槽超过 8192 行。AIV0 交替使用两个 256 行接收区，AIC 和 AIV1 按依赖推进。跨块 dW 先在计算端按块序以 FP32 累加。A7 传 FP32，源端在路由贡献之后加共享 dX。
+- [工作区](csrc/layout/mega_moe_grad.hpp)的容量与核内偏移由同一份布局定义计算。Host 只查询容量，设备端负责解析正向表、协商执行方式和绑定任务。流完成后先检查 `buf.status`。当 `buf.used_pipeline` 为 1 时使用就绪队列，为 0 时流式执行。原有 `buf.used_token256` 保留为同一状态的别名。
+
+[多卡检查](tests/README.md)提供 EP2 和 EP32 命令。分列依赖、同步位置和固定归约次序见[调度说明](schedule.md)。
+
+异步状态张量 `buf.status` 在流执行完成后读取。0 表示设备检查通过。位值 1 表示行顺序或索引错误，2 表示副本计划无效，4 表示 A68 槽不足，8 表示同一计算 rank 内有重复回传目标，16 表示跨 rank 等待超时。状态非零时梯度无效。超时后应结束本轮分布式作业并重新初始化窗口。
+
+按 [DeepGEMM 的布局](https://github.com/baimangmang3/DeepGEMM-Ascend-public/blob/5b92e1354ea343784a65ec564bdd7ff173cd4ca8/deep_gemm/include/deep_gemm/layout/mega_moe.hpp) 分离缓冲区偏移和行映射。参考[昇腾 SIMD 优化指南](https://asc.gitcode.com/guide/operator_practice/simd_operator_optimization/simd_operator_optimization.html)和[混合编程优化指南](https://asc.gitcode.com/guide/operator_practice/simd_simt_hybrid_optimization/overview.html)，连续归并用 SIMD，跨行量化、布局映射和离散回写用 SIMT。流式执行每轮通过组内握手和全 AIV 同步确认完成。就绪队列在计算循环内独立推进，阶段边界仍使用跨组和跨 rank 同步。
+
+## 独立的 CPU 就绪队列模型
+
+以下 C11 程序使用三个 CPU 线程验证 1 AIC + 2 AIV 的任务调度与缓冲区复用协议，无需 CANN、PyTorch 或 NPU。
+
+在仓库根目录执行以下命令。测试需要支持 pthread 的 C11 编译器，并保留断言。
+
+```sh
+cd experiments/megamoegrad
+cc -std=c11 -pthread -O2 -Wall -Wextra -Werror -pedantic -Icsrc \
+  tests/core_ready_test.c -o /tmp/megamoegrad_core_ready_test
+timeout 15s /tmp/megamoegrad_core_ready_test
+```
+
+成功时输出 `PASS` 和实际结构体大小。测试覆盖 1,000 轮、16,000 个 tile 和 32,000 份模拟输出。它让 tile 0 的一个输入晚到，并让 AIV0 暂停读取 tile 1，直到 AIV1 独立完成该 tile 的模拟发送。测试检查 AIC 能先执行 tile 1、两个读者都能读到正确版本、结束时每个槽都已归还。模拟发送只检查数值和执行顺序，不能衡量硬件带宽或通信延时。
+
+## 数据如何触发计算
+
+每个核独占一份 [cv_coreq](csrc/core_ready.h)，只读的订阅表可在同类核之间共享。一个窗口最多容纳 64 个本地数据事件和 64 个本地任务。编排时为每个数据版本分配独立事件编号，跨窗口保留物理槽的代次。
+
+1. `cv_subscribe` 建立从输入数据到消费者的映射。没有输入的任务订阅一个显式启动事件。
+2. 数据可读时，消费者调用 `cv_arrive`。它忽略重复或过期的通知，只递减该数据所对应任务的剩余依赖数。最后一个依赖满足时，任务进入本核就绪位图。
+3. `cv_pop` 从就绪且资源允许的任务中选择一个。受限任务保留就绪位。连续选择四个紧急任务后，下一次选择可执行的普通任务，若有的话。
+4. 各输出可读时分别发布。输入的最后一次读取结束后调用 `cv_finish`。只有 `cv_consumed` 确认所有本地消费者均已完成，才向生产者归还对应槽。
+
+[通信策略辅助函数](csrc/comm_policy.h) 提供位图选择、错位轮转和缺料判断。测试单独检查这些辅助函数，三个线程之间没有真实网络传输。
+
+## 1C2V 握手
+
+每路 AIV 各有一条到 AIC 的输入通道和一条从 AIC 返回的结果通道。每条通道使用两个槽。槽号由 tile 编号取模得到，同一槽按固定代次复用，不同槽允许乱序执行。
+
+| 数据 | 可读条件 | 覆写条件 |
+|---|---|---|
+| AIV0、AIV1 的独立输入 | 对应 AIV 完成写入 | AIC 读完该输入 |
+| AIC 的共享结果 | AIC 完成写入，分别通知两路 AIV | 两路 AIV 都已读完 |
+
+[主机握手模型](tests/host_handshake.h) 使用 C11 acquire/release 原子操作。`2k` 表示第 k 代可写，`2k+1` 表示可读，`2k+2` 表示已归还。代次回绕前须排空并重新初始化。移植到设备时还需验证流水完成、跨核可见性、非阻塞通知和跨组负载均衡。

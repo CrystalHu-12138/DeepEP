@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+: "${ASCEND_HOME_PATH:?source CANN set_env.sh first}"
+slots=${MEGAMOEGRAD_L1_SLOTS:-4}
+[[ $slots =~ ^[2-6]$ ]] || { echo "MEGAMOEGRAD_L1_SLOTS must be 2..6" >&2; exit 1; }
+bisheng -DMEGAMOEGRAD_L1_SLOTS="$slots" -x asc --npu-arch=dav-3510 -std=c++17 -O3 -fPIC -shared -Icsrc \
+  -I"$ASCEND_HOME_PATH/include" csrc/backward.asc -L"$ASCEND_HOME_PATH/lib64" \
+  -lascendcl -lruntime -o "${1:-libmegamoegrad.so}"
