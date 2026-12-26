@@ -1,8 +1,56 @@
-# MegaMoEGrad 每核数据就绪队列
+# MegaMoEGrad · Ascend 950 DT
 
-这里用 C11 和三个 CPU 线程验证 1 AIC + 2 AIV 的任务调度与缓冲区复用协议。实验可独立编译，无需 CANN、PyTorch 或 NPU。当前范围仅包含队列和握手模型，尚未接入 DeepEP 的设备算子、实际跨 Rank 通信或 Python 接口。
+本目录包含 [MXFP8 反向入口](backward.py)、[正向保存的映射](metadata.py) 和 [1C2V 混合核](csrc/backward.asc)。接口沿用 [api.md](api.md)，调用方预分配输出。设备代码作为仓库实验独立构建，不改变 DeepEP 安装包。
 
-## 运行测试
+## 编译设备代码
+
+```sh
+source /usr/local/Ascend/cann/set_env.sh
+cd experiments/megamoegrad
+bash build.sh
+```
+
+使用 CANN 9.2.1、Bisheng 和 `--npu-arch=dav-3510`，生成当前目录的 `libmegamoegrad.so`。主机架构变化时需在目标环境重新构建。Python 侧需要 PyTorch 和 torch_npu。运行数值对照时，在仓库根目录执行 `python -m pytest experiments/megamoegrad/tests/test_backward.py`。该用例覆盖单卡计算和副本地址构造，不能验证跨卡可见性。
+
+## 正向接入
+
+正向按本轮实际执行顺序导出 `rows_by_slot`，含 L 个原始槽和 L 个副本槽。每槽只列有效行，每行是 `(源 rank, token, TopK 槽)`，槽内顺序与 `gate_up_out` 相同。以下示例使用调用方已有的正向输入和路由结果，完整的构造示例见[数值用例](tests/test_backward.py)。
+
+```python
+from experiments.megamoegrad import Layout, SymBuffer, save_metadata, megamoe_backward
+
+cfg = Layout(H, I, L, capacity, topk)
+storage = torch.empty(cfg.size, dtype=torch.uint8, device=x.device)
+buf = SymBuffer(cfg, storage, x, indices, prob)
+buf.w1[:L].copy_(w1)
+buf.w2[:L].copy_(w2)
+buf.scale_1[:L].copy_(scale_1)
+buf.scale_2[:L].copy_(scale_2)
+meta = save_metadata(buf, rows_by_slot, num_tokens=T, activation_clamp=limit, save_gate=True)
+megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out)
+```
+
+- H、I 和共享中间维为 256 的正整数倍，TopK 在 1 至 32 之间。T 可以为零，专家行数可任意，尾块由打包核补零。默认使用设备报告的 Cube 核数，可用 `cores` 指定更小的值。
+- `x` 为 BF16，`indices` 为 INT32，`prob` 为 FP32，按容量分配。输出按有效 T 分配，形状见 [API](api.md)。使用 ND 连续张量，起始地址对齐 32 B。每个微批次独占 512 B 对齐的 storage。输出之间、输出与输入之间不能重叠。
+- 单专家 W1、W2 采用 E4M3FN 原始字节，形状为 [H, 2I]、[I, H]。E8M0 原始字节形状为 [H/32, 2I]、[I/32, H]。四段按此顺序独立对齐 512 B。反向解码后沿实际归约轴重新量化。动态量化每 32 个值使用可容纳组内最大绝对值的最小二次幂 scale，零组使用 1。输入应为有限值。
+- 第一层输出按 gate、up 两半连续排列。gate 只裁上界，up 双边裁剪，边界等号保留导数。未保存时复用正向 X 和 W1 重算并舍入到 BF16。共享专家由 `shared=True` 开启，可独立指定 `save_shared_gate`。共享权重可传 BF16 或同格式 MXFP8，省略某层梯度输出即冻结该层。
+- `timer=True` 返回当前流的起止事件。调用异步提交，所有输入、保存量、对称窗口和映射必须保持有效至流执行完成。保存后不要重绑定或原地修改输入。原始地址写入不受 PyTorch 版本计数器保护。
+
+## 跨 rank 与调度
+
+多卡需要已初始化的 MTE 对称窗口。各 rank 使用相同的 Layout，`replica_returns` 至少为任一权重持有 rank 收到的活动副本数上限。`SymBuffer.from_shmem` 可接收当前 SHMEM 实例的 ctypes 动态库句柄、已分配的对称张量及 rank、world。也可以显式传入本进程映射的 `peers` 地址和有序的 `fence()` 回调。普通远端进程的 data_ptr 不能直接使用。
+
+正向传入一致的 `planned_input` 和 `active_replicas` 两张 [R,L] 表，按计算端行序传入 FP32 `row_prob`。正向需保证每个有效路由在全组只执行一次。反向沿用行表和副本归属，不再读取 indices 或交换计数。A12 当前逐条展开读取，相同源 token 命中多个本地专家时会重复 GET。
+
+1. AIV1 打包 X 和 dO，AIV0 合并下发 A34。所有 rank 在源行和副本权重就绪后执行第一次流上屏障。
+2. AIV0 用双缓冲预取下一槽 A12，并回传 A5、A7 和 A68。AIC 通过 [C API](csrc/gemm.hpp) 执行 C3/C4/C5/C6，dX 用 64×256×128，dW 用 128×256×128。C3 的 FIX 写 GM，AIV1 复用 dU 计算激活梯度和 dP。
+3. 第二次流上屏障确认回传可见后，AIV1 在 W 端逐份累加 FP32 dW，在 S 端合并路由和共享 dX。无效路由的 dP、dX 贡献为零。
+
+按 [DeepGEMM 的布局](https://github.com/baimangmang3/DeepGEMM-Ascend-public/blob/5b92e1354ea343784a65ec564bdd7ff173cd4ca8/deep_gemm/include/deep_gemm/layout/mega_moe.hpp) 分离缓冲区偏移和行映射。参考[昇腾 SIMD 优化指南](https://asc.gitcode.com/guide/operator_practice/simd_operator_optimization/simd_operator_optimization.html)和[混合编程优化指南](https://asc.gitcode.com/guide/operator_practice/simd_simt_hybrid_optimization/overview.html)，连续归并用 SIMD，跨行量化、布局映射和离散回写用 SIMT。当前按专家提交固定阶段，核内使用组内握手和全 AIV 同步。[schedule.md](schedule.md) 的按 tile 动态选任务、分片额度与 URMA 非直访传输尚未接入。
+
+## 独立的 CPU 就绪队列模型
+
+以下 C11 程序使用三个 CPU 线程验证 1 AIC + 2 AIV 的任务调度与缓冲区复用协议，无需 CANN、PyTorch 或 NPU。
 
 在仓库根目录执行以下命令。测试需要支持 pthread 的 C11 编译器，并保留断言。
 
