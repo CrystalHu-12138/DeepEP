@@ -13,7 +13,8 @@ from typing import NamedTuple
 
 PROTOCOL = 0x4D470002
 ISSUE = 1 << 31
-PANEL_SIMD = 1 << 31  # In the x coordinate, only for U/Z token packs.
+PANEL_SIMD = 1 << 31  # In the x coordinate of U/Z packs.
+PANEL_STAGES = ("PackUTokens", "PackZTokens", "PackZ")
 CAPTURE_STEPS = 30
 DISCARD_STEPS = 5
 CYCLES_PER_US = 1000  # Ascend 950 DT system counter, independent of the Cube clock.
@@ -222,7 +223,7 @@ def decode(raw):
             if not stage or slot < -2 or not valid or (version != PROTOCOL and (metadata_seen or issue)):
                 raise ValueError(f"bad timer event on rank {rank} lane {lane} index {index}")
             x = coords & 0xFFFFFFFF
-            panel_simd = stage in ("PackUTokens", "PackZTokens") and bool(x & PANEL_SIMD)
+            panel_simd = stage in PANEL_STAGES and bool(x & PANEL_SIMD)
             if panel_simd:
                 x &= ~PANEL_SIMD
             events.append(Event(*prefix, index, stage, slot, x, coords >> 32, start, end, issue, panel_simd))
@@ -271,7 +272,7 @@ def _details(e):
         args.update(m_block=e.x, n_block=e.y)
         if e.stage in SWIGLU:
             args.update(stripe_owner=e.core)
-        if e.stage in ("PackUTokens", "PackZTokens"):
+        if e.stage in PANEL_STAGES:
             args.update(
                 implementation="SIMD" if e.panel_simd else "SIMT", tile_lines=128 if e.stage == "PackUTokens" else 256
             )

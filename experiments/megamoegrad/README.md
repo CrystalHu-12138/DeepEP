@@ -62,7 +62,7 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out, timer
 
 每组按 AIC、AIV0、AIV1 顺序记录。每个任务保存起止 cycle、任务 ID、专家槽和两个坐标。专家槽 −1 为共享专家，−2 为全局任务。协议 `0x4d470002` 用任务 ID 的第 31 位标记 `ISSUE`。离线工具兼容旧协议 `0x4d470001`，保留旧记录的计时边界。
 
-`PackUTokens` 和 `PackZTokens` 对完整 256 行块使用 SIMD 双缓冲，每次处理 128 行 × 64 列，尾块走 SIMT 补零。原始 x 的第 31 位标记 SIMD，离线解析后 x 仍为行块号。时间线和逐核 CSV 的 `implementation` 标记实际路径。`PackUTokens` 始终计到写回完成。完整块需要 dW1 时，`PackZ` 和 `PackZTokens` 分别计到写回完成。其余 Z 量化任务记录下发区间。
+完整 256 行块使用 SIMD 双缓冲，`PackUTokens`、`PackZTokens` 每次处理 128 行 × 64 列，横向 `PackZ` 每次处理 64 行 × 128 列。三者都计到写回完成。尾块走 SIMT 补零，`PackUTokens` 计到写回完成，两个 Z 量化任务记录下发区间。原始 x 的第 31 位标记 SIMD，离线解析后 x 仍为行块号。时间线和逐核 CSV 的 `implementation` 标记实际路径。
 
 TopK 为 8 且 H 为 64 的倍数时，`AIV_COMBINE` 计时到两个 SIMD 槽全部写回完成。GatherDp 在进入 Combine 前完成，dW 在 Combine 写回后复用 UB。其他配置的 `AIV_COMBINE_ISSUE` 记录 SIMT 下发区间。
 

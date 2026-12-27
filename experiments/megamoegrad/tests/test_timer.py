@@ -24,14 +24,14 @@ else:
 
 
 class TimerTest(unittest.TestCase):
-    def test_token_panel_paths(self):
-        raw = np.zeros((3, 6, 4), dtype=np.int64)
+    def test_panel_paths(self):
+        raw = np.zeros((3, 8, 4), dtype=np.int64)
         raw[:, 0] = timer.PROTOCOL, 0, 100, 900
         raw[:, 1, 1] = range(3)
         raw[:, 1, 2] = 1
-        raw[2, 0, 1] = 4
+        raw[2, 0, 1] = 6
         ids = {stage: code for code, stage in timer.NAMES.items()}
-        for i, stage in enumerate(("PackUTokens", "PackZTokens")):
+        for i, stage in enumerate(("PackUTokens", "PackZTokens", "PackZ")):
             tag = ids[stage] | (4 << 32)
             t = 100 + 200 * i
             raw[2, 2 + 2 * i] = t, t + 80, tag, (7 << 32) | (1 << 31) | 2
@@ -43,13 +43,18 @@ class TimerTest(unittest.TestCase):
             self.assertEqual(details["tile_lines"], 128 if i < 2 else 256)
             self.assertEqual((event.x, event.y), (2, 7) if i % 2 == 0 else (3, 5))
             self.assertEqual(timer._track(event), 3)
-            self.assertEqual(timer._family(event)[1], "issue" if i == 3 else "completion")
+            self.assertEqual(timer._family(event)[1], "issue" if i in (3, 5) else "completion")
         with tempfile.TemporaryDirectory() as tmp:
             timer.export_trace(raw, tmp)
             with (Path(tmp) / "rank0000_step01.csv").open() as stream:
                 packs = [r for r in csv.DictReader(stream) if r["stage"] != "Kernel"]
-                self.assertEqual([r["implementation"] for r in packs], ["SIMD", "SIMT"] * 2)
-                self.assertEqual([r["x"] for r in packs], ["2", "3"] * 2)
+                self.assertEqual([r["implementation"] for r in packs], ["SIMD", "SIMT"] * 3)
+                self.assertEqual([r["x"] for r in packs], ["2", "3"] * 3)
+        # Earlier PackZ events can be completed SIMT tasks without the SIMD bit.
+        raw[2, 7, 2] &= ~timer.ISSUE
+        legacy = timer.decode(raw)[-1]
+        self.assertEqual(timer._details(legacy)["implementation"], "SIMT")
+        self.assertEqual(timer._family(legacy), ("AIV_SWIGLU_PACK_Z", "completion"))
 
     def test_routed_pack_and_cast_shards(self):
         for lane in ("AIV0", "AIV1"):

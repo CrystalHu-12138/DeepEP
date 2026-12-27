@@ -46,7 +46,33 @@ float asc_reduce_max(float x) {
 PANEL_MOCK = r"""
 using vector_float = Vec<float>;
 constexpr unsigned PAT_VL64 = 64;
-enum class asc_position_quarter_mode { DISPERSE_FIRST_QUARTER };
+enum class asc_position_quarter_mode {
+    DISPERSE_FIRST_QUARTER, DISPERSE_SECOND_QUARTER, DISPERSE_THIRD_QUARTER, DISPERSE_FOURTH_QUARTER
+};
+enum class asc_store_l2_cache_mode { NORMAL_FIRST_VICTIM };
+void asc_copy_ub2gm_align(uint8_t* dst, uint8_t* src, unsigned n, unsigned bytes, asc_store_l2_cache_mode,
+                          unsigned dst_stride, unsigned src_stride) {
+    for (unsigned i = 0; i < n; ++i) memcpy(dst + i * dst_stride, src + i * src_stride, bytes);
+}
+void asc_loadalign_deintlv(vector_float& even, vector_float& odd, float* x) {
+    for (unsigned i = 0; i < 64; ++i) {
+        even[i] = x[2 * i];
+        odd[i] = x[2 * i + 1];
+    }
+}
+void asc_deintlv(vector_float& even, vector_float& odd, vector_float a, vector_float b) {
+    for (unsigned i = 0; i < 64; ++i) {
+        auto& v = i < 32 ? a : b;
+        even[i] = v[2 * (i % 32)];
+        odd[i] = v[2 * (i % 32) + 1];
+    }
+}
+vector_uint32_t asc_reduce_max_datablock(vector_uint32_t x, vector_bool mask) {
+    vector_uint32_t peaks{};
+    for (unsigned i = 0; i < 64; ++i)
+        if (mask[i]) peaks[i / 8] = std::max(peaks[i / 8], x[i]);
+    return peaks;
+}
 vector_float asc_loadalign(float* ptr) {
     vector_float v;
     memcpy(v.data(), ptr, 256);
@@ -64,7 +90,7 @@ vector_uint8_t asc_float2e4m3_rn_sat(vector_float x, vector_bool mask, Quarter) 
             float a = std::min(std::fabs(x[i]), 448.f);
             int e = a < 0x1p-6f ? -6 : std::ilogb(a);
             unsigned code = (e + 6) * 8 + unsigned(std::nearbyint(std::ldexp(a, 3 - e)));
-            out[4 * i] = code | (std::signbit(x[i]) ? 128 : 0);
+            out[4 * i + unsigned(Quarter::value)] = code | (std::signbit(x[i]) ? 128 : 0);
         }
     return out;
 }
@@ -151,7 +177,7 @@ void check_stripe(bool sweep = false) {
                 if (g == 6) value = 0;
                 if (g == 7) value = row % 32 == 0 ? 448.f : (row % 2 ? 1.0625f : 1.1875f);
                 if (col == 255 && g < 6 && row % 32 == 31) value = INFINITY;
-                src[row * 256 + col] = (row + col) % 2 ? -value : value;
+                src[dw ? row * 256 + col : col * 256 + row] = (row + col) % 2 ? -value : value;
             }
         }
     }
@@ -169,7 +195,7 @@ void check_stripe(bool sweep = false) {
         }
     }
     assert(expected == actual);
-    if constexpr (dw) {
+    {
         // U uses 128-column tiles and Z uses 256. Poison unused UB and both
         // output guards, and keep unrelated events live through repeated use.
         for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull}) {
@@ -179,7 +205,7 @@ void check_stripe(bool sweep = false) {
         for (unsigned poison : {0x55, 0xaa}) {
             memset(ub, poison, sizeof(ub));
             std::vector<uint8_t> result(expected.size() + 64, poison);
-            deep_ep::mega_moe_grad::simd::pack_mx_panel<tile>(src.data(), result.data() + 32);
+            deep_ep::mega_moe_grad::simd::pack_mx_panel<tile, !dw>(src.data(), result.data() + 32);
             assert(!memcmp(expected.data(), result.data() + 32, expected.size()));
             for (unsigned i = 0; i < 32; ++i)
                 assert(result[i] == poison && result[32 + expected.size() + i] == poison);
@@ -238,6 +264,7 @@ int main() {
     check_stripe<true,128>(true);
     check_stripe<true,256>(true);
     check_stripe<false,256>();
+    check_stripe<false,256>(true);
     for (unsigned q = 0; q < 256; ++q)
         for (unsigned sf = 0; sf < 256; ++sf)
             assert(__float_as_uint(decode_fp8(q, sf)) == __float_as_uint(reference(q, sf)));

@@ -484,18 +484,19 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
         for (uint32_t h = 0; h < 2; ++h) {
             auto src = addr(tmp + h * B * B);
             auto offset = (j + h * e.j) * mx_bytes(B * B);
-            timer.begin();
-            pack<false>(src, p.zh + offset, Format::kFloat, n, B, B);
             const uint32_t stripe_idx = j + h * e.j;
-            if (full && e.dw1) {
-                // Drain the SIMT pack before reusing this AIV for MTE2 and SIMD.
+            timer.begin();
+            if (full) {
+                simd::pack_mx_panel<256, true>(get_ptr<float>(src), get_ptr<uint8_t>(p.zh + offset));
                 flush();
-                timer.end(timing::kPackZ, e.trace_slot(), b, stripe_idx);
+                timer.end(timing::kPackZ, e.trace_slot(), b | timing::kPanelSimd, stripe_idx);
+                if (!e.dw1) continue;
                 timer.begin();
                 simd::pack_mx_panel<256>(get_ptr<float>(src), get_ptr<uint8_t>(p.zs + offset));
                 flush();
                 timer.end(timing::kPackZTokens, e.trace_slot(), b | timing::kPanelSimd, stripe_idx);
             } else {
+                pack<false>(src, p.zh + offset, Format::kFloat, n, B, B);
                 timer.issue(timing::kPackZ, e.trace_slot(), b, stripe_idx);
                 if (e.dw1) {
                     timer.begin();
@@ -504,7 +505,7 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
                 }
             }
         }
-        if (!full || !e.dw1) flush();
+        if (!full) flush();
         if (e.dw1) asc_atomic_add(e.filled + j, 1u);
         asc_atomic_add(&e.block[b].z, 1u);
     }

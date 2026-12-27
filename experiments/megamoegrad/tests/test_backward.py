@@ -260,7 +260,7 @@ def test_timer_preserves_pipeline_results(topk):
             packs = [e for e in events if e.slot == slot and e.stage == stage]
             assert sorted((e.x, e.y) for e in packs) == [(b, j) for b in range(2) for j in range(stripes)]
             for e in packs:
-                assert e.panel_simd == (stage != "PackZ" and e.x == 0)
+                assert e.panel_simd == (e.x == 0)
                 assert e.issue == (stage != "PackUTokens" and e.x == 1)
         for stage in ("PackDyTokens", "PackXTokens"):
             packs = [e for e in events if e.slot == slot and e.stage == stage]
