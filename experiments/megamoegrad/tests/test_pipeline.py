@@ -72,7 +72,10 @@ struct CommTimer {
         if (stage == timing::kPutDw1) ++returned[slot];
     }
 };
-void send_weight(const KernelArgs&, const Workspace&, unsigned, unsigned, CommTimer&) {}
+std::vector<unsigned> weights;
+void send_weight(const KernelArgs&, const Workspace&, unsigned j, unsigned part, CommTimer&) {
+    weights.push_back(2 * j + part);
+}
 void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned b, CommTimer& timer) {
     assert(b == 0 && !e.block[b].arrived);
     if (!e.replica) {
@@ -116,7 +119,18 @@ void check_pack_first(unsigned local) {
     a.scratch = uint64_t(controls.data());
     a.peers[0] = uint64_t(starts.data()) - w.expert_start.offset;
     CommTimer timer;
+    weights.clear();
     communicate(a, w, timer);
+    assert(local == a.config.num_local_experts);
+    assert(weights.size() == 2 * local);
+    for (unsigned i = 0; i < local; ++i) {
+        unsigned j = i;
+        if (block_idx % 2) {
+            if (i % 2) --j;
+            else if (i + 1 < local) ++j;
+        }
+        assert(weights[2*i] == 2*j && weights[2*i+1] == 2*j+1);
+    }
     const auto& log = timer.events;
     // Skip the missing stripe in replica 1, then yield to a ready return
     // before replica 3. The first return releases the missing stripe.
@@ -273,6 +287,16 @@ void check_sparse_layout() {
 }
 
 int main() {
+    for (unsigned n = 1; n <= 33; ++n) {
+        for (unsigned core = 0; core < 32; ++core) {
+            std::set<unsigned> slots;
+            for (unsigned i = 0; i < n; ++i) {
+                auto j = weight_slot(i, core, n);
+                assert(j < n && j/2 == i/2 && slots.insert(j).second);
+                if ((i/2)*2 + 1 < n) assert((i != j) == bool(core % 2));
+            }
+        }
+    }
     for (unsigned local : {4u, 8u, 9u}) check_pack_first(local);
     Returns r{};
     assert(r.can_open_home());
@@ -313,6 +337,7 @@ class PipelineTest(unittest.TestCase):
             returns = comm[comm.index("struct Returns {") : comm.index("__aicore__ inline bool expired")]
             start = comm.index("template <typename Timer>\n__aicore__ inline void communicate(")
             communicate = comm[start : comm.index("\n}", start) + 2]
+            communicate = comm[comm.index("__aicore__ inline uint32_t weight_slot"):start] + communicate
             check = CHECK.replace("// RETURNS", returns).replace("// COMMUNICATE", communicate)
             exe = root / "queue"
             subprocess.run(
