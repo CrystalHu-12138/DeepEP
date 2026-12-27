@@ -92,6 +92,11 @@ constexpr uint32_t kBf16Weight = 2;
 constexpr uint32_t kDwRoute = 1u << 29;
 constexpr uint32_t kDwGroup = 1u << 30;
 constexpr uint32_t kDwContinue = 1u << 28;  // Reuse the preceding dW task's DMA credits.
+// y[14:19] primary peer, [20:22] probe distance, [23:25] local candidates,
+// [26] forced primary. A row index is uint32_t / 128. x[25:31] stores the
+// selection time in 32-cycle units, saturated at 127, outside the PUT interval.
+constexpr uint32_t kDwQueue = 1u << 27;
+constexpr uint32_t kDwForced = 1u << 26;
 constexpr int32_t kGlobal = -2, kSharedSlot = -1;
 
 // Each lane owns a header and a bounded append-only array. No atomics,

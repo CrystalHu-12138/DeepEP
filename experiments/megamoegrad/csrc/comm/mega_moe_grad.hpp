@@ -314,6 +314,24 @@ __aicore__ inline bool assist_dx(Window& jobs, const KernelArgs& a, const Worksp
     return false;
 }
 
+// Private to one AIV0 and one replica window. At the last home opening
+// every replica has released its inputs. Its dW queues can only shrink.
+struct DwOrder {
+    static_assert(kSlotsPerWindow <= 8);
+    uint32_t count = 0, cursor = 0, down = 0, up = 0;
+
+    template <typename Lane>
+    __aicore__ void open(const Lane* queue, uint32_t slots)
+    {
+        count = slots;
+        cursor = (block_idx >> 2) % slots;
+        for (uint32_t j = 0; j < slots; ++j) {
+            if (queue[j].jobs[kDw2].bits) down |= 1u << j;
+            if (queue[j].jobs[kDw1].bits) up |= 1u << j;
+        }
+    }
+};
+
 // Each AIV0 keeps its own acknowledgements. A missing part does not
 // prevent other ready rows or slots from using this core's DMA banks.
 struct Returns {
@@ -448,7 +466,7 @@ struct Returns {
 
     template <typename Timer>
     __aicore__ void submit(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer, uint32_t part,
-                           uint32_t mask, DwPipe* pipe)
+                           uint32_t mask, DwPipe* pipe, uint32_t decision = 0, uint32_t elapsed = 0)
     {
         auto& job = jobs[part];
         const bool weight = part == kDw2 || part == kDw1;
@@ -473,17 +491,65 @@ struct Returns {
                                (continued ? timing::kDwContinue : 0) | (dw_peer << 8) | 128;
         uint32_t coord = i;
         if constexpr (Timer::kEnabled) {
+            coord |= elapsed;
             if (part == kDx && e.stream_dx(i)) coord |= timing::kDxStream;
             if (part == kDx && e.stride_dx(i)) coord |= timing::kDxStride;
         }
-        timer.end(stages[part], e.slot, coord, weight ? route : e.count(i));
+        timer.end(stages[part], e.slot, coord, weight ? (route | decision) : e.count(i));
         job.pop(mask);
+    }
+
+    // The caller has proved the primary ready. Check at most one other
+    // GM readiness vector, never wait for it and never cross the window.
+    template <typename Timer>
+    __aicore__ void interleave(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer,
+                               uint32_t part, uint32_t mask, uint32_t ahead, uint32_t& diverted,
+                               DwPipe* pipe, uint32_t* pending, DwOrder& order)
+    {
+        uint64_t start = 0;
+        if constexpr (Timer::kEnabled) start = asc_get_system_cycle();
+        auto& live = part == kDw2 ? order.down : order.up;
+        const uint32_t i = order.count - 1 - ahead;
+        uint32_t candidates = diverted < 2 ? live & ~all(i + 1) : 0;
+        uint32_t decision = 0, elapsed = 0;
+        if constexpr (Timer::kEnabled)
+            decision = timing::kDwQueue | (dw_peer << 14) | (diverted == 2 ? timing::kDwForced : 0);
+        while (candidates) {
+            const uint32_t later = candidates & ~all(order.cursor);
+            const uint32_t j = __builtin_ctz(later ? later : candidates);
+            candidates &= ~(1u << j);
+            auto& next = this[j - i];
+            if constexpr (Timer::kEnabled) decision += 1u << 23;
+            if (next.dw_peer == dw_peer) continue;
+            if constexpr (Timer::kEnabled) decision |= (j - i) << 20;
+            const uint32_t bits = next.jobs[part].bits;
+            if (!next.initialized || next.inputs.bits || !bits) break;
+            Expert other(a, w, e.slot + j - i);
+            if (!dw_ready(other, part, next.dw_index(part, bits))) break;
+            if constexpr (Timer::kEnabled) elapsed = selection_time(start);
+            next.submit(a, w, other, timer, part, bits, pipe, decision, elapsed);
+            if (!next.jobs[part].bits) live &= ~(1u << j);
+            if (pending && !next.has_dw()) *pending &= ~(1u << j);
+            order.cursor = j + 1 == order.count ? 0 : j + 1;
+            ++diverted;
+            return;
+        }
+        if constexpr (Timer::kEnabled) elapsed = selection_time(start);
+        submit(a, w, e, timer, part, mask, pipe, decision, elapsed);
+        if (!jobs[part].bits) live &= ~(1u << i);
+        diverted = 0;
+    }
+
+    __aicore__ static uint32_t selection_time(uint64_t start)
+    {
+        const uint64_t units = (uint64_t(asc_get_system_cycle()) - start) >> 5;
+        return uint32_t(units < 127 ? units : 127) << 25;
     }
 
     template <typename Timer>
     __aicore__ bool issue_return(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer,
                                  uint32_t replicas_ahead, uint32_t& diverted, DwPipe* pipe = nullptr,
-                                 uint32_t* pending_dw = nullptr)
+                                 uint32_t* pending_dw = nullptr, DwOrder* order = nullptr)
     {
         for (uint32_t part = 0; part < 4; ++part) {
             auto& job = jobs[part];
@@ -491,6 +557,12 @@ struct Returns {
                 const bool weight = part == kDw2 || part == kDw1;
                 if (weight) {
                     if (!dw_ready(e, part, dw_index(part, mask))) continue;
+                    if constexpr (kDwQueue) {
+                        if (order && order->count && dw_shift) {
+                            interleave(a, w, e, timer, part, mask, replicas_ahead, diverted, pipe, pending_dw, *order);
+                            return true;
+                        }
+                    }
                     // Interleave four physical core groups, identical on every
                     // rank. Probe one forward slot only, falling back to parity
                     // near the window end. Never wrap into a home or next window.
@@ -590,6 +662,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
     for (uint32_t first = 0; first < local; first += kSlotsPerWindow) {
         const uint32_t count = local - first < kSlotsPerWindow ? local - first : kSlotsPerWindow;
         Returns queue[2 * kSlotsPerWindow]{};
+        DwOrder order;
         DwPipe pipe;
         uint32_t done = 0, opened = 0;
         uint32_t diverted = 0;
@@ -650,7 +723,8 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                     progress = queue[i].issue_input(a, w, e, timer, &pipe);
                     if (!progress) {
                         progress = queue[i].issue_return(a, w, e, timer, ahead, diverted, &pipe,
-                                                         kHomeAck ? &pending_dw : nullptr);
+                                                         kHomeAck ? &pending_dw : nullptr,
+                                                         kDwQueue && i < count ? &order : nullptr);
                         if constexpr (Timer::kEnabled && kHomeAck) {
                             if (!pending_dw && i >= count) {
                                 ++attempts;
@@ -663,6 +737,9 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                 if constexpr (kHomeAck) {
                     if (i < count && !queue[i].has_dw()) pending_dw &= ~(1u << i);
                 }
+            }
+            if constexpr (kDwQueue) {
+                if (!order.count && count > 1 && opened == all(count)) order.open(queue, count);
             }
             if (kHomeAck && !pending_dw && !batched) {
                 if (!pending && opened == all(count)) {

@@ -9,6 +9,10 @@ namespace deep_ep::mega_moe_grad::pipeline {
 #define MEGAMOEGRAD_HOME_ACK 1
 #endif
 constexpr bool kHomeAck = MEGAMOEGRAD_HOME_ACK != 0;
+#ifndef MEGAMOEGRAD_DW_QUEUE
+#define MEGAMOEGRAD_DW_QUEUE 1
+#endif
+constexpr bool kDwQueue = MEGAMOEGRAD_DW_QUEUE != 0;
 
 // For the balanced reference workload, each group of four adjacent AICs has
 // identical tile counts. Keep the four grids, not a timed replay.

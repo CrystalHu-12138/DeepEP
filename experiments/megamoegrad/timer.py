@@ -30,6 +30,8 @@ BF16_WEIGHT = 2  # PackW1/2 x. Legacy traces use 0 for SIMT and 1 for MXFP8 SIMD
 DW_ROUTE = 1 << 29  # PutDw y contains a target rank and a row count.
 DW_GROUP = 1 << 30  # Four physical groups instead of full-grid striping.
 DW_CONTINUE = 1 << 28  # Reuse DMA credits from the previous grouped transfer.
+DW_QUEUE = 1 << 27
+DW_FORCED = 1 << 26
 DW_PUTS = ("PutDw1", "PutDw2")
 CAPTURE_STEPS = 30
 DISCARD_STEPS = 5
@@ -210,6 +212,15 @@ class Event(NamedTuple):
     stripe_rows: int = 0
     dx_stream: bool = False
     dx_stride: bool = False
+    dw_primary: int = -1
+    dw_probe: int = 0
+    dw_visits: int = 0
+    dw_forced: bool = False
+    dw_select_cycles: int = 0
+
+    @property
+    def dw_hit(self):
+        return self.dw_primary >= 0 and self.dw_primary != self.dw_peer
 
     @property
     def result_mask(self):
@@ -345,9 +356,20 @@ def decode(raw):
                 event = event._replace(x=x & ~CAST_OPEN, cast_open=True)
             if stage in ("PutDx", "PutDp"):
                 event = event._replace(joint_dp=joint, stripe_rows=(y + lanes // 3 - 1 - event.core) // (lanes // 3))
-            if stage in DW_PUTS and y & (DW_ROUTE | DW_CONTINUE):
+            if stage in DW_PUTS and y & (DW_ROUTE | DW_CONTINUE | DW_QUEUE):
                 groups = 4 if y & DW_GROUP else 1
                 continued = bool(y & DW_CONTINUE)
+                if y & DW_QUEUE:
+                    primary, probe, visits = (y >> 14) & 63, (y >> 20) & 7, (y >> 23) & 7
+                    forced = bool(y & DW_FORCED)
+                    hit = primary != ((y >> 8) & 63)
+                    if (groups != 4 or (forced and (visits or probe)) or (probe and not visits)
+                            or (hit and (not probe or slot < probe))):
+                        raise ValueError("invalid dW queue decision")
+                    cycles, x = (x >> 25) * 32, x & ((1 << 25) - 1)
+                    event = event._replace(x=x, dw_primary=primary, dw_probe=probe, dw_visits=visits,
+                                           dw_forced=forced, dw_select_cycles=cycles)
+                    y &= ~((1 << 28) - (1 << 14))
                 peer = (y & ~(DW_ROUTE | DW_GROUP | DW_CONTINUE)) >> 8
                 if (
                     not y & DW_ROUTE
@@ -456,6 +478,56 @@ def check_dw_returns(events, hidden, intermediate, replicas, expected_groups=Non
                     seen.remove(key)
     if seen:
         raise ValueError(f"unexpected dW transfer {next(iter(seen))}")
+
+
+def check_dw_queue(dw, replicas, opened, enabled, issued):
+    """Replay one complete AIV0 replica window after check_dw_returns has verified ownership."""
+    slots = sorted(replicas)
+    if not dw or not slots or len(slots) > 8 or slots != list(range(slots[0], slots[-1]+1)):
+        raise ValueError("expected a populated contiguous dW window")
+    live = defaultdict(set)
+    for e in dw:
+        live[e.stage, e.slot].add(e.x)
+    cursor = dw[0].core // 4 % len(slots)
+    # The old prefix did not encode its remaining diversion allowance.
+    budgets = {0, 1, 2}
+    marked = []
+    for e in dw:
+        active = enabled and e.start_cycle >= opened and len(slots) > 1 and e.dw_groups == 4
+        if active != (e.dw_primary >= 0):
+            raise ValueError(f"dW queue enable boundary {e}")
+        if active:
+            marked.append(e)
+            primary = e.slot - e.dw_probe if e.dw_hit else e.slot
+            rows = live[e.stage, primary]
+            if (not rows or replicas.get(primary) != e.dw_primary or
+                    all(issued[e.stage, primary, x] > e.start_cycle for x in rows)):
+                raise ValueError(f"missing dW primary or producer {e}")
+            budgets = {v for v in budgets if (v == 2) == e.dw_forced}
+            if not budgets:
+                raise ValueError(f"invalid dW diversion budget {e}")
+            visits = distance = 0
+            if not e.dw_forced:
+                for s in slots[cursor:] + slots[:cursor]:
+                    if s <= primary or not live[e.stage, s]:
+                        continue
+                    visits += 1
+                    if replicas[s] != e.dw_primary:
+                        distance = s-primary
+                        break
+            if (distance, visits) != (e.dw_probe, e.dw_visits):
+                raise ValueError(f"invalid dW candidate {e}")
+            if e.dw_hit:
+                if e.dw_forced or not distance or e.x != min(live[e.stage, e.slot]):
+                    raise ValueError(f"invalid dW queue head {e}")
+                cursor = (e.slot-slots[0]+1) % len(slots)
+            budgets = {v+1 for v in budgets} if e.dw_hit else {0}
+        live[e.stage, e.slot].remove(e.x)
+    return dict(active=len(marked), visits=sum(e.dw_visits for e in marked),
+                probes=sum(e.dw_probe != 0 for e in marked), hits=sum(e.dw_hit for e in marked),
+                dw1_hits=sum(e.dw_hit and e.stage == "PutDw1" for e in marked),
+                forced=sum(e.dw_forced for e in marked), saturated=sum(e.dw_select_cycles == 4064 for e in marked),
+                select_lower_us=sum(e.dw_select_cycles for e in marked)/CYCLES_PER_US)
 
 
 def check_home_ack(events, *, rows, workers):
@@ -801,6 +873,11 @@ def _details(e):
                 dw_workers=e.dw_workers,
                 dw_continued=int(e.dw_continued),
             )
+            if e.dw_primary >= 0:
+                primary = e.slot - e.dw_probe if e.dw_hit else e.slot
+                args.update(dw_primary=e.dw_primary, dw_primary_slot=primary, dw_probe=e.dw_probe,
+                            dw_visits=e.dw_visits, dw_forced=int(e.dw_forced), dw_hit=int(e.dw_hit),
+                            dw_select_cycles=e.dw_select_cycles, dw_saturated=int(e.dw_select_cycles == 4064))
         elif e.stage in ("PutDx", "PutDp"):
             args.update(assisted=e.assisted, stripe_owner=e.core, joint_dp=int(e.joint_dp),
                         result_mask=e.result_mask, stripe_rows=e.stripe_rows, dx_stream=int(e.dx_stream),
@@ -889,7 +966,9 @@ def export_trace(raw, directory, step=1):
         details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued",
                    "cast_open", "joint_dp", "result_mask", "stripe_rows", "dx_stream", "dx_stride", "tile", "target_slot", "tile_bytes", "replica",
                    "pending_mask", "dual_mask", "pending", "available", "confirmed", "remaining_dx", "remaining_dp",
-                   "passes", "failed_attempts", "home_attempts", "live_credits")
+                   "passes", "failed_attempts", "home_attempts", "live_credits",
+                   "dw_primary", "dw_primary_slot", "dw_probe", "dw_visits", "dw_forced", "dw_hit",
+                   "dw_select_cycles", "dw_saturated")
         writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", *details))
         for e in events:
             args = _details(e)

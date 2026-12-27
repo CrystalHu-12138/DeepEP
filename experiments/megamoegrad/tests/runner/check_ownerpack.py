@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path("src/experiments/megamoegrad").resolve()))
 import timer
 
 
-def check_tail(events, outgoing):
+def check_tail(events, outgoing, replicas, dw_queue):
     """Matched diagnostics for both arms of the balanced EP8 experiment."""
     columns, returns, lanes = defaultdict(dict), defaultdict(list), defaultdict(list)
     producer = {"GateUpWgrad": "PutDw1", "DownWgrad": "PutDw2"}
@@ -27,6 +27,7 @@ def check_tail(events, outgoing):
             lanes[e.core, e.lane].append(e)
     if len(returns) != 336 or columns.keys() != returns.keys():
         raise ValueError("missing C4/C6 producer")
+    issued = {key: max(col.values()) for key, col in columns.items()}
     for key, group in returns.items():
         if (len(group) != 8 or len(columns[key]) != 14 or max(columns[key].values()) > min(e.start_cycle for e in group)
                 or any(e.lane != "AIV0" or e.issue for e in group)):
@@ -45,11 +46,15 @@ def check_tail(events, outgoing):
         if lane != "AIV0":
             continue
         dw = [e for e in seq if e.stage in timer.DW_PUTS]
+        homes = [e for e in seq if e.stage == "GetPair" and 0 <= e.slot < 8]
+        if len(homes) != 64 or {(e.slot, e.x) for e in homes} != {(s, b) for s in range(8) for b in range(8)}:
+            raise ValueError("missing home dispatch before dW rotation")
+        decision = timer.check_dw_queue(dw, replicas, max(e.end_cycle for e in homes), dw_queue, issued)
         last = dw[-1].end_cycle
         rows = [e for e in seq if e.stage in ("PutDx", "PutDp") and e.start_cycle >= last]
         if last > sync.start_cycle or any(e.end_cycle > sync.start_cycle for e in rows):
             raise ValueError("late return")
-        tail.append(dict(core=core, entry_us=(sync.start_cycle-origin)/timer.CYCLES_PER_US,
+        tail.append(dict(core=core, queue=decision, entry_us=(sync.start_cycle-origin)/timer.CYCLES_PER_US,
                          dw_us=sum(e.duration_us for e in dw), post_dw_us=(sync.start_cycle-last)/timer.CYCLES_PER_US,
                          trailing_puts=len(rows), trailing_service_us=sum(e.duration_us for e in rows),
                          first_gap_us=((rows[0].start_cycle if rows else sync.start_cycle)-last)/timer.CYCLES_PER_US))
@@ -58,7 +63,44 @@ def check_tail(events, outgoing):
     return sorted(tail, key=lambda t: -t["entry_us"])
 
 
-def check(rank, stride=False, home_ack=False):
+def return_profile(events, rank):
+    """Source-local completion milestones for the balanced forward_fixture."""
+    start = min(e.start_cycle for e in events)
+    writes = []
+    for e in events:
+        if e.stage in timer.DW_PUTS:
+            writes.append((e, e.dw_peer, 229376))
+        elif e.stage in ("PutDx", "PutDp") and e.x:
+            # Sorted by source distance, one block per source on this fixture.
+            writes.append((e, (rank-e.x) % 8, 57344 + 32*e.joint_dp if e.stage == "PutDx" else 32))
+    total = sum(n for _, _, n in writes)
+    if total != 822198272:
+        raise ValueError("unexpected remote return bytes")
+    position = {}
+    done = 0
+    for e, _, n in sorted(writes, key=lambda item: item[0].end_cycle):
+        done += n
+        for pct in (50, 90, 100):
+            if done * 100 >= total * pct:
+                position.setdefault(pct, e.end_cycle)
+    cut = position[90]
+    peers = [0]*8
+    live, counts, late = [], [], []
+    for e, peer, n in sorted(writes, key=lambda item: item[0].start_cycle):
+        if e.end_cycle > cut:
+            peers[peer] += n
+        if e.stage in timer.DW_PUTS:
+            live = [x for x in live if x.end_cycle > e.start_cycle]
+            counts.append(sum(x.dw_peer == peer and x.start_cycle < e.start_cycle for x in live))
+            if e.end_cycle > cut:
+                late.append(counts[-1])
+            live.append(e)
+    return dict(bytes=total, milestones_us={p: (t-start)/timer.CYCLES_PER_US for p, t in position.items()},
+                late_bytes=peers, top2=sum(sorted(peers)[-2:])/sum(peers), pressure=sum(counts)/len(counts),
+                late_pressure=sum(late)/len(late) if late else None, late_dw=len(late))
+
+
+def check(rank, stride=False, home_ack=False, dw_queue=False):
     report = json.loads(Path("precision/precision.json").read_text())
     cfg = report["config"]
     if (cfg["ep"],cfg["expert_per_rank"],cfg["hidden"],cfg["ffn"],cfg["seq"],cfg["topk"]) != (8,8,3584,1792,4096,8):
@@ -92,7 +134,9 @@ def check(rank, stride=False, home_ack=False):
                     4704,158957568,512,16,512):
                 raise ValueError(f"bad owner totals {t}")
             timer.check_dw_returns(ev,3584,1792,replicas,expected_groups=4)
-            t["tail"] = check_tail(ev, outgoing)
+            t["tail"] = check_tail(ev, outgoing, replicas, dw_queue)
+            t["return_profile"] = return_profile(ev, rank)
+            t["queue"] = {key: sum(item["queue"][key] for item in t["tail"]) for key in t["tail"][0]["queue"]}
             timer.validate_dx_returns(ev,rows=[2048]*16,workers=32,hidden=3584,stride=stride)
             dx = timer.dx_stride_stats(ev,3584)
             stats = timer.row_return_stats(ev,3584)
@@ -141,7 +185,9 @@ def check(rank, stride=False, home_ack=False):
 if __name__=="__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--home-ack", action="store_true", help="Audit batched home dX+dP acknowledgements")
+    parser.add_argument("--dw-queue", action="store_true", help="Require grouped dW rotation after local homes open")
     parser.add_argument("--dx-stride", action="store_true", help="Require paired local reads on all eligible dX stripes")
     args = parser.parse_args()
     with ProcessPoolExecutor(max_workers=4) as pool:
-        print(json.dumps(list(pool.map(check,range(8),[args.dx_stride]*8,[args.home_ack]*8)),indent=2))
+        arms = ([flag]*8 for flag in (args.dx_stride, args.home_ack, args.dw_queue))
+        print(json.dumps(list(pool.map(check, range(8), *arms)), indent=2))

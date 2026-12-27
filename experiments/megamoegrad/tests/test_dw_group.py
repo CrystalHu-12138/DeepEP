@@ -106,6 +106,7 @@ template<bool Timed> struct Trace {
     std::vector<bool> seen;
     bool dx[4*B]{};
     unsigned total = 0, continued = 0;
+    unsigned queued = 0, hits = 0, misses = 0, forced = 0;
     bool live = false;
     void begin() {
         read_count=0;
@@ -150,6 +151,21 @@ template<bool Timed> struct Trace {
         assert(down || stage == timing::kPutDw1);
         Expert e(a, w, slot);
         const unsigned j = e.slot - e.local, peer = a.config.num_ranks - 1 - j % (a.config.num_ranks - 1);
+        if (route & timing::kDwQueue) {
+            assert(Timed && kDwQueue && groups == 4);
+            const unsigned primary = (route >> 14) & 63, distance = (route >> 20) & 7;
+            const unsigned visits = (route >> 23) & 7;
+            const bool hit = primary != peer;
+            assert(!distance || visits);
+            if (hit) assert(distance && j >= distance);
+            assert(primary == a.config.num_ranks - 1 - (hit ? j - distance : j) % (a.config.num_ranks - 1));
+            ++queued;
+            hits += hit;
+            misses += distance && !hit;
+            forced += bool(route & timing::kDwForced);
+            route &= ~((1u << 28) - (1u << 14));
+            row &= (1u << 25) - 1;
+        }
         const unsigned size = e.workers / groups;
         assert(row < (down ? e.width : e.h) / 128 && e.replica);
         assert((route & ~timing::kDwGroup) == (timing::kDwRoute | 128 | (peer << 8)));
@@ -230,13 +246,15 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
                 for (unsigned i = 0; i < rows; ++i) flags[i * cols + (block_idx + i) % cols] = 0;
             }
         }
+        DwOrder order;
+        if (!mixed) order.open(q, 8);
         for (unsigned j = 0; j < 8; ++j)
             assert(!q[j].issue_return(a, w, Expert(a, w, 8 + j), t, 7 - j, diverted, &pipe));
         for (unsigned j = 0; j < 8; ++j) {
             Expert e(a, w, 8 + j);
             std::fill_n(e.dw_done, 6 * e.j * e.q, 1u);
             // No alternate can take an unready window from another slot.
-            assert(q[j].issue_return(a, w, e, t, 7 - j, diverted, &pipe) && !diverted);
+            assert(q[j].issue_return(a, w, e, t, 7 - j, diverted, &pipe, nullptr, &order) && !diverted);
         }
         // Interleave one stripe on each lane between real replica dW sends.
         // Neither a send nor a sibling acknowledgement can spend the dW budget.
@@ -298,10 +316,20 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
             expected_bytes = chunk;
             diverted = 0;
         } else drain();
+        if (mixed) order.open(q, 8);
+        uint32_t pending = all(8);
         for (unsigned j = 0; j < 8; ++j) {
             Expert e(a, w, 8 + j);
-            while (q[j].jobs[kDw1].bits || q[j].jobs[kDw2].bits)
-                assert(q[j].issue_return(a, w, e, t, 7 - j, diverted, &pipe));
+            while (q[j].has_dw()) {
+                assert(q[j].issue_return(a, w, e, t, 7 - j, diverted, &pipe, &pending, &order));
+                if (!q[j].has_dw()) pending &= ~(1u << j);
+                assert(diverted <= 2);
+                if (groups == 4 && kDwQueue) for (unsigned k = j; k < 8; ++k) {
+                    assert(bool(pending & (1u << k)) == q[k].has_dw());
+                    assert(bool(order.up & (1u << k)) == bool(q[k].jobs[kDw1].bits));
+                    assert(bool(order.down & (1u << k)) == bool(q[k].jobs[kDw2].bits));
+                }
+            }
             if (mixed && !j) {
                 assert(q[j].complete(a, w, e));
                 continue;
@@ -315,6 +343,10 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
         drain();
     }
     assert(fences == (groups == 4 && Timed ? t.total : 0));
+    if (Timed && kDwQueue && groups == 4) {
+        assert(t.queued && t.hits && t.forced);
+        if (!mixed) assert(t.misses && t.queued == t.total);
+    } else assert(!t.queued);
     assert(t.continued == (groups == 4 ? t.total - workers * (mixed ? 3 : 2) : 0));
     assert(t.total == (width + h) / 128 * 8 * (workers / groups));
     for (bool sent : t.dx) assert(sent == mixed);
@@ -487,9 +519,10 @@ class DwGroupTest(unittest.TestCase):
                 path.parent.mkdir()
                 path.write_text(body)
             exe = root / "dw"
-            for enabled in (1, 0):
+            for enabled, queue in ((1, 1), (0, 1), (1, 0)):
                 subprocess.run(
-                    ["c++", "-std=c++17", f"-DMEGAMOEGRAD_DX_STRIDE={enabled}", "-I", tmp,
+                    ["c++", "-std=c++17", f"-DMEGAMOEGRAD_DX_STRIDE={enabled}", f"-DMEGAMOEGRAD_DW_QUEUE={queue}",
+                     "-I", tmp,
                      "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe], input=CHECK, text=True, check=True,
                 )
                 subprocess.run([exe], check=True, timeout=15)

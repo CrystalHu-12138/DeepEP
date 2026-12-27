@@ -200,6 +200,7 @@ void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned
     e.block[b].dx = kDxShards - delayed;
     e.block[b].dp = 1;
     if (e.replica) std::fill_n(e.dw_done, 6 * e.q * e.j, 1u);
+    timer.end(timing::kGetPair, e.slot, b, e.count(b));
 }
 void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i,
           unsigned, unsigned shift, unsigned* next, bool joint = false) {
@@ -992,7 +993,7 @@ void check_cast_joint(unsigned workers) {
 
 // Exercise the real outer progress loop with a full window and a singleton
 // tail. The delayed arrival and dX completions come from send() above.
-void check_peer_progress(bool grouped) {
+template<class Log> void check_peer_progress(bool grouped) {
     KernelArgs a{};
     auto& c = a.config;
     c.hidden = grouped ? 3584 : B;
@@ -1008,10 +1009,11 @@ void check_peer_progress(bool grouped) {
     for (unsigned i = 0; i <= 18; ++i) meta[i] = i * B;
     for (unsigned i = 0; i < 9; ++i)
         w.replica_request.store(a.local_base(), (7 - i % 7) * 9 + i + 1, i);
+    unsigned marked = 0;
     for (block_idx = 0; block_idx < 32; ++block_idx) {
         std::vector<uint32_t> controls(w.arena.control_bytes / 4);
         a.scratch = uint64_t(controls.data());
-        CommTimer timer;
+        Log timer;
         weights.clear();
         communicate(a, w, timer);
         assert(!pipe_live);
@@ -1020,16 +1022,26 @@ void check_peer_progress(bool grouped) {
             assert(weights[i] == 2 * weight_slot(i / 2, block_idx, 9) + i % 2);
         std::set<std::tuple<unsigned, unsigned, unsigned>> sent;
         std::set<std::pair<unsigned, unsigned>> tokens;
+        unsigned opened = 0;
         for (unsigned i = 0; i < timer.events.size(); ++i) {
             auto [stage, slot] = timer.events[i];
+            if (stage == timing::kGetPair && slot < 8) ++opened;
             if (stage == timing::kPutDx || stage == timing::kPutDp) {
-                assert(timer.coords[i] == std::make_pair(0u, unsigned(B)));
+                const unsigned flags = stage == timing::kPutDx && Log::kEnabled ?
+                    timing::kDxStream | (MEGAMOEGRAD_DX_STRIDE ? timing::kDxStride : 0u) : 0u;
+                assert(timer.coords[i] == std::make_pair(flags, unsigned(B)));
                 assert(tokens.emplace(stage, slot).second);
             }
             if (stage != timing::kPutDw1 && stage != timing::kPutDw2) continue;
             auto [x, rows] = timer.coords[i];
             const unsigned peer = 7 - (slot - 9) % 7;
             assert(slot >= 9 && slot < 18);
+            assert(bool(rows & timing::kDwQueue) == (Log::kEnabled && kDwQueue && grouped && opened == 8 && slot < 17));
+            if (rows & timing::kDwQueue) {
+                ++marked;
+                rows &= ~((1u << 28) - (1u << 14));
+                x &= (1u << 25) - 1;
+            }
             assert((rows & ~timing::kDwContinue) == (timing::kDwRoute | 128 | (peer << 8) | (grouped ? timing::kDwGroup : 0)));
             if (rows & timing::kDwContinue) {
                 assert(grouped && i);
@@ -1046,11 +1058,14 @@ void check_peer_progress(bool grouped) {
                         assert(sent.erase({stage, slot, x}) == 1);
             }
         assert(sent.empty() && tokens.size() == 36);
+        assert(opened == 8);
         for (unsigned i = 0; i < 18; ++i) {
             assert(timer.dp[i] && timer.dx[i]);
             assert(Expert(a, w, i).block[0].packed == unsigned(block_idx < kPackShards));
         }
     }
+    // Some lanes drain their dW before the final home opens.
+    assert(bool(marked) == (Log::kEnabled && kDwQueue && grouped));
 }
 
 void check_pack_first(unsigned local) {
@@ -1086,10 +1101,12 @@ void check_pack_first(unsigned local) {
     const auto& log = timer.events;
     // Skip the missing stripe in replica 1, then yield to a ready return
     // before replica 3. The first return releases the missing stripe.
-    assert(log.at(0) == std::make_pair(unsigned(timing::kPackDy), local));
-    assert(log.at(3) == std::make_pair(unsigned(timing::kPackDy), local + 2));
-    assert(log.at(6) == std::make_pair(unsigned(timing::kPutDw2), local));
-    assert(log.at(7) == std::make_pair(unsigned(timing::kPackDy), local + 1));
+    for (unsigned i = 0; i < local; ++i)
+        assert(log.at(i) == std::make_pair(unsigned(timing::kGetPair), local+i));
+    assert(log.at(local) == std::make_pair(unsigned(timing::kPackDy), local));
+    assert(log.at(local+3) == std::make_pair(unsigned(timing::kPackDy), local + 2));
+    assert(log.at(local+6) == std::make_pair(unsigned(timing::kPutDw2), local));
+    assert(log.at(local+7) == std::make_pair(unsigned(timing::kPackDy), local + 1));
     // Home 0's input overtakes the independent dW1 returns of replica 0.
     auto find_event = [&](unsigned stage, unsigned slot) {
         return std::find(log.begin(), log.end(), std::make_pair(stage, slot));
@@ -1102,11 +1119,11 @@ void check_pack_first(unsigned local) {
         assert(timer.returned[s] == (e.replica ? 2u : 0u));
         std::vector<unsigned> stages;
         for (auto [stage, slot] : log) if (slot == s) stages.push_back(stage);
-        std::vector<unsigned> expected{timing::kPackDy, timing::kPackDyTokens, timing::kPackXTokens};
+        std::vector<unsigned> expected{timing::kGetPair, timing::kPackDy, timing::kPackDyTokens, timing::kPackXTokens};
         if (e.replica) expected.insert(expected.end(), {timing::kPutDw2, timing::kPutDw2});
         expected.insert(expected.end(), {timing::kPutDp, timing::kPutDx});
         if (e.replica) expected.insert(expected.end(), {timing::kPutDw1, timing::kPutDw1});
-        if (s == local + 1) std::swap(expected[6], expected[7]);
+        if (s == local + 1) std::swap(expected[7], expected[8]);
         assert(stages == expected);
     }
 }
@@ -1277,8 +1294,10 @@ int main() {
             }
         }
     }
-    check_peer_progress(false);
-    check_peer_progress(true);
+    for (bool grouped : {false,true}) {
+        check_peer_progress<CommTimer>(grouped);
+        check_peer_progress<SampleTimer>(grouped);
+    }
     for (unsigned workers : {16u,20u,32u}) check_cast_joint(workers);
     check_pipe_probes();
     check_mixed_returns();
@@ -1344,9 +1363,10 @@ class PipelineTest(unittest.TestCase):
             start = kernel.index("template <typename Queue, typename Timer>")
             check = check.replace("// COMPUTE", kernel[start : kernel.index("\n}", start) + 2])
             exe = root / "queue"
-            for ack in (0, 1):
+            for ack, queue in ((0, 1), (1, 1), (1, 0)):
                 subprocess.run(
                     ["c++", "-std=c++17", "-pthread", f"-DMEGAMOEGRAD_HOME_ACK={ack}",
+                     f"-DMEGAMOEGRAD_DW_QUEUE={queue}",
                      "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
                     input=check.replace("// PACK_INPUT", pack_input).replace("// PACK_WEIGHT", pack_weight),
                     text=True,

@@ -12,12 +12,12 @@
 
 ## 构建与检查
 
-在 `experiments/megamoegrad` 下运行。第一条构建是候选，第二条为原队列对照。
+在 `experiments/megamoegrad` 下运行。复现本节两臂时均关闭后续的 [dW 目标交错](DW_QUEUE.md)。
 
 ```bash
 source /usr/local/Ascend/cann/set_env.sh
-bash build.sh /tmp/dxack.so
-MEGAMOEGRAD_HOME_ACK=0 bash build.sh /tmp/dxstride.so
+MEGAMOEGRAD_DW_QUEUE=0 bash build.sh /tmp/dxack.so
+MEGAMOEGRAD_DW_QUEUE=0 MEGAMOEGRAD_HOME_ACK=0 bash build.sh /tmp/dxstride.so
 python3 -B tests/test_dx_stream.py
 python3 -B tests/test_pipeline.py
 python3 -B tests/test_dw_group.py

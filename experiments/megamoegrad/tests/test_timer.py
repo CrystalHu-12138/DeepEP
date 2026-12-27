@@ -270,6 +270,55 @@ class TimerTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "dW ownership"):
                     timer.decode(raw)
 
+    def test_dw_queue(self):
+        peers = {8: 7, 9: 6, 10: 6, 11: 4}
+        raw = np.zeros((96, 7, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(96)
+        raw[:, 1, 2] = 1
+        raw[1, 0, 1] = 5
+        code = next(k for k, v in timer.NAMES.items() if v == "PutDw1")
+        # Two hits, forced primary, miss at the next head, final primary.
+        jobs = [(9, 0, 7, 1, 1), (10, 2, 7, 2, 1), (8, 1, 7, 0, 0), (8, 5, 7, 3, 1), (11, 2, 4, 0, 0)]
+        for i, (slot, row, primary, delta, visits) in enumerate(jobs):
+            y = timer.DW_ROUTE | timer.DW_GROUP | timer.DW_QUEUE | (peers[slot] << 8) | 128
+            y |= (primary << 14) | (delta << 20) | (visits << 23)
+            if i:
+                y |= timer.DW_CONTINUE
+            if i == 2:
+                y |= timer.DW_FORCED
+            x = row | ((127 if i == 3 else 1) << 25)
+            raw[1, 2+i] = 150+100*i, 180+100*i, (slot << 32) | code, (y << 32) | x
+        events = [e for e in timer.decode(raw) if e.stage in timer.DW_PUTS]
+        issued = {(e.stage, e.slot, e.x): 110 for e in events}
+        stats = timer.check_dw_queue(events, peers, 120, True, issued)
+        self.assertEqual(stats, dict(active=5, hits=2, dw1_hits=2, forced=1, visits=3, probes=3,
+                                     saturated=1, select_lower_us=4.192))
+        self.assertEqual([e.x for e in events], [0, 2, 1, 5, 2])
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = [r for r in csv.DictReader(stream) if r["stage"] == "PutDw1"]
+            self.assertEqual([r["dw_hit"] for r in rows], ["1", "1", "0", "0", "0"])
+            self.assertEqual([r["dw_primary_slot"] for r in rows], ["8", "8", "8", "8", "11"])
+            self.assertEqual(rows[3]["dw_saturated"], "1")
+        for i, fields in [(0, dict(dw_primary=5)), (1, dict(dw_visits=2)), (2, dict(dw_forced=False)),
+                          (3, dict(dw_probe=2)), (4, dict(dw_primary=-1))]:
+            bad = events.copy()
+            bad[i] = bad[i]._replace(**fields)
+            with self.assertRaises(ValueError):
+                timer.check_dw_queue(bad, peers, 120, True, issued)
+        for idx, flag in [(2, timer.DW_GROUP), (2, timer.DW_FORCED), (3, 1 << 23), (4, 1 << 20)]:
+            bad = raw.copy()
+            bad[1, idx, 3] ^= flag << 32
+            with self.assertRaisesRegex(ValueError, "queue"):
+                timer.decode(bad)
+        for opened, enabled in [(160, True), (120, False)]:
+            with self.assertRaises(ValueError):
+                timer.check_dw_queue(events, peers, opened, enabled, issued)
+        with self.assertRaises(ValueError):
+            timer.check_dw_queue(events, peers, 120, True, dict.fromkeys(issued, 160))
+
     def test_dw_continuation(self):
         raw = np.zeros((96, 6, 4), dtype=np.int64)
         raw[:, 0] = timer.PROTOCOL, 0, 100, 900
@@ -1055,13 +1104,17 @@ class TimerTest(unittest.TestCase):
         self.assertIn("kDwGroup = 1u << 30", header)
         self.assertIn("kDwRoute = 1u << 29", header)
         self.assertIn("kDwContinue = 1u << 28", header)
+        self.assertIn("kDwQueue = 1u << 27", header)
+        self.assertIn("kDwForced = 1u << 26", header)
+        self.assertEqual((timer.DW_QUEUE, timer.DW_FORCED), (1 << 27, 1 << 26))
         self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
             set(timer.NAMES.values())
             | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight"}
-            | {"DwGroup", "DwRoute", "DwContinue", "PackAssist", "DxAssist", "CastOpen", "JointDp", "DxStream", "DxStride"},
+            | {"DwGroup", "DwRoute", "DwContinue", "DwQueue", "DwForced"}
+            | {"PackAssist", "DxAssist", "CastOpen", "JointDp", "DxStream", "DxStride"},
         )
 
     def test_device_writer(self):
