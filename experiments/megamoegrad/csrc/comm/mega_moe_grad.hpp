@@ -205,8 +205,30 @@ struct Returns {
         return false;
     }
 
+    __aicore__ static bool dw_ready(const Expert& e, uint32_t part, uint32_t i)
+    {
+        const uint32_t cols = part == kDw2 ? e.q : 2 * e.j;
+        const uint32_t first = part == kDw2 ? 0 : 2 * e.j * e.q;
+        return pipeline::complete(e.dw_done + first + i * cols, cols);
+    }
+
     template <typename Timer>
-    __aicore__ bool issue_return(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer)
+    __aicore__ void submit(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer,
+                           uint32_t part, uint32_t mask)
+    {
+        auto& job = jobs[part];
+        const uint32_t i = job.index(mask);
+        asc_sync_data_barrier(DSB_DDR);
+        timer.begin();
+        send(a, w, e, part, i);
+        constexpr uint32_t stages[] = {timing::kPutDw2, timing::kPutDp, timing::kPutDx, timing::kPutDw1};
+        timer.end(stages[part], e.slot, i, part == kDw2 || part == kDw1 ? 128 : e.count(i));
+        job.pop(mask);
+    }
+
+    template <typename Timer>
+    __aicore__ bool issue_return(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer,
+                                 Returns* next, bool& diverted)
     {
         for (uint32_t part = 0; part < 4; ++part) {
             auto& job = jobs[part];
@@ -214,17 +236,30 @@ struct Returns {
                 uint32_t i = job.index(mask);
                 const bool weight = part == kDw2 || part == kDw1;
                 if (weight) {
-                    uint32_t cols = part == kDw2 ? e.q : 2 * e.j;
-                    uint32_t first = part == kDw2 ? 0 : 2 * e.j * e.q;
-                    if (!pipeline::complete(e.dw_done + first + i * cols, cols)) continue;
+                    if (!dw_ready(e, part, i)) continue;
+                    // Only replace an already eligible dW. Odd cores probe one
+                    // adjacent replica, then owe the original order one dW.
+                    // Keep the physical stripe, window and completion together.
+                    if ((block_idx & 1u) && !diverted && next && a.config.num_ranks > 2 &&
+                        next->initialized && !next->inputs.bits && next->jobs[part].bits) {
+                        const auto base = a.local_base();
+                        const uint32_t j = e.slot - e.local;
+                        const uint32_t src = w.replica_request.load(base, j);
+                        const uint32_t dst = w.replica_request.load(base, j + 1);
+                        if (src && dst && (src - 1) / e.local != (dst - 1) / e.local) {
+                            Expert other(a, w, e.slot + 1);
+                            const uint32_t bits = next->jobs[part].bits;
+                            if (dw_ready(other, part, next->jobs[part].index(bits))) {
+                                next->submit(a, w, other, timer, part, bits);
+                                diverted = true;
+                                return true;
+                            }
+                        }
+                    }
+                    diverted = false;
                 } else if (part == kDp ? !load(&e.block[i].dp) : load(&e.block[i].dx) != kDxShards)
                     continue;
-                asc_sync_data_barrier(DSB_DDR);
-                timer.begin();
-                send(a, w, e, part, i);
-                constexpr uint32_t stages[] = {timing::kPutDw2, timing::kPutDp, timing::kPutDx, timing::kPutDw1};
-                timer.end(stages[part], e.slot, i, weight ? 128 : e.count(i));
-                job.pop(mask);
+                submit(a, w, e, timer, part, mask);
                 return true;
             }
         }
@@ -254,6 +289,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
         const uint32_t count = local - first < kSlotsPerWindow ? local - first : kSlotsPerWindow;
         Returns queue[2 * kSlotsPerWindow]{};
         uint32_t done = 0, opened = 0;
+        bool diverted = false;
         // Only replicas are unlocked initially. Drop exhausted inputs from the
         // priority scan so long dW tails do not repeatedly probe every slot.
         uint32_t pending = all(count), burst = 0;
@@ -286,7 +322,9 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                     done |= 1u << i;
                     progress = true;
                 } else if (!progress) {
-                    progress = queue[i].issue_input(a, w, e, timer) || queue[i].issue_return(a, w, e, timer);
+                    Returns* next = i + 1 < count ? &queue[i + 1] : nullptr;
+                    progress = queue[i].issue_input(a, w, e, timer) ||
+                               queue[i].issue_return(a, w, e, timer, next, diverted);
                 }
                 if (!queue[i].inputs.bits) pending &= ~(1u << i);
             }
