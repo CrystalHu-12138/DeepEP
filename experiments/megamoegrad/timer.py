@@ -20,6 +20,7 @@ INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
 PACK_ASSIST = 1 << 30  # Routed input shard won by idle AIV1.
 DX_ASSIST = 1 << 30  # Routed PutDx won by idle AIV1.
 CAST_OPEN = 1 << 30  # GetPair admitted by completed replica casts and reductions.
+JOINT_DP = 1 << 29  # One PutDx completion also covers the matching FP32 dP stripe.
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
 ACTIVATIONS = ("Activation", "ActivationGrad")
@@ -177,6 +178,13 @@ class Event(NamedTuple):
     dw_workers: int = 0
     dw_continued: bool = False
     cast_open: bool = False
+    joint_dp: bool = False
+    stripe_rows: int = 0
+
+    @property
+    def result_mask(self):
+        """Physical completion bits for dX (1), dP (2), or both (3)."""
+        return 3 if self.joint_dp else 1 if self.stage == "PutDx" else 2 if self.stage == "PutDp" else 0
 
     @property
     def duration_us(self):
@@ -247,13 +255,18 @@ def decode(raw):
                 raise ValueError(f"bad timer event on rank {rank} lane {lane} index {index}")
             x = coords & 0xFFFFFFFF
             assisted = stage in INPUT_PACKS and bool(x & PACK_ASSIST)
+            joint = stage == "PutDx" and bool(x & JOINT_DP)
             if stage == "PutDx":
                 assisted = bool(x & DX_ASSIST)
                 if assisted and (lane % 3 != 2 or issue or slot < 0 or coords >> 32 != 256 or x & PANEL_SIMD):
                     raise ValueError(f"invalid assisted PutDx on rank {rank} lane {lane} index {index}")
                 if not assisted and lane % 3 != 1:
                     raise ValueError(f"invalid PutDx lane on rank {rank} lane {lane} index {index}")
-                x &= ~DX_ASSIST
+                if joint and (issue or slot < 0 or coords >> 32 != 256 or x & PANEL_SIMD or not 8 <= lanes // 3 <= 32):
+                    raise ValueError(f"invalid joint PutDx on rank {rank} lane {lane} index {index}")
+                x &= ~(DX_ASSIST | JOINT_DP)
+            elif stage == "PutDp" and (lane % 3 != 1 or x & (DX_ASSIST | JOINT_DP)):
+                raise ValueError(f"invalid standalone PutDp on rank {rank} lane {lane} index {index}")
             elif assisted:
                 if lane % 3 != 2 or slot < 0 or stage == "PackX" or issue or not (x & PANEL_SIMD):
                     raise ValueError(f"invalid AIV1 input pack on rank {rank} lane {lane} index {index}")
@@ -281,6 +294,8 @@ def decode(raw):
                 if issue or lane % 3 != 1 or slot < 0 or not 0 < y <= 256:
                     raise ValueError("invalid cast-open GetPair")
                 event = event._replace(x=x & ~CAST_OPEN, cast_open=True)
+            if stage in ("PutDx", "PutDp"):
+                event = event._replace(joint_dp=joint, stripe_rows=(y + lanes // 3 - 1 - event.core) // (lanes // 3))
             if stage in DW_PUTS and y & (DW_ROUTE | DW_CONTINUE):
                 groups = 4 if y & DW_GROUP else 1
                 continued = bool(y & DW_CONTINUE)
@@ -337,29 +352,55 @@ def check_dw_returns(events, hidden, intermediate, replicas, expected_groups=Non
         raise ValueError(f"unexpected dW transfer {next(iter(seen))}")
 
 
+def row_return_stats(events, hidden):
+    """Count logical payload bytes and sum physical worker service once per event."""
+    dx = dp = joint = dx_rows = dp_rows = cycles = 0
+    for e in events:
+        if e.stage not in ("PutDx", "PutDp"):
+            continue
+        cycles += e.end_cycle - e.start_cycle
+        if e.result_mask & 1:
+            dx += 1
+            dx_rows += e.stripe_rows
+        if e.result_mask & 2:
+            dp += 1
+            dp_rows += e.stripe_rows
+        joint += e.joint_dp
+    return dict(dx=dx, dp=dp, joint=joint, physical=dx+dp-joint, joint_fraction=joint/dx if dx else 0,
+                dx_bytes=dx_rows * hidden * 2, dp_bytes=dp_rows * 4, service_cycles=cycles)
+
+
 def validate_dx_returns(events, *, rows, workers, assist=True):
     """Audit one rank/step, with routed row counts in home then replica order."""
     local = len(rows) // 2
     if not local or len(rows) != 2 * local or workers < 1 or min(rows) < 0:
         raise ValueError("invalid routed layout")
-    tasks, reductions = {}, {}
+    tasks, dp_ready = {}, {}
+    has_joint = False
+    early_replicas = set()
     for e in events:
-        if e.stage == "ReduceDp":
-            if (e.slot, e.x) in reductions or e.issue or e.lane != "AIV1" or e.core != e.x % workers:
-                raise ValueError("invalid ReduceDp")
-            reductions[e.slot, e.x] = e.end_cycle
-            continue
-        if e.stage not in ("CastDx", "PutDx", "PutDp", "GetPair"):
+        if e.stage not in ("CastDx", "ReduceDp", "PutDx", "PutDp", "GetPair"):
             continue
         if not 0 <= e.slot < len(rows) or not 0 <= e.core < workers or e.issue:
             raise ValueError(f"invalid routed event {e}")
+        if e.cast_open:
+            if e.stage != "GetPair" or e.slot >= local:
+                raise ValueError("invalid cast-open slot")
+            early_replicas.add(e.slot + local)
         count = min(256, rows[e.slot] - 256 * e.x)
+        if e.stage == "ReduceDp":
+            key = e.slot, e.x
+            if (key in dp_ready or count <= 0 or e.x < 0 or e.assisted or e.lane != "AIV1"
+                    or e.core != e.x % workers):
+                raise ValueError(f"invalid ReduceDp {key}")
+            dp_ready[key] = e.end_cycle
+            continue
         cast = e.stage == "CastDx"
         key = e.stage, e.slot, e.x, e.y if cast else e.core
         if key in tasks or count <= 0 or e.x < 0:
             raise ValueError(f"duplicate or invalid event {key}")
-        if e.assisted and not (assist and e.stage == "PutDx" and count == 256
-                               and rows[e.slot] >= 512 and 8 <= workers <= 32):
+        if (e.assisted or e.joint_dp) and not (assist and e.stage == "PutDx" and count == 256
+                                               and rows[e.slot] >= 512 and 8 <= workers <= 32):
             raise ValueError(f"invalid assistance {key}")
         if e.lane != ("AIV1" if cast or e.assisted else "AIV0"):
             raise ValueError(f"invalid lane {key}")
@@ -369,6 +410,12 @@ def validate_dx_returns(events, *, rows, workers, assist=True):
         elif e.y != count:
             raise ValueError(f"invalid row count {key}")
         tasks[key] = e
+        if e.joint_dp:
+            has_joint = True
+            dp_key = "PutDp", e.slot, e.x, e.core
+            if dp_key in tasks:
+                raise ValueError(f"duplicate dP result {dp_key}")
+            tasks[dp_key] = e
     # Use logical coordinates, since the sibling may finish out of order.
     released, produced = defaultdict(int), defaultdict(int)
     modes = {}
@@ -376,26 +423,29 @@ def validate_dx_returns(events, *, rows, workers, assist=True):
         for s in reversed(range(len(rows))):
             for b in range((rows[s] + 255) // 256):
                 ready = max(tasks["CastDx", s, b, k].end_cycle for k in range(4))
+                # A cast-open excerpt can omit home reductions. A joint
+                # trace must include both producers for every routed block.
+                reduced = dp_ready[s, b] if has_joint or s in early_replicas else dp_ready.get((s, b), 0)
+                if s >= local:
+                    produced[s-local] = max(produced[s-local], ready, reduced)
                 for c in range(workers):
                     dx = tasks["PutDx", s, b, c]
                     dp = tasks["PutDp", s, b, c]
                     get = tasks["GetPair", s, b, c]
                     if dx.start_cycle < ready:
                         raise ValueError(f"premature PutDx {s, b, c}")
+                    if dp.start_cycle < reduced:
+                        raise ValueError(f"premature PutDp {s, b, c}")
                     if s >= local:
-                        if get.cast_open:
-                            raise ValueError("cast-open flag on replica")
                         key = s - local, c
                         released[key] = max(released[key], dx.end_cycle, dp.end_cycle)
-                        produced[s-local] = max(produced[s-local], ready)
                     elif modes.setdefault((s, c), get.cast_open) != get.cast_open:
                         raise ValueError("mixed home gates")
                     elif get.cast_open:
                         n = rows[s + local]
-                        if not 512 <= n <= 8192 or n % 256:
+                        if not assist or not 2 <= n // 256 <= 32 or n % 256:
                             raise ValueError("unsupported cast-open geometry")
-                        reduced = max(reductions[s+local, j] for j in range(n//256))
-                        if get.start_cycle < max(produced[s], reduced):
+                        if get.start_cycle < produced[s]:
                             raise ValueError("premature cast-open home")
                     elif get.start_cycle < released[s, c]:
                         raise ValueError(f"premature home GetPair {s, b, c}")
@@ -489,8 +539,9 @@ def _details(e):
                 dw_workers=e.dw_workers,
                 dw_continued=int(e.dw_continued),
             )
-        elif e.stage == "PutDx":
-            args.update(assisted=e.assisted, stripe_owner=e.core)
+        elif e.stage in ("PutDx", "PutDp"):
+            args.update(assisted=e.assisted, stripe_owner=e.core, joint_dp=int(e.joint_dp),
+                        result_mask=e.result_mask, stripe_rows=e.stripe_rows)
     elif e.stage in ("ReduceDw1", "ReduceDw2"):
         args.update(contributor=e.x)
     return args
@@ -569,7 +620,8 @@ def export_trace(raw, directory, step=1):
     with stem.with_suffix(".csv").open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
         fields = Event._fields.index("issue")
-        details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued", "cast_open")
+        details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued",
+                   "cast_open", "joint_dp", "result_mask", "stripe_rows")
         writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", *details))
         for e in events:
             args = _details(e)

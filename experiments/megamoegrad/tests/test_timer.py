@@ -239,9 +239,11 @@ class TimerTest(unittest.TestCase):
                 timer.decode(bad)
         # Only an actual transfer on the same lane breaks the dW chain.
         raw[2, 0, 1] = 1
-        raw[2, 2] = 160, 205, (8 << 32) | ids["PutDx"], (256 << 32) | timer.DX_ASSIST
-        self.assertEqual(sum(e.dw_continued for e in timer.decode(raw)), 2)
-        raw[1, 2] = 120, 200, (8 << 32) | ids["PutDx"], 256 << 32
+        raw[2, 2] = 160, 205, (8 << 32) | ids["PutDx"], (256 << 32) | timer.DX_ASSIST | timer.JOINT_DP
+        events = timer.decode(raw)
+        self.assertEqual(sum(e.dw_continued for e in events), 2)
+        self.assertEqual([e.result_mask for e in events if e.assisted], [3])
+        raw[1, 2] = 120, 200, (8 << 32) | ids["PutDx"], (256 << 32) | timer.JOINT_DP
         with self.assertRaisesRegex(ValueError, "dW ownership"):
             timer.decode(raw)
 
@@ -352,6 +354,133 @@ class TimerTest(unittest.TestCase):
         raw[2, 0, 1] = 1
         with self.assertRaisesRegex(ValueError, "cast-open"):
             timer.decode(raw)
+
+    def test_joint_dp(self):
+        raw = np.zeros((24, 24, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 1200
+        raw[:, 1, 1] = range(len(raw))
+        raw[:, 1, 2] = 1
+        ids = {stage: code for code, stage in timer.NAMES.items()}
+
+        def emit(lane, stage, start, duration, x, y=256):
+            i = raw[lane, 0, 1] + 2
+            raw[lane, i] = start, start+duration, (slot << 32) | ids[stage], (y << 32) | x
+            raw[lane, 0, 1] += 1
+
+        for slot in (1, 0):
+            for b in range(2):
+                base = (100 if slot else 600) + b*200
+                for c in range(8):
+                    lane = 3*c+1
+                    emit(lane, "GetPair", base, 10, b)
+                    if c == b:
+                        emit(lane+1, "ReduceDp", base+20, 5, b, 1)
+                    if c//4 == b:
+                        emit(lane+1, "CastDx", base+30, 5, b, c%4)
+                    flags = timer.DX_ASSIST if c%2 else 0
+                    if c%4 == 3:
+                        emit(lane, "PutDp", base+40, 11, b)
+                    else:
+                        flags |= timer.JOINT_DP
+                    emit(lane+c%2, "PutDx", base+60, 23, b | flags)
+        events = timer.decode(raw)
+
+        def check(items):
+            timer.validate_dx_returns(items, rows=[512,512], workers=8)
+
+        check(events)
+        stats = timer.row_return_stats(events, 3584)
+        self.assertEqual(stats, dict(dx=32, dp=32, joint=24, physical=40, joint_fraction=0.75,
+                                     dx_bytes=1024*3584*2, dp_bytes=1024*4, service_cycles=32*23+8*11))
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = [r for r in csv.DictReader(stream) if r["stage"] in ("PutDx", "PutDp")]
+            self.assertEqual(len(rows), 40)
+            self.assertEqual(sum(int(r["joint_dp"]) for r in rows), 24)
+            self.assertEqual(sum(int(r["end_cycle"])-int(r["start_cycle"]) for r in rows), stats["service_cycles"])
+            for r in rows:
+                self.assertEqual(int(r["stripe_rows"]), 32)
+                mask = 3 if int(r["joint_dp"]) else 1 if r["stage"] == "PutDx" else 2
+                self.assertEqual(int(r["result_mask"]), mask)
+        joint = next(e for e in events if e.joint_dp and e.assisted)
+        self.assertEqual((joint.stage, joint.lane, joint.x, timer._track(joint)), ("PutDx", "AIV1", 0, 4))
+        extra = joint._replace(stage="PutDp", lane="AIV0", assisted=False, joint_dp=False)
+        for items in ([extra, *events], [*events, extra], [e for e in events if e.stage != "ReduceDp"]):
+            with self.assertRaises(ValueError):
+                check(items)
+        for stage, end, error in (("ReduceDp", 170, "premature PutDp"), ("CastDx", 170, "premature PutDx"),
+                                  ("PutDx", 601, "premature home")):
+            target = joint if stage == "PutDx" else next(e for e in events if e.stage == stage and e.slot == 1)
+            with self.assertRaisesRegex(ValueError, error):
+                check([e._replace(end_cycle=end) if e is target else e for e in events])
+        for e in (joint, next(e for e in events if e.stage == "PutDp")):
+            bad = raw.copy()
+            lane = 3*e.core + 1 + int(e.assisted)
+            bad[lane, e.index+2, 3] = (128 << 32) | timer.JOINT_DP | (timer.DX_ASSIST if e.assisted else 0)
+            with self.assertRaises(ValueError):
+                timer.decode(bad)
+
+    def test_cast_open_joint_returns(self):
+        # Half the workers open the home while AIV1 is about to return
+        # replica dX+dP. The rest wait for their own AIV0 return queue.
+        workers = 16
+        raw = np.zeros((3*workers, 16, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 500
+        raw[:, 1, 1] = range(len(raw))
+        raw[:, 1, 2] = 1
+        tags = {stage: code for code, stage in timer.NAMES.items()}
+
+        def emit(lane, stage, slot, x, start, y=256):
+            i = raw[lane, 0, 1]+2
+            raw[lane, i] = start, start+5, (slot << 32) | tags[stage], (y << 32) | x
+            raw[lane, 0, 1] += 1
+
+        for core in range(workers):
+            a = 3*core+1
+            early = core < workers//2
+            for b in range(2):
+                emit(a, "GetPair", 1, b, 110+b*10)
+            if core < 8:
+                emit(a+1, "CastDx", 1, core//4, 145+core, core%4)
+            if core < 2:
+                emit(a+1, "ReduceDp", 1, core, 160+core, 1)
+            for b in range(2):
+                emit(a+int(early), "PutDx", 1, b | timer.JOINT_DP | (timer.DX_ASSIST if early else 0), 200+b*15)
+            for b in range(2):
+                emit(a, "GetPair", 0, b | (timer.CAST_OPEN if early else 0), (180 if early else 260)+b*10)
+            if core < 2:
+                emit(a+1, "ReduceDp", 0, core, 300+core, 1)
+            if core < 8:
+                emit(a+1, "CastDx", 0, core//4, 310+core, core%4)
+            for b in range(2):
+                emit(a, "PutDx", 0, b | timer.JOINT_DP, 340+b*10)
+        events = timer.decode(raw)
+
+        def check(items):
+            timer.validate_dx_returns(items, rows=[512,512], workers=workers)
+
+        check(events)
+        self.assertEqual(sum(e.cast_open for e in events), 16)
+        stats = timer.row_return_stats(events, 2048)
+        self.assertEqual((stats["dx"],stats["dp"],stats["physical"],stats["service_cycles"]), (64,64,64,320))
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(sum(r["cast_open"] == "1" for r in rows), 16)
+            self.assertEqual(sum(r["result_mask"] == "3" for r in rows), 64)
+        for stage in ("ReduceDp", "CastDx"):
+            # A late producer for a different core still blocks early GetPair.
+            with self.assertRaisesRegex(ValueError, "premature cast-open"):
+                check([e._replace(end_cycle=185) if e.slot == 1 and e.stage == stage and e.x == 1 else e
+                       for e in events])
+        with self.assertRaisesRegex(ValueError, "mixed home gates"):
+            check([e._replace(cast_open=False) if e.cast_open and e.x == 1 else e for e in events])
+        with self.assertRaisesRegex(ValueError, "premature home"):
+            check([e._replace(cast_open=False) for e in events])
+        with self.assertRaisesRegex(ValueError, "missing routed event"):
+            check([e for e in events if not (e.slot == 1 and e.stage == "PutDx" and e.assisted)])
 
     def test_replica_dx_gate(self):
         events = []
@@ -727,6 +856,8 @@ class TimerTest(unittest.TestCase):
         self.assertIn("kPackAssist = 1u << 30", header)
         self.assertIn("kDxAssist = 1u << 30", header)
         self.assertEqual(timer.DX_ASSIST, 1 << 30)
+        self.assertIn("kJointDp = 1u << 29", header)
+        self.assertEqual(timer.JOINT_DP, 1 << 29)
         self.assertIn(f"kBf16Weight = {timer.BF16_WEIGHT};", header)
         self.assertIn("kDwGroup = 1u << 30", header)
         self.assertIn("kDwRoute = 1u << 29", header)
@@ -737,7 +868,7 @@ class TimerTest(unittest.TestCase):
             set(re.findall(r"timing::k(\w+)", source)),
             set(timer.NAMES.values())
             | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight"}
-            | {"DwGroup", "DwRoute", "DwContinue", "PackAssist", "DxAssist", "CastOpen"},
+            | {"DwGroup", "DwRoute", "DwContinue", "PackAssist", "DxAssist", "CastOpen", "JointDp"},
         )
 
     def test_device_writer(self):

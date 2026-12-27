@@ -1,4 +1,4 @@
-"""Exercise grouped dW and assisted dX through the real queues and DMA address loops."""
+"""Exercise grouped dW and joint or independent dX/dP through the real queues and DMA address loops."""
 
 from pathlib import Path
 import subprocess
@@ -28,6 +28,7 @@ struct Credits {
 #define kCopyFull copy_full[sub_block]
 struct Copy { uint64_t src, dst; };
 std::vector<Copy> copies;
+std::vector<Copy> stores;
 uint64_t bank[2];
 bool active;
 unsigned fences, next_slot[2];
@@ -37,6 +38,11 @@ template<unsigned Src, unsigned Dst> struct PipeEvent {
     void notify() const { assert(active && busy && !id && kCopyFull.empty()); }
     void wait() const { ++fences; busy = false; }
 };
+void asc_store_dev(unsigned* p, unsigned value) {
+    if (!active) { *p = value; return; }
+    stores.push_back({value, uint64_t(p)});
+    busy = true;
+}
 constexpr unsigned chunk = 32768;
 unsigned expected_bytes = chunk;
 void asc_copy_gm2ub(uint8_t* ub, uint8_t* from, unsigned bytes) {
@@ -272,6 +278,138 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
     assert(std::all_of(t.seen.begin(), t.seen.end(), [](bool bit){return bit;}));
 }
 
+struct RowTrace {
+    static constexpr bool kEnabled = false;
+    const KernelArgs& a;
+    const Workspace& w;
+    const Expert& e;
+    unsigned dx = 0, dp = 0, joint = 0;
+    void begin() {
+        assert(!active && !busy && copies.empty() && stores.empty());
+        assert(kUbEmpty.empty() && kCopyFull.empty());
+        next_slot[sub_block] = 0;
+        active = true;
+    }
+    void end(unsigned stage, unsigned slot, unsigned x, unsigned n) {
+        assert(active && !busy && kUbEmpty.empty() && kCopyFull.empty());
+        const bool put_x = stage == timing::kPutDx;
+        const bool both = x & timing::kJointDp;
+        const unsigned b = x & ~(timing::kDxAssist | timing::kJointDp);
+        assert(slot == e.slot && b < 3 && n == e.count(b));
+        assert(put_x || (stage == timing::kPutDp && !both && !sub_block));
+        assert(bool(x & timing::kDxAssist) == bool(sub_block));
+        assert(!both || (n == B && e.block[b].dp && e.block[b].dx == kDxShards));
+        if (put_x) { assert(!(dx & (1u<<b))); dx |= 1u<<b; }
+        if (!put_x || both) { assert(!(dp & (1u<<b))); dp |= 1u<<b; }
+        joint += both;
+        unsigned k = 0;
+        for (unsigned r = block_idx; r < n; r += e.workers, ++k) {
+            unsigned i = b*B+r, route = (i^7)*8 + (5*i)%8;
+            uint64_t peer = a.peers[(i*3+2)%8];
+            if (put_x) {
+                assert(copies.at(k).src == e.panel(b).pair + r*2*e.h);
+                assert(copies.at(k).dst == w.dx.address(peer,route));
+            }
+            if (!put_x || both) {
+                assert(stores.at(k).src == (0x80000000u ^ (i*0x9e3779b9u)));
+                assert(stores.at(k).dst == w.dp.address(peer,route));
+            }
+        }
+        assert(copies.size() == (put_x ? k : 0) && stores.size() == (!put_x || both ? k : 0));
+        copies.clear();
+        stores.clear();
+        active = false;
+    }
+};
+
+void check_joint(unsigned slot, unsigned workers) {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = H;
+    c.intermediate_hidden = I;
+    c.num_aic = workers;
+    c.num_local_experts = 1;
+    c.num_ranks = c.num_topk = 8;
+    c.num_rows = 2*B+13;
+    c.num_max_tokens_per_rank = 3*B;
+    a.gate = 512;
+    Workspace w(a);
+    std::vector<unsigned> controls(w.arena.control_bytes/4), words(3*B);
+    std::vector<layout::SourceRow> rows(c.num_rows);
+    unsigned starts[] = {0, slot ? 0u : c.num_rows, c.num_rows};
+    a.scratch = uint64_t(controls.data());
+    a.rows = uint64_t(rows.data());
+    a.peers[0] = uint64_t(starts)-w.expert_start.offset;
+    for (unsigned i = 1; i < 8; ++i) a.peers[i] = uint64_t(i)<<40;
+    for (unsigned i = 0; i < rows.size(); ++i) {
+        rows[i] = {slot,(i*3+2)%8,i^7,(5*i)%8};
+        words[i] = 0x80000000u ^ (i*0x9e3779b9u);
+    }
+    Expert e(a,w,slot);
+    // Only the source dP words need backing storage. dX uses address probes.
+    e.panels = uint64_t(words.data()) - (e.panel(0).dp-e.panels);
+    e.stride = B*sizeof(unsigned);
+    expected_bytes = H*2;
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        std::fill(controls.begin(), controls.end(), 0u);
+        for (block_idx = 0; block_idx < workers; ++block_idx) {
+            Returns q{};
+            q.initialized = true;
+            q.jobs[kDx].init(3);
+            q.jobs[kDp].init(3);
+            Window extra{};
+            extra.init(2);
+            unsigned budget = 1;
+            RowTrace t{a,w,e};
+            DwPipe pipe;
+            auto issue = [&] { return q.issue_return(a,w,e,t,0,budget,&pipe); };
+            auto arm = [&] {
+                if (workers != 32 || pipe.next != 2) return;
+                // Leave a grouped dW write outstanding in slot zero on AIV0.
+                assert(!sub_block && !busy && !active && kUbEmpty.empty());
+                active = true;
+                next_slot[0] = 0;
+                expected_bytes = chunk;
+                transfer<Transfer::kWindow>(a,w,1ull<<42,1ull<<44,(workers/4)*chunk,0,1,2,&pipe.next);
+                assert(copies.size() == 1 && busy && pipe.next == 1);
+                copies.clear();
+                active = false;
+                expected_bytes = H*2;
+            };
+            for (unsigned b = 0; b < 3; ++b) e.block[b].dx = e.block[b].dp = 0;
+            for (unsigned b = 0; b < 3; ++b) {
+                const bool helper = b < 2 && ((block_idx+b)%2);
+                e.block[b].dp = mode != 1;
+                e.block[b].dx = kDxShards - (mode == 2);
+                if (mode == 2) {
+                    arm();
+                    assert(issue() && !q.can_open_home() && pipe.next == 2 && !busy);
+                    e.block[b].dx = kDxShards;
+                }
+                arm();
+                if (helper) {
+                    sub_block = 1;
+                    assert(assist_dx(extra,a,w,e,t));
+                    sub_block = 0;
+                }
+                assert(issue());
+                const bool held = workers == 32 && helper;
+                assert(pipe.next == (held ? 1u : 2u) && busy == held);
+                assert(kUbEmpty.ready[0] == held && kUbEmpty.ready[1] == held);
+                if (mode == 1 || (!mode && b == 2)) {
+                    assert(!q.can_open_home());
+                    e.block[b].dp = 1;
+                    assert(issue() && pipe.next == 2 && !busy);
+                }
+                if (b < 2 && !helper) assert(!assist_dx(extra,a,w,e,t));
+            }
+            assert(q.can_open_home() && q.complete(a,w,e) && budget == 1);
+            assert(pipe.next == 2 && !busy);
+            assert(t.dx == 7 && t.dp == 7 && t.joint == (mode ? 0u : 2u));
+        }
+    }
+}
+
 int main() {
     check(3584, 1792, 32, 8, 4);
     check<false>(3584, 1792, 32, 8, 4);
@@ -281,6 +419,9 @@ int main() {
     check(3584, 1792, 31, 8, 1);
     check(16640, 1280, 16, 5, 4);  // A compacted window exceeds 32 private jobs.
     check(256, 256, 32, 8, 1);
+    check_joint(0,32);
+    check_joint(1,32);
+    check_joint(1,13);
 }
 """
 

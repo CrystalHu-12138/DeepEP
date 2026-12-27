@@ -24,6 +24,8 @@ bool lane_busy[2];
 void asc_sync() { busy = false; }
 void asc_sync_data_barrier(unsigned) {}
 template <class T> T asc_load_dev(T* p) { return *p; }
+// A sibling thread may publish completion bits with asc_atomic_or.
+unsigned asc_load_dev(unsigned* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
 template <class T> void asc_store_dev(T* p, T value) { *p = value; }
 unsigned asc_atomic_add(unsigned* p, unsigned n) { auto v = *p; *p += n; return v; }
 unsigned asc_atomic_or(unsigned* p, unsigned n) { return __atomic_fetch_or(p,n,__ATOMIC_SEQ_CST); }
@@ -150,7 +152,7 @@ struct CommTimer {
         if (stage == timing::kPackDyTokens || stage == timing::kPackXTokens) assert(single_slot == bool(sub_block));
         events.emplace_back(stage, slot);
         coords.emplace_back(x, y);
-        if (stage == timing::kPutDp) dp[slot] = true;
+        if (stage == timing::kPutDp || (stage == timing::kPutDx && (x & timing::kJointDp))) dp[slot] = true;
         if (stage == timing::kPutDx) dx[slot] = true;
         if (stage == timing::kPutDw1) ++returned[slot];
     }
@@ -160,8 +162,23 @@ void send_weight(const KernelArgs&, const Workspace&, unsigned j, unsigned part,
     weights.push_back(2 * j + part);
 }
 void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned b, CommTimer& timer, bool early=false) {
-    assert(!early); // The communication fixtures below use one-block replicas.
     assert(!pipe_live);
+    if (e.blocks > 1) {
+        assert(early == !e.replica && !e.block[b].arrived);
+        if (early) {
+            Expert rep(a,w,e.slot+e.local);
+            assert(!timer.dx[rep.slot] && !timer.dp[rep.slot]);
+            for (unsigned i = 0; i < rep.blocks; ++i)
+                assert(rep.block[i].dx == kDxShards && rep.block[i].dp);
+        } else std::fill_n(e.dw_done, 6*e.q*e.j, 1u);
+        e.block[b].arrived = e.workers;
+        e.block[b].dx = kDxShards;
+        // Hold the first reduction until dW starts to exercise drain on GetPair.
+        e.block[b].dp = !e.replica || b != 0;
+        timer.end(timing::kGetPair,e.slot,b | (early ? timing::kCastOpen : 0),e.count(b));
+        return;
+    }
+    assert(!early);
     assert(b == 0 && !e.block[b].arrived);
     if (!e.replica) {
         const auto rep = e.slot + e.local;
@@ -178,14 +195,16 @@ void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned
     if (e.replica) std::fill_n(e.dw_done, 6 * e.q * e.j, 1u);
 }
 void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i,
-          unsigned, unsigned shift, unsigned* next) {
+          unsigned, unsigned shift, unsigned* next, bool joint = false) {
     if (next) {
         assert((part == kDw1 || part == kDw2) && shift == 2 && e.replica && (*next != 2) == pipe_live);
         *next = 1;
         pipe_live = true;
     } else assert(!pipe_live);
+    if (joint) assert(part == kDx && e.block[i].dp && e.block[i].dx == kDxShards);
     if (shift) {
         assert(shift == 2 && e.replica);
+        if (e.blocks > 1 && part == kDw2) e.block[0].dp = 1;
         return;
     }
     if (e.slot == e.local && part == kDw2 && i == 0)
@@ -337,7 +356,7 @@ void check_pack_lanes(unsigned rows, unsigned workers, bool saved, bool replica,
             assert(late.events[i].second == unsigned(replica));
             assert(late.coords[i].first == (timing::kDxAssist | (i == 2 ? 0 : i-1)));
         }
-        assert(!e.block[1].dx_claimed);
+        assert(!e.block[1].row_claim[1]);
     }
     sub_block = 0;
 }
@@ -358,21 +377,44 @@ void check_dx_contention() {
     a.scratch = uint64_t(controls.data());
     a.peers[0] = uint64_t(starts) - w.expert_start.offset;
     Expert e(a,w,0);
+    for (unsigned b = 0; b < e.blocks; ++b) {
+        e.block[b].dx = kDxShards;
+        e.block[b].dp = 1;
+    }
     std::vector<unsigned> wins[2] = {std::vector<unsigned>(e.blocks),std::vector<unsigned>(e.blocks)};
     std::atomic<bool> start{false};
     std::vector<std::thread> lanes;
     for (unsigned i = 0; i < 64; ++i) lanes.emplace_back([&,i] {
         block_idx = i/2;
+        CommTimer t;
         while (!start.load()) std::this_thread::yield();
-        for (unsigned b = 0; b < e.blocks; ++b) {
-            if (claim_dx(e,b)) asc_atomic_or(&wins[i%2][b],1u << block_idx);
-            if (!((i+b)%7)) std::this_thread::yield();
+        if (i % 2) {
+            Window help{};
+            help.init(e.blocks);
+            while (help.bits) assist_dx(help,a,w,e,t);
+        } else {
+            Returns q{};
+            unsigned diverted = 1;
+            assert(!q.complete(a,w,e));
+            q.inputs.init(0);
+            while (!q.complete(a,w,e)) {
+                assert(!q.can_open_home());
+                if (!q.issue_return(a,w,e,t,0,diverted)) std::this_thread::yield();
+            }
+            assert(q.can_open_home() && diverted == 1);
+        }
+        for (unsigned j = 0; j < t.events.size(); ++j) {
+            const auto [x,n] = t.coords[j];
+            const unsigned b = x & ~(timing::kJointDp | timing::kDxAssist);
+            assert(t.events[j].first == timing::kPutDx && n == B && b < e.blocks);
+            assert((x & timing::kJointDp) && bool(x & timing::kDxAssist) == bool(i%2));
+            assert(!(asc_atomic_or(&wins[i%2][b],1u << block_idx) & (1u << block_idx)));
         }
     });
     start.store(true);
     for (auto& lane : lanes) lane.join();
     for (unsigned b = 0; b < e.blocks; ++b) {
-        assert(e.block[b].dx_claimed == ~0u);
+        assert(e.block[b].row_sent[0] == ~0u && e.block[b].row_sent[1] == ~0u);
         assert((wins[0][b] ^ wins[1][b]) == ~0u);
     }
 }
@@ -417,6 +459,25 @@ void check_dx_lanes(unsigned rows, unsigned workers, bool saved, bool replica, u
         }
         probe.inputs.init(1);
         assert(!probe.casts_ready(a,e));
+        probe.inputs.pop(1);
+        // Early admission releases the weights only. Neither stripe can
+        // retire while the sibling still owns the unfinished dX write.
+        block_idx = workers-1;
+        RowStripe pending(e,0);
+        asc_atomic_or(pending.claimed,pending.dx);
+        unsigned budget = 0;
+        CommTimer t;
+        assert(probe.casts_ready(a,e));
+        while (probe.issue_return(a,w,e,t,0,budget)) assert(!probe.complete(a,w,e));
+        assert(probe.jobs[kDx].bits == 1 && probe.jobs[kDp].bits == 1);
+        assert(probe.casts_ready(a,e) && !probe.can_open_home());
+        sub_block = 1;
+        pending.put_dx(a,w,e,0,true,true,t);
+        sub_block = 0;
+        assert(probe.issue_return(a,w,e,t,0,budget));
+        assert(probe.complete(a,w,e) && probe.can_open_home() && !probe.casts_ready(a,e));
+        assert(t.events.size() == e.blocks);
+        for (auto [x,n] : t.coords) assert(n == B && (x & timing::kJointDp));
     }
     unsigned seed = 17;
     for (unsigned trial = 0; trial < 12; ++trial) {
@@ -450,7 +511,10 @@ void check_dx_lanes(unsigned rows, unsigned workers, bool saved, bool replica, u
                 unsigned b = coord & ~timing::kDxAssist;
                 assert(bool(coord & timing::kDxAssist) == bool(lane));
                 assert(b < e.blocks && unique.insert(b).second && n == e.count(b));
-                if (lane) assert(n == B && (e.block[b].dx_sent & (1u << block_idx)));
+                if (lane) {
+                    RowStripe stripe(e,b);
+                    assert(n == B && (*stripe.sent & stripe.dx) && !(*stripe.sent & stripe.dp));
+                }
                 for (unsigned i = block_idx; i < n; i += workers) ++seen[b*B+i];
             }
         }
@@ -460,19 +524,20 @@ void check_dx_lanes(unsigned rows, unsigned workers, bool saved, bool replica, u
         // A delayed AIV1 never authorizes a duplicate or an early AIV0 exit.
         block_idx = workers-1;
         sub_block = 0;
-        e.block[0].dx_claimed = e.block[0].dx_sent = 0;
+        RowStripe stripe(e,0);
+        *stripe.claimed = *stripe.sent = 0;
         Returns r{};
         r.initialized = true;
         r.jobs[kDx].init(1);
         CommTimer t;
         unsigned budget = 0;
-        assert(claim_dx(e,0));
+        assert(!asc_atomic_or(stripe.claimed,stripe.dx));
         for (unsigned i = 0; i < 128; ++i) {
             assert(!r.issue_return(a,w,e,t,0,budget));
             assert(!r.can_open_home() && !r.complete(a, w, e));
         }
         // A different core's completion cannot release this stripe.
-        asc_atomic_or(&e.block[0].dx_sent,1u);
+        asc_atomic_or(stripe.sent,stripe.dx == 1 ? 2u : 1u);
         assert(!r.issue_return(a,w,e,t,0,budget) && !r.can_open_home());
         if (replica) {
             r.inputs.init(1);
@@ -480,7 +545,7 @@ void check_dx_lanes(unsigned rows, unsigned workers, bool saved, bool replica, u
             r.jobs[kDw1].init(1);
             r.jobs[kDw2].init(1);
         }
-        asc_atomic_or(&e.block[0].dx_sent,1u << block_idx);
+        asc_atomic_or(stripe.sent,stripe.dx);
         assert(r.issue_return(a,w,e,t,0,budget) && t.events.empty());
         if (replica) {
             assert(!r.can_open_home());
@@ -495,6 +560,49 @@ void check_dx_lanes(unsigned rows, unsigned workers, bool saved, bool replica, u
             assert(r.issue_return(a,w,e,t,0,budget));
         }
         assert(r.complete(a, w, e));
+        // AIV0 cannot issue a standalone dP until the in-flight owner
+        // confirms which results it actually sent.
+        for (bool joint : {false,true}) {
+            *stripe.claimed = stripe.dx;
+            *stripe.sent = 0;
+            e.block[0].dp = 1;
+            Returns q{};
+            q.initialized = true;
+            q.jobs[kDx].init(1);
+            q.jobs[kDp].init(1);
+            CommTimer log;
+            DwPipe held{1};
+            pipe_live = true;
+            for (unsigned n = 0; n < 32; ++n)
+                assert(!q.issue_return(a,w,e,log,0,budget,&held) && !q.can_open_home() && log.events.empty() && pipe_live);
+            asc_atomic_or(stripe.sent,stripe.dx | (joint ? stripe.dp : 0));
+            assert(q.issue_return(a,w,e,log,0,budget,&held) && q.can_open_home() && q.complete(a,w,e));
+            assert(log.events.size() == !joint && log.dp[e.slot] == !joint);
+            assert(pipe_live == joint && held.next == (joint ? 1u : 2u));
+            held.drain();
+        }
+        // AIV1 can finish a dP result beyond AIV0's current sliding window.
+        if (e.blocks > 32) {
+            RowStripe later(e,32);
+            *later.claimed = *later.sent = 0;
+            e.block[0].dp = 0;
+            e.block[32].dp = 1;
+            Returns q{};
+            q.initialized = true;
+            q.jobs[kDp].init(33);
+            q.jobs[kDx].init(33);
+            q.jobs[kDx].start = 32;
+            q.jobs[kDx].bits = 1;
+            Window helper = q.jobs[kDx];
+            CommTimer log;
+            sub_block = 1;
+            assert(assist_dx(helper,a,w,e,log));
+            sub_block = 0;
+            assert(q.issue_return(a,w,e,log,0,budget) && !q.jobs[kDx].bits && !q.can_open_home());
+            while (!q.jobs[kDp].start) q.jobs[kDp].pop(q.jobs[kDp].bits);
+            assert(q.issue_return(a,w,e,log,0,budget) && q.complete(a,w,e));
+            assert(log.events.size() == 1 && (log.coords.front().first & timing::kJointDp));
+        }
     }
     sub_block = 0;
 }
@@ -681,6 +789,49 @@ void check_mixed_returns() {
     std::fill_n(primary.dw_done, 2, 1u);
     expect(timing::kPutDw2, 2, 0);
     expect(timing::kPutDw2, 3, 1);
+}
+
+void check_cast_joint(unsigned workers) {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = 2048;
+    c.intermediate_hidden = 1024;
+    c.num_local_experts = 1;
+    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = 5*B;
+    c.num_aic = workers;
+    c.num_ranks = 4;
+    a.gate = a.dw1 = a.dw2 = 512;
+    Workspace w(a);
+    std::vector<unsigned> meta((w.return_slot.offset-w.expert_start.offset)/4);
+    a.peers[0] = uint64_t(meta.data()) - w.expert_start.offset;
+    meta[1] = 3*B;
+    meta[2] = 5*B;
+    w.replica_request.store(a.local_base(),2,0);
+    for (block_idx = 0; block_idx < workers; ++block_idx) {
+        std::vector<unsigned> controls(w.arena.control_bytes/4);
+        a.scratch = uint64_t(controls.data());
+        CommTimer t;
+        weights.clear();
+        communicate(a,w,t);
+        assert(!pipe_live);
+        unsigned opens = 0, joint[2]{};
+        bool dw_started = false;
+        for (unsigned i = 0; i < t.events.size(); ++i) {
+            auto [stage,s] = t.events[i];
+            const auto x = t.coords[i].first;
+            if (stage == timing::kPutDw2) dw_started = true;
+            if (stage == timing::kGetPair && !s) {
+                assert(dw_started && !joint[1] && x == (timing::kCastOpen | opens));
+                ++opens;
+            }
+            assert(stage != timing::kPutDp);
+            if (stage == timing::kPutDx) {
+                assert(opens == 3 && x == (timing::kJointDp | joint[s]));
+                ++joint[s];
+            }
+        }
+        assert(joint[0] == 3 && joint[1] == 2);
+    }
 }
 
 // Exercise the real outer progress loop with a full window and a singleton
@@ -964,6 +1115,7 @@ int main() {
     }
     check_peer_progress(false);
     check_peer_progress(true);
+    for (unsigned workers : {16u,20u,32u}) check_cast_joint(workers);
     check_pipe_probes();
     check_mixed_returns();
     check_peer_rotation(8, true);
@@ -1013,7 +1165,7 @@ class PipelineTest(unittest.TestCase):
             start = end
             pack_weight = source[start : source.index("\n}", start) + 2]
             comm = (ROOT / "csrc/comm/mega_moe_grad.hpp").read_text()
-            returns = comm[comm.index("__aicore__ inline bool claim_dx(") : comm.index("__aicore__ inline bool expired")]
+            returns = comm[comm.index("struct RowStripe {") : comm.index("__aicore__ inline bool expired")]
             start = comm.index("template <typename Timer>\n__aicore__ inline void communicate(")
             communicate = comm[start : comm.index("\n}", start) + 2]
             communicate = comm[comm.index("__aicore__ inline uint32_t weight_slot"):start] + communicate

@@ -15,7 +15,7 @@ enum class Transfer : uint32_t { kWindow, kGetPair, kPutDx };
 template <Transfer kOp>
 __aicore__ inline void transfer(const KernelArgs& args, const Workspace& workspace, uint64_t src, uint64_t dst,
                                 uint64_t num_bytes, uint32_t row_begin = 0, uint32_t num_rows = 1, uint32_t shift = 0,
-                                uint32_t* next = nullptr)
+                                uint32_t* next = nullptr, uint64_t dp = 0)
 {
     constexpr bool kWindow = kOp == Transfer::kWindow;
     const auto& config = workspace.config;
@@ -40,6 +40,8 @@ __aicore__ inline void transfer(const KernelArgs& args, const Workspace& workspa
                 const uint64_t route_idx = token_idx * config.num_topk + asc_load_dev(&row->topk_idx);
                 from += row_idx * num_bytes;
                 to = workspace.dx.address(peer, route_idx);
+                if (dp) asc_store_dev(get_ptr<uint32_t>(workspace.dp.address(peer, route_idx)),
+                                      asc_load_dev(get_ptr<uint32_t>(dp) + row_idx));
             }
         }
         for (uint64_t offset = kWindow ? core_idx * kCopyStageBytes : 0; offset < num_bytes; offset += step) {
@@ -159,7 +161,7 @@ struct DwPipe {
 };
 
 __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t part, uint32_t i,
-                            uint32_t owner, uint32_t shift, uint32_t* next)
+                            uint32_t owner, uint32_t shift, uint32_t* next, bool joint = false)
 {
     const auto base = a.local_base();
     if (part == kDp) {
@@ -172,7 +174,8 @@ __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Exper
             asc_store_dev(get_ptr<uint32_t>(w.dp.address(peer, route)), load(src + r));
         }
     } else if (part == kDx) {
-        transfer<Transfer::kPutDx>(a, w, e.panel(i).pair, 0, e.h * 2, e.first + i * B, e.count(i));
+        const auto p = e.panel(i);
+        transfer<Transfer::kPutDx>(a, w, p.pair, 0, e.h * 2, e.first + i * B, e.count(i), 0, nullptr, joint ? p.dp : 0);
     } else {
         uint64_t dst = w.dw.address(a.peers[owner], w.return_slot.load(base, e.slot - e.local));
         const uint64_t bytes = 128ull * (part == kDw2 ? e.h : 2 * e.width) * sizeof(float);
@@ -182,12 +185,38 @@ __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Exper
     if (!next) flush();
 }
 
-// Sibling lanes compete only for rows core + k * workers. AIV0 retains
-// the job until AIV1 drains both MTE stages and flushes the remote stores.
-__aicore__ inline bool claim_dx(const Expert& e, uint32_t b)
+// The first reservation wins. A dX owner can include dP unless AIV0
+// reserved dP earlier. Later reservations must inspect the dX completion
+// mask to learn whether that owner actually returned both results.
+struct RowStripe {
+    __gm__ uint32_t *claimed, *sent;
+    uint32_t dx, dp;
+
+    __aicore__ RowStripe(const Expert& e, uint32_t b)
+    {
+        claimed = e.block[b].row_claim + (block_idx >> 4);
+        sent = e.block[b].row_sent + (block_idx >> 4);
+        dx = 1u << (block_idx & 15);
+        dp = dx << 16;
+    }
+
+    template <typename Timer>
+    __aicore__ void put_dx(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t b,
+                           bool joint, bool assist, Timer& timer) const
+    {
+        asc_sync_data_barrier(DSB_DDR);
+        timer.begin();
+        send(a, w, e, kDx, b, 0, 0, nullptr, joint);
+        timer.end(timing::kPutDx, e.slot, b | (assist ? timing::kDxAssist : 0) | (joint ? timing::kJointDp : 0),
+                  e.count(b));
+        asc_atomic_or(sent, dx | (joint ? dp : 0));
+    }
+};
+
+__aicore__ inline uint32_t pending_row(const Window& job, uint32_t b)
 {
-    const uint32_t bit = 1u << block_idx;
-    return !(asc_atomic_or(&e.block[b].dx_claimed, bit) & bit);
+    const uint32_t offset = b - job.start;
+    return offset < 32 ? job.bits & (1u << offset) : 0;
 }
 
 template <typename Timer>
@@ -197,13 +226,11 @@ __aicore__ inline bool assist_dx(Window& jobs, const KernelArgs& a, const Worksp
         const uint32_t b = jobs.index(mask);
         if (load(&e.block[b].dx) != kDxShards) continue;
         jobs.pop(mask);
-        if (!claim_dx(e, b)) return false;
-        asc_sync_data_barrier(DSB_DDR);
-        timer.begin();
-        // dX keeps the physical row owner, independent of dW grouping.
-        send(a, w, e, kDx, b, 0, 0, nullptr);
-        timer.end(timing::kPutDx, e.slot, b | timing::kDxAssist, e.count(b));
-        asc_atomic_or(&e.block[b].dx_sent, 1u << block_idx);
+        RowStripe stripe(e, b);
+        const uint32_t prior = asc_atomic_or(stripe.claimed, stripe.dx);
+        if (prior & stripe.dx) return false;
+        const bool joint = !(prior & stripe.dp) && load(&e.block[b].dp);
+        stripe.put_dx(a, w, e, b, joint, true, timer);
         return true;
     }
     return false;
@@ -220,8 +247,8 @@ struct Returns {
     // Call after complete() initializes the sliding windows. PutDx for
     // every block implies C5 retirement, hence all readers of the packed
     // W1/W2 alias are done. C4/C6 and PutDw use separate panel/dW storage.
-    // A sibling claim alone never retires kDx. Only its post-flush dx_sent
-    // bit permits this worker to acknowledge that stripe and open the home.
+    // A sibling reservation never retires either result. A joint post-flush
+    // acknowledgement can retire both pending windows on this core.
     __aicore__ bool can_open_home() const
     {
         return !(inputs.bits | jobs[kDp].bits | jobs[kDx].bits);
@@ -287,6 +314,39 @@ struct Returns {
     }
 
     template <typename Timer>
+    __aicore__ bool issue_rows(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer,
+                               uint32_t part, uint32_t b, DwPipe* pipe)
+    {
+        const uint32_t x = pending_row(jobs[kDx], b), p = pending_row(jobs[kDp], b);
+        const bool dx = x && (part == kDx || load(&e.block[b].dx) == kDxShards);
+        const bool dp = p && (part == kDp || load(&e.block[b].dp));
+        RowStripe stripe(e, b);
+        const uint32_t prior = asc_atomic_or(stripe.claimed, (dx ? stripe.dx : 0) | (dp ? stripe.dp : 0));
+        if (prior & stripe.dx) {
+            const uint32_t done = load(stripe.sent);
+            if (!(done & stripe.dx)) return false;
+            asc_sync_data_barrier(DSB_DDR);
+            if (dx) jobs[kDx].pop(x);
+            if (!dp) return true;
+            if (done & stripe.dp) {
+                jobs[kDp].pop(p);
+                return true;
+            }
+        } else if (dx) {
+            // Only a local send reuses AIV0's UB. A sibling acknowledgement
+            // above leaves both dW credits and the next slot intact.
+            if (pipe) pipe->drain();
+            stripe.put_dx(a, w, e, b, dp, false, timer);
+            jobs[kDx].pop(x);
+            if (dp) jobs[kDp].pop(p);
+            return true;
+        }
+        // dP won first or dX was already sent alone. Keep scalar A5.
+        submit(a, w, e, timer, kDp, p, pipe);
+        return true;
+    }
+
+    template <typename Timer>
     __aicore__ void submit(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer, uint32_t part,
                            uint32_t mask, DwPipe* pipe)
     {
@@ -345,11 +405,9 @@ struct Returns {
                 } else {
                     const uint32_t i = job.index(mask);
                     if (part == kDp ? !load(&e.block[i].dp) : load(&e.block[i].dx) != kDxShards) continue;
-                    if (part == kDx && help_dx(a, e) && i < e.rows / B && !claim_dx(e, i)) {
-                        if (!(load(&e.block[i].dx_sent) & (1u << block_idx))) continue;
-                        asc_sync_data_barrier(DSB_DDR);
-                        job.pop(mask);
-                        return true;
+                    if (help_dx(a, e) && i < e.rows / B) {
+                        if (issue_rows(a, w, e, timer, part, i, pipe)) return true;
+                        continue;
                     }
                 }
                 submit(a, w, e, timer, part, mask, pipe);

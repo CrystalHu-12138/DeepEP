@@ -187,7 +187,8 @@ struct Slot {
 struct Block {
     uint32_t arrived, packed, us, z, dp, dx;
     uint32_t claimed[kPackShards];  // AIV0 and its idle AIV1 each try a shard at most once.
-    uint32_t dx_claimed, dx_sent;  // One bit per physical core, home full blocks only.
+    // Each 16-core bank packs dX ownership and standalone dP reservations.
+    uint32_t row_claim[2], row_sent[2];
 };
 
 // All panels in a slot share the same physical stride. Each Wgrad stripe
