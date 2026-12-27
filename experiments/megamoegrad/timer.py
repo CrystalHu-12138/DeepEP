@@ -94,6 +94,12 @@ NAMES = {
     0x10023: "OwnerPublishW1",
     0x10024: "AcceptW2",
     0x10025: "AcceptW1",
+    0x10166: "AckEarly",
+    0x10167: "AckHome",
+    0x10168: "AckSkip",
+    0x10169: "AckScans",
+    0x1016A: "AckDrain",
+    0x1016B: "AckEarlySkip",
 }
 
 # Preserve physical AIV assignment, including assisted routed PutDx on
@@ -172,7 +178,9 @@ METADATA = {
     "ClearReturns": "METADATA_CLEAR_RETURNS",
     "ZeroEmpty": "METADATA_ZERO_EMPTY",
 }
-DYNAMIC = GEMMS | PROLOGUE | SWIGLU | COMBINE | TRANSFERS
+ACK = {"AckEarly": "ACK_SAMPLE", "AckHome": "ACK_HOME", "AckSkip": "ACK_FALLBACK",
+       "AckEarlySkip": "ACK_SAMPLE_FALLBACK", "AckScans": "ACK_SCANS", "AckDrain": "ACK_DRAIN"}
+DYNAMIC = GEMMS | PROLOGUE | SWIGLU | COMBINE | TRANSFERS | ACK
 FAMILIES = DYNAMIC | SYNC | METADATA
 
 
@@ -312,6 +320,11 @@ def decode(raw):
                 x &= 0x7FFFFFFF
             y = coords >> 32
             event = Event(*prefix, index, stage, slot, x, y, start, end, issue, panel_simd, saved_full, grad8, assisted)
+            if stage in ACK and (lane % 3 != 1 or issue or slot < 0 or
+                                 (stage in ("AckEarly", "AckHome") and y & ~x) or
+                                 (stage in ("AckScans", "AckDrain") and slot % 8) or
+                                 (stage == "AckDrain" and y > 1)):
+                raise ValueError("invalid home acknowledgement event")
             if stage.startswith("Owner"):
                 tile = stage.startswith("OwnerTile")
                 if (lane%3 != 1 or slot < 0 or tile != issue
@@ -443,6 +456,83 @@ def check_dw_returns(events, hidden, intermediate, replicas, expected_groups=Non
                     seen.remove(key)
     if seen:
         raise ValueError(f"unexpected dW transfer {next(iter(seen))}")
+
+
+def check_home_ack(events, *, rows, workers):
+    """Cross-check each consumed bit against the physical sender in this launch."""
+    local = len(rows) // 2
+    seq, sent = defaultdict(list), {}
+    origin = min(e.start_cycle for e in events)
+    for e in events:
+        if e.lane == "AIV0":
+            seq[e.core].append(e)
+        if e.stage == "PutDx" and 0 <= e.slot < local:
+            key = e.core, e.slot, e.x
+            if key in sent:
+                raise ValueError("duplicate home dX")
+            sent[key] = e
+    result = []
+    for core in range(workers):
+        lane = seq[core]
+        sync = [e for e in lane if e.stage == "SyncReturns"]
+        stamps = [e for e in lane if e.stage in ACK]
+        if len(sync) != 1 or not stamps or stamps[-1].index+1 != sync[0].index:
+            raise ValueError(f"missing final acknowledgement drain on {core}")
+        pos = 0
+        for first in range(0, local, 8):
+            count = min(local-first, 8)
+            def read(names, length):
+                nonlocal pos
+                items = stamps[pos:pos+length]
+                pos += length
+                if (len(items) != length or any(e.stage not in names or e.slot != first+i or
+                        e.index != items[0].index+i for i, e in enumerate(items))):
+                    raise ValueError(f"missing or misplaced acknowledgement on {core}/{first}")
+                return items
+            early = ("AckEarly", "AckEarlySkip")
+            sample = read(early, count) if pos < len(stamps) and stamps[pos].stage in early else []
+            batch = read(("AckHome", "AckSkip"), count)
+            scan, = read(("AckScans",), 1)
+            drain, = read(("AckDrain",), 1)
+            initial = sample or batch
+            if drain.index != scan.index+1 or scan.y > drain.x:
+                raise ValueError("invalid acknowledgement scan counters")
+            dw = [e for e in lane if e.stage in DW_PUTS and first <= e.slot-local < first+count]
+            last = max((e.end_cycle for e in dw), default=0)
+            if last > initial[0].start_cycle:
+                raise ValueError("acknowledgement precedes final dW")
+            if any(e.end_cycle > batch[0].start_cycle for e in lane
+                   if e.stage == "GetPair" and first <= e.slot < first+count):
+                raise ValueError("home not yet dispatched")
+            for e in sample + batch:
+                if e.stage.endswith("Skip"):
+                    continue
+                if e.x >> (rows[e.slot]//256) or e.y & ~e.x:
+                    raise ValueError("invalid home block mask")
+                mask = e.y
+                while mask:
+                    b = (mask & -mask).bit_length()-1
+                    src = sent.get((core, e.slot, b))
+                    if not src or not src.assisted or not src.joint_dp or src.issue or src.end_cycle > e.end_cycle:
+                        raise ValueError(f"missing completed joint home result {core}/{e.slot}/{b}")
+                    mask &= mask-1
+            def bits(items, coord):
+                return sum(getattr(e,coord).bit_count() for e in items if not e.stage.endswith("Skip"))
+            result.append(dict(core=core, first=first, early=bool(sample),
+                               first_pending=bits(initial,"x"), first_available=bits(initial,"y"),
+                               first_skipped=sum(e.stage.endswith("Skip") for e in initial),
+                               pending=bits(batch,"x"), confirmed=bits(batch,"y"),
+                               fallback=bits(batch,"x")-bits(batch,"y"),
+                               skipped=sum(e.stage=="AckSkip" for e in batch),
+                               passes=scan.x, attempts=drain.x, misses=scan.y, live_credits=drain.y,
+                               last_dw_us=(last-origin)/CYCLES_PER_US if last else None,
+                               first_us=(initial[0].start_cycle-origin)/CYCLES_PER_US,
+                               batch_us=(batch[-1].end_cycle-batch[0].start_cycle)/CYCLES_PER_US,
+                               drain_us=drain.duration_us, sync_us=(sync[0].start_cycle-origin)/CYCLES_PER_US,
+                               post_dw_us=(sync[0].start_cycle-last)/CYCLES_PER_US if last else None))
+        if pos != len(stamps):
+            raise ValueError("extra acknowledgement stamp")
+    return result
 
 
 def row_return_stats(events, hidden):
@@ -624,6 +714,8 @@ def _family(e):
     if e.stage == "Kernel":
         return "KERNEL_TIMING", "scalar_envelope"
     prefix = "AIC" if e.lane == "AIC" else "AIV"
+    if e.stage in ACK:
+        return "AIV_" + ACK[e.stage], "queue"
     if e.stage in SYNC:
         if e.lane == "AIC" and e.stage == "SyncReturns":
             return "AIC_END_SYNC", "native_sync"
@@ -641,6 +733,17 @@ def _details(e):
     if e.path == "waves":
         return dict(args, wave=e.index + 1, offset=e.x, joined_cycles=e.y)
     args.update(x=e.x, y=e.y)
+    if e.stage in ACK:
+        if e.stage in ("AckHome", "AckEarly"):
+            args.update(pending_mask=e.x, dual_mask=e.y, pending=e.x.bit_count(), available=e.y.bit_count(),
+                        confirmed=e.y.bit_count() if e.stage == "AckHome" else 0)
+        elif e.stage in ("AckSkip", "AckEarlySkip"):
+            args.update(remaining_dx=e.x, remaining_dp=e.y)
+        elif e.stage == "AckScans":
+            args.update(passes=e.x, failed_attempts=e.y)
+        else:
+            args.update(home_attempts=e.x, live_credits=e.y)
+        return args
     if e.stage == "GetPair":
         args.update(cast_open=int(e.cast_open))
     if e.stage == "MakePair" and not e.issue and e.y:
@@ -784,7 +887,9 @@ def export_trace(raw, directory, step=1):
         writer = csv.writer(csv_file)
         fields = Event._fields.index("issue")
         details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued",
-                   "cast_open", "joint_dp", "result_mask", "stripe_rows", "dx_stream", "dx_stride", "tile", "target_slot", "tile_bytes", "replica")
+                   "cast_open", "joint_dp", "result_mask", "stripe_rows", "dx_stream", "dx_stride", "tile", "target_slot", "tile_bytes", "replica",
+                   "pending_mask", "dual_mask", "pending", "available", "confirmed", "remaining_dx", "remaining_dp",
+                   "passes", "failed_attempts", "home_attempts", "live_credits")
         writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", *details))
         for e in events:
             args = _details(e)

@@ -25,8 +25,8 @@ From `experiments/megamoegrad` after sourcing CANN, the default build enables
 paired reads. The environment switch rebuilds the single-row control.
 
 ```bash
-bash build.sh /tmp/dxstride.so
-MEGAMOEGRAD_DX_STRIDE=0 bash build.sh /tmp/dxsingle.so
+MEGAMOEGRAD_HOME_ACK=0 bash build.sh /tmp/dxstride.so
+MEGAMOEGRAD_HOME_ACK=0 MEGAMOEGRAD_DX_STRIDE=0 bash build.sh /tmp/dxsingle.so
 python3 -B tests/test_dx_stream.py
 python3 -B tests/test_dw_group.py
 python3 -B tests/test_timer.py

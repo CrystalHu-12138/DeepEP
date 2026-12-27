@@ -64,6 +64,12 @@ enum Stage : uint32_t {
     kOwnerPublishW1 = 0x10023,
     kAcceptW2 = 0x10024,
     kAcceptW1 = 0x10025,
+    kAckEarly = 0x10166,  // First observation before input/home gates, no consumption.
+    kAckHome = 0x10167,   // Pending and jointly acknowledged block masks.
+    kAckSkip = 0x10168,   // Unsupported slot, remaining dX and dP counts.
+    kAckScans = 0x10169,  // Outer passes and rejected home return attempts.
+    kAckDrain = 0x1016a,  // Ordinary home attempts, outstanding dW credits.
+    kAckEarlySkip = 0x1016b,
 };
 
 constexpr uint64_t kProtocol = 0x4d470002;

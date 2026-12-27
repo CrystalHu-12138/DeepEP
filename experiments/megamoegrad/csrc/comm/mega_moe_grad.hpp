@@ -332,6 +332,28 @@ struct Returns {
         return !(inputs.bits | jobs[kDp].bits | jobs[kDx].bits);
     }
 
+    __aicore__ bool has_dw() const { return jobs[kDw1].bits | jobs[kDw2].bits; }
+
+    // A sent pair can only originate in put_dx after its flush. Only this
+    // AIV0 consumes these private windows. No result bit is ever cleared in GM.
+    __aicore__ uint32_t acknowledge(const Expert& e, bool consume)
+    {
+        auto& x = jobs[kDx];
+        auto& p = jobs[kDp];
+        uint32_t confirmed = 0;
+        for (uint32_t mask = x.bits & p.bits; mask; mask &= mask - 1) {
+            RowStripe stripe(e, __builtin_ctz(mask));
+            const uint32_t both = stripe.dx | stripe.dp;
+            if ((load(stripe.sent) & both) == both) confirmed |= mask & -mask;
+        }
+        if (consume && confirmed) {
+            asc_sync_data_barrier(DSB_DDR);
+            x.bits &= ~confirmed;
+            p.bits &= ~confirmed;
+        }
+        return confirmed;
+    }
+
     // Only packed weights alias the home. Each readiness shard follows the
     // last C5 weight read. Replica dX and dP keep their private panels
     // and their own pending jobs until the normal send/ack paths finish.
@@ -460,7 +482,8 @@ struct Returns {
 
     template <typename Timer>
     __aicore__ bool issue_return(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer,
-                                 uint32_t replicas_ahead, uint32_t& diverted, DwPipe* pipe = nullptr)
+                                 uint32_t replicas_ahead, uint32_t& diverted, DwPipe* pipe = nullptr,
+                                 uint32_t* pending_dw = nullptr)
     {
         for (uint32_t part = 0; part < 4; ++part) {
             auto& job = jobs[part];
@@ -480,6 +503,8 @@ struct Returns {
                         const uint32_t bits = next->jobs[part].bits;
                         if (dw_ready(other, part, next->dw_index(part, bits))) {
                             next->submit(a, w, other, timer, part, bits, pipe);
+                            if (pending_dw && !next->has_dw())
+                                *pending_dw &= ~(1u << ((other.slot - other.local) % kSlotsPerWindow));
                             ++diverted;
                             return true;
                         }
@@ -514,6 +539,39 @@ __aicore__ inline uint32_t weight_slot(uint32_t ordinal, uint32_t core, uint32_t
     return alternate < local ? alternate : ordinal;
 }
 
+// One read-only sample if dW ends before admission, then one consuming
+// pass after every home is open and no input remains. Never spin on sent.
+template <typename Timer>
+__aicore__ inline bool ack_homes(const KernelArgs& a, const Workspace& w, Timer& timer, Returns* home,
+                                 uint32_t first, uint32_t count, uint32_t& done, bool consume)
+{
+    bool progress = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        auto& r = home[i];
+        auto& x = r.jobs[kDx];
+        auto& p = r.jobs[kDp];
+        const uint32_t pending = x.bits | p.bits;
+        if constexpr (!Timer::kEnabled) {
+            if (!(x.bits & p.bits)) continue;
+        }
+        if constexpr (Timer::kEnabled) timer.begin();
+        Expert e(a, w, first + i);
+        if (!r.initialized || !help_dx(a, e) || e.rows % B || e.blocks > 32 || x.start || p.start) {
+            if constexpr (Timer::kEnabled)
+                timer.end(consume ? timing::kAckSkip : timing::kAckEarlySkip, e.slot, x.remaining(), p.remaining());
+            continue;
+        }
+        const uint32_t both = r.acknowledge(e, consume);
+        if constexpr (Timer::kEnabled)
+            timer.end(consume ? timing::kAckHome : timing::kAckEarly, e.slot, pending, both);
+        if (consume && both) {
+            if (r.can_open_home()) done |= 1u << (count + i);
+            progress = true;
+        }
+    }
+    return progress;
+}
+
 template <typename Timer>
 __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Timer& timer)
 {
@@ -538,8 +596,13 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
         // Only replicas are unlocked initially. Drop exhausted inputs from the
         // priority scan so long dW tails do not repeatedly probe every slot.
         uint32_t pending = all(count), burst = 0;
+        // Include unopened replicas until complete() has initialized them
+        // or certified an empty slot. A diversion can retire another bit.
+        uint32_t pending_dw = all(count), passes = 0, attempts = 0, misses = 0;
+        bool sampled = false, batched = false, timed_out = false;
         uint64_t start = asc_get_system_cycle();
         while (done != all(2 * count)) {
+            if constexpr (Timer::kEnabled && kHomeAck) passes += !pending_dw;
             bool progress = false;
             // After two preferred packs allow one pass in original slot order.
             // A missing stripe never prevents another slot from returning data.
@@ -584,19 +647,48 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                     progress = true;
                 } else if (!progress) {
                     const uint32_t ahead = i < count ? count - 1 - i : 0;
-                    progress = queue[i].issue_input(a, w, e, timer, &pipe) ||
-                               queue[i].issue_return(a, w, e, timer, ahead, diverted, &pipe);
+                    progress = queue[i].issue_input(a, w, e, timer, &pipe);
+                    if (!progress) {
+                        progress = queue[i].issue_return(a, w, e, timer, ahead, diverted, &pipe,
+                                                         kHomeAck ? &pending_dw : nullptr);
+                        if constexpr (Timer::kEnabled && kHomeAck) {
+                            if (!pending_dw && i >= count) {
+                                ++attempts;
+                                misses += !progress;
+                            }
+                        }
+                    }
                 }
                 if (!queue[i].inputs.bits) pending &= ~(1u << i);
+                if constexpr (kHomeAck) {
+                    if (i < count && !queue[i].has_dw()) pending_dw &= ~(1u << i);
+                }
+            }
+            if (kHomeAck && !pending_dw && !batched) {
+                if (!pending && opened == all(count)) {
+                    progress |= ack_homes(a, w, timer, queue + count, first, count, done, true);
+                    batched = true;
+                } else if constexpr (Timer::kEnabled) {
+                    if (!sampled) ack_homes(a, w, timer, queue + count, first, count, done, false);
+                    sampled = true;
+                }
             }
             if (progress)
                 start = asc_get_system_cycle();
             else if (expired(a, w, start)) {
-                pipe.drain();
-                return;
+                timed_out = true;
+                break;
             }
         }
-        pipe.drain();
+        if constexpr (Timer::kEnabled && kHomeAck) {
+            timer.begin();
+            timer.end(timing::kAckScans, first, passes, misses);
+            timer.begin();
+            const uint32_t live = pipe.next != 2;
+            pipe.drain();
+            timer.end(timing::kAckDrain, first, attempts, live);
+        } else pipe.drain();
+        if (timed_out) return;
     }
 }
 

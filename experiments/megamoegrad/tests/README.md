@@ -209,6 +209,7 @@ python tests/test_timer.py -v
 ```
 
 - [ownerpack 专项核验](OWNERPACK.md) 区分逐 tile 发送下发、双槽排空、唯一发布与副本接收，回退仍使用 SendW 和 PackW。
+- [双行 dX 与原始槽批量确认](HOME_ACK.md) 的候选使用 `--dx-stride --home-ack`，关闭批量确认的对照仅传 `--dx-stride`。
 - 单次快照导出第 1 次，连续采集只导出第 6～30 次。每轮的 `.csv` 保存逐核任务、原始 cycle、微秒、事件族和计时类别，`.summary.csv` 按核类型和任务汇总。每个 rank 的时间原点独立，不能直接对齐不同卡的绝对时间。
 - `.json` 可用 MindStudio Insight 或 Perfetto 打开。按 [DeepGEMM 的顺序](https://github.com/baimangmang3/DeepGEMM-Ascend-public/blob/5b92e1354ea343784a65ec564bdd7ff173cd4ca8/deep_gemm/mega/timer.py) 为每个 `group_XX` 排列 `AIC_0`、`AIV_0`、`AIV_1_Dispatch`、`AIV_1_SwiGLU`、`AIV_1_Combine`。反向的跨卡传输在 AIV0，AIV1 三轨分别展示输入准备、激活及梯度、结果归并。没有独立 CQE 任务时不建 CQE 轨。
 - 动态事件在各物理核内按事件族从 0 编号，共享专家单独编号。点击事件可查 `stage`、`slot`、`x`、`y` 和原始序号 `index`。整核区间和 AIV0 元数据子任务用同轨标记表示，时长在 `args.duration_us`。

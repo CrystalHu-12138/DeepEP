@@ -41,6 +41,52 @@ class TimerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 timer.dx_stride_stats(bad,512)
 
+    def test_home_ack(self):
+        raw = np.zeros((24, 10, 4), dtype=np.int64)
+        raw[:,0] = timer.PROTOCOL,0,100,900
+        raw[:,1,1] = range(24)
+        raw[:,1,2] = 1
+        ids = {stage:code for code,stage in timer.NAMES.items()}
+        route = timer.DW_ROUTE | 128
+        for core in range(8):
+            lane = 3*core+1
+            raw[lane,0,1] = 7
+            stamps = (("PutDw1",1,0,route),("AckEarly",0,3,1),("AckHome",0,3,1),
+                      ("PutDx",0,1 | timer.JOINT_DP,256),("AckScans",0,1,0),
+                      ("AckDrain",0,1,0),("SyncReturns",0,0,0))
+            for i,(op,s,x,y) in enumerate(stamps):
+                raw[lane,i+2] = 220+60*i,255+60*i,ids[op] | (s<<32),(y<<32)|x
+            raw[lane+1,0,1] = 1
+            raw[lane+1,2] = 120,210,ids["PutDx"],(256<<32)|timer.DX_ASSIST|timer.JOINT_DP|timer.DX_STREAM|timer.DX_STRIDE
+
+        def audit(data):
+            return timer.check_home_ack(timer.decode(data),rows=[512]*2,workers=8)
+
+        info = audit(raw)
+        paired = [e for e in timer.decode(raw) if e.assisted]
+        self.assertEqual(len(paired),8)
+        self.assertTrue(all(e.dx_stride and e.joint_dp and e.x == 0 for e in paired))
+        self.assertEqual(len(info),8)
+        for s in info:
+            self.assertTrue(s["early"])
+            self.assertEqual((s["first_pending"],s["first_available"],s["confirmed"],s["fallback"]),(2,1,1,1))
+            self.assertEqual((s["passes"],s["attempts"],s["misses"],s["drain_us"]),(1,1,0,.035))
+        for lane,i,col,value in ((1,4,3,(2<<32)|1),(1,4,3,(2<<32)|3),(1,4,2,ids["AckEarly"]),
+                                 (2,2,3,(256<<32)|timer.DX_ASSIST),(2,2,1,490),(1,6,3,2<<32),
+                                 (1,7,3,2<<32),(1,4,2,ids["AckHome"]|timer.ISSUE)):
+            bad = raw.copy()
+            bad[lane,i,col] = value
+            with self.assertRaises(ValueError):
+                audit(bad)
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw,tmp)
+            with (Path(tmp)/"rank0000_step01.csv").open() as stream:
+                output = list(csv.DictReader(stream))
+                rows = [r for r in output if r["stage"] in timer.ACK]
+            self.assertEqual([r["dx_stride"] for r in output if r["stage"]=="PutDx" and r["assisted"]=="1"], ["1"]*8)
+            self.assertEqual([r["confirmed"] for r in rows[:2]],["0","1"])
+            self.assertTrue(all(r["category"]=="queue" for r in rows))
+
     def test_interleaved_home(self):
         for stage, slot in (("PutDx", 8), ("GetPair", 0), ("PutDw1", 8)):
             e = timer.Event(0, "pipeline", 31, "AIV0", 1, stage, slot, 3, 128, 100, 150, False)

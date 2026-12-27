@@ -125,12 +125,12 @@ void check_shared_weights(unsigned workers, unsigned sf, bool recompute, bool fu
 // Real private return queues, dispatch and DMA replaced by completion words.
 namespace deep_ep::mega_moe_grad::pipeline {
 constexpr unsigned PIPE_MTE3 = 0, PIPE_S = 1;
+bool pipe_live, inject_joint, stall_joint;
 template<unsigned Src, unsigned Dst> struct PipeEvent {
     unsigned id;
-    void notify() const { assert(false); }
-    void wait() const { assert(false); }
+    void notify() const { assert(pipe_live); }
+    void wait() const { assert(pipe_live); }
 };
-bool pipe_live;
 struct DwPipe {
     unsigned next = 2;
     void drain() {
@@ -175,6 +175,13 @@ void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned
         e.block[b].dx = kDxShards;
         // Hold the first reduction until dW starts to exercise drain on GetPair.
         e.block[b].dp = !e.replica || b != 0;
+        if (inject_joint && !e.replica && b+1<e.blocks) {
+            const unsigned bit=1u<<(block_idx&15);
+            e.block[b].row_claim[block_idx/16]=bit;
+            e.block[b].row_sent[block_idx/16]=bit|(bit<<16);
+        }
+        if (stall_joint && !e.replica && b+1==e.blocks)
+            e.block[b].row_claim[block_idx/16]=1u<<(block_idx&15);
         timer.end(timing::kGetPair,e.slot,b | (early ? timing::kCastOpen : 0),e.count(b));
         return;
     }
@@ -213,10 +220,11 @@ void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned par
         e.block[0].dx = kDxShards;
 }
 unsigned idle_scans;
+bool force_timeout;
 bool expired(const KernelArgs&, const Workspace&, uint64_t) {
     assert(idle_scans);
     --idle_scans;
-    return false;
+    return force_timeout;
 }
 // RETURNS
 // COMMUNICATE
@@ -361,7 +369,92 @@ void check_pack_lanes(unsigned rows, unsigned workers, bool saved, bool replica,
     sub_block = 0;
 }
 
-void check_dx_contention() {
+struct SampleTimer : CommTimer {
+    static constexpr bool kEnabled = true;
+    void end(unsigned stage, unsigned slot, unsigned x = 0, unsigned y = 0) {
+        if (stage>=timing::kAckEarly && stage<=timing::kAckEarlySkip) {
+            events.emplace_back(stage,slot);
+            coords.emplace_back(x,y);
+        } else CommTimer::end(stage,slot,x,y);
+    }
+};
+
+struct { unsigned x; } threadIdx;
+// CLEAR_BODY
+
+void check_home_ack(unsigned rows, unsigned workers, bool saved) {
+    KernelArgs a{};
+    auto& c=a.config;
+    c.num_aic=workers;
+    c.num_local_experts=1;
+    c.num_ranks=4;
+    c.hidden=2048;
+    c.intermediate_hidden=1024;
+    c.num_rows=c.num_tokens=c.num_max_tokens_per_rank=rows;
+    a.gate=saved ? 512 : 0;
+    Workspace w(a);
+    unsigned starts[]={0,rows,rows};
+    a.peers[0]=uint64_t(starts)-w.expert_start.offset;
+    std::vector<unsigned> controls(w.arena.control_bytes/4,~0u);
+    a.scratch=uint64_t(controls.data());
+    Expert e(a,w,0);
+    for (unsigned generation=0;generation<3;++generation) {
+        for (unsigned core=0;core<workers;++core)
+            for (threadIdx.x=0;threadIdx.x<256;++threadIdx.x)
+                vf_clear_queues(controls.data(),controls.size(),core,workers);
+        for (block_idx=0;block_idx<workers;++block_idx) {
+            Returns home{};
+            home.initialized=true;
+            home.jobs[kDx].init(e.blocks);
+            home.jobs[kDp].init(e.blocks);
+            const bool eligible=help_dx(a,e) && rows%B==0 && e.blocks<=32;
+            unsigned done=0, mask=0;
+            SampleTimer t;
+            assert(!ack_homes(a,w,t,&home,0,1,done,false));
+            assert(!done && t.events[0].first==(eligible?timing::kAckEarly:timing::kAckEarlySkip));
+            if (!eligible) {
+                assert(!ack_homes(a,w,t,&home,0,1,done,true));
+                assert(t.events[1].first==timing::kAckSkip && t.coords[1]==std::make_pair(e.blocks,e.blocks));
+                continue;
+            }
+            assert(!t.coords.front().second);
+            std::vector<unsigned> claims;
+            for (unsigned b=0;b<e.blocks;++b) {
+                RowStripe s(e,b);
+                assert(!(*s.sent & (s.dx|s.dp)));
+                *s.claimed |= s.dx;
+                unsigned mode=generation==2 ? 0 : (b+block_idx+generation)%4;
+                if (mode==0) { *s.sent |= s.dx | s.dp; mask |= 1u<<b; }
+                if (mode==1) *s.sent |= s.dx;
+                if (mode==2) *s.claimed |= s.dp;
+                claims.push_back(*s.claimed);
+            }
+            assert(!ack_homes(a,w,t,&home,0,1,done,false) && !done);
+            assert(t.coords.back()==std::make_pair(all(e.blocks),mask));
+            assert(ack_homes(a,w,t,&home,0,1,done,true)==bool(mask));
+            assert(done==(mask==all(e.blocks)?2u:0u));
+            assert(home.jobs[kDx].bits==(all(e.blocks)^mask) && home.jobs[kDp].bits==home.jobs[kDx].bits);
+            assert(!ack_homes(a,w,t,&home,0,1,done,true));
+            unsigned individual=0;
+            for (unsigned b=0;b<e.blocks;++b) {
+                RowStripe s(e,b);
+                assert(*s.claimed==claims[b]);
+                e.block[b].dp=1;
+                e.block[b].dx=kDxShards;
+                if (!(*s.sent & s.dx)) *s.sent |= s.dx | s.dp;
+                if (!(*s.sent & s.dp)) ++individual;
+            }
+            unsigned budget=0;
+            CommTimer fallback;
+            while (!home.can_open_home()) assert(home.issue_return(a,w,e,fallback,0,budget));
+            assert(fallback.events.size()==individual);
+            for (auto task:fallback.events) assert(task.first==timing::kPutDp);
+        }
+    }
+    block_idx=0;
+}
+
+void check_dx_contention(unsigned blocks=512) {
     KernelArgs a{};
     auto& c = a.config;
     c.num_aic = 32;
@@ -369,7 +462,7 @@ void check_dx_contention() {
     c.num_ranks = 8;
     c.hidden = H;
     c.intermediate_hidden = B;
-    c.num_rows = 512 * B;
+    c.num_rows = blocks * B;
     a.gate = 512;
     Workspace w(a);
     std::vector<unsigned> controls(w.arena.control_bytes/4);
@@ -397,6 +490,9 @@ void check_dx_contention() {
             unsigned diverted = 1;
             assert(!q.complete(a,w,e));
             q.inputs.init(0);
+            unsigned done=0;
+            if (kHomeAck) ack_homes(a,w,t,&q,0,1,done,true);
+            assert(!done || q.can_open_home());
             while (!q.complete(a,w,e)) {
                 assert(!q.can_open_home());
                 if (!q.issue_return(a,w,e,t,0,diverted)) std::this_thread::yield();
@@ -665,8 +761,12 @@ void check_peer_rotation(unsigned count, bool single_owner = false) {
             unsigned probe = offset ? offset : 1;
             Expert other(a, w, 8 + probe);
             CommTimer timer;
-            uint32_t diverted = 0;
-            auto issue = [&] { return q[0].issue_return(a, w, e, timer, count - 1, diverted); };
+            uint32_t diverted = 0, pending_dw = all(count);
+            auto issue = [&] {
+                auto sent = q[0].issue_return(a, w, e, timer, count-1, diverted, nullptr, &pending_dw);
+                for (unsigned k=1;k<count;++k) assert(bool(pending_dw & (1u<<k))==q[k].has_dw());
+                return sent;
+            };
             // The alternate must not promote an unready primary or skip
             // a missing column. Equal owners and pending packs also fall back.
             std::fill_n(e.dw_done + base, n * cols, 0u);
@@ -698,7 +798,8 @@ void check_peer_rotation(unsigned count, bool single_owner = false) {
                 Expert current(a, w, 8 + j);
                 while (q[j].jobs[part].bits) {
                     const unsigned before = diverted;
-                    assert(q[j].issue_return(a, w, current, timer, count - 1 - j, diverted));
+                    assert(q[j].issue_return(a, w, current, timer, count - 1 - j, diverted,nullptr,&pending_dw));
+                    for (unsigned k=j+1;k<count;++k) assert(bool(pending_dw & (1u<<k))==q[k].has_dw());
                     const bool primary = timer.events.back().second == 8 + j;
                     assert(diverted == (primary ? 0 : before + 1) && diverted <= 2);
                     assert(!single_owner || primary);
@@ -852,6 +953,40 @@ void check_cast_joint(unsigned workers) {
             }
         }
         assert(joint[0] == 3 && joint[1] == 2);
+        std::fill(controls.begin(),controls.end(),0u);
+        inject_joint=true;
+        SampleTimer report;
+        communicate(a,w,report);
+        inject_joint=false;
+        unsigned batches=0, drains=0, fallback=0;
+        bool after_dw=false;
+        for (unsigned i=0;i<report.events.size();++i) {
+            auto [stage,s]=report.events[i];
+            if (stage==timing::kAckHome) {
+                ++batches;
+                after_dw=true;
+                assert(report.coords[i]==std::make_pair(7u,3u));
+            } else if (stage==timing::kAckDrain) {
+                ++drains;
+                assert(report.coords[i].first==1);
+            } else if (stage==timing::kPutDx && !s) {
+                ++fallback;
+                assert((report.coords[i].first & 255)==2);
+            } else if (stage==timing::kPutDw1 || stage==timing::kPutDw2) assert(!after_dw);
+        }
+        assert(fallback==1 && batches==kHomeAck && drains==kHomeAck && !pipe_live);
+        // A claim without a matching send must time out and drain the same credits.
+        std::fill(controls.begin(),controls.end(),0u);
+        inject_joint=stall_joint=force_timeout=true;
+        idle_scans=1;
+        SampleTimer stalled;
+        communicate(a,w,stalled);
+        assert(!idle_scans && !pipe_live);
+        if (kHomeAck) {
+            assert(stalled.events.back().first==timing::kAckDrain);
+            assert(stalled.coords.back().first>=1 && stalled.coords[stalled.coords.size()-2].second>=1);
+        }
+        inject_joint=stall_joint=force_timeout=false;
     }
 }
 
@@ -1105,6 +1240,14 @@ void check_sparse_layout() {
 }
 
 int main() {
+    check_home_ack(8*B,32,true);
+    check_home_ack(32*B,32,true);
+    check_home_ack(8*B,13,true);
+    check_home_ack(8*B,32,false);
+    check_home_ack(4*B+1,16,true);
+    check_home_ack(33*B,16,true);
+    check_home_ack(8*B,33,true);
+    check_dx_contention(32);
     check_dx_contention();
     check_dx_lanes(8*B,32,true,false,8);
     check_dx_lanes(35*B+1,13,true,false,5);
@@ -1193,18 +1336,23 @@ class PipelineTest(unittest.TestCase):
             start = source.index("struct VectorQueue {")
             returns = source[source.index("__aicore__ inline bool help_dx("):start] + returns
             check = CHECK.replace("// RETURNS", returns).replace("// COMMUNICATE", communicate)
+            metadata = (ROOT / "csrc/comm/metadata.hpp").read_text()
+            pos = metadata.index("void vf_clear_queues(")
+            check = check.replace("// CLEAR_BODY", metadata[pos:metadata.index("\n}",pos)+2])
             check = check.replace("// VECTOR_QUEUE", source[start : source.index("\n};", start) + 3])
             kernel = (ROOT / "csrc/mega_moe_grad.hpp").read_text()
             start = kernel.index("template <typename Queue, typename Timer>")
             check = check.replace("// COMPUTE", kernel[start : kernel.index("\n}", start) + 2])
             exe = root / "queue"
-            subprocess.run(
-                ["c++", "-std=c++17", "-pthread", "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
-                input=check.replace("// PACK_INPUT", pack_input).replace("// PACK_WEIGHT", pack_weight),
-                text=True,
-                check=True,
-            )
-            subprocess.run([exe], check=True, timeout=15)
+            for ack in (0, 1):
+                subprocess.run(
+                    ["c++", "-std=c++17", "-pthread", f"-DMEGAMOEGRAD_HOME_ACK={ack}",
+                     "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
+                    input=check.replace("// PACK_INPUT", pack_input).replace("// PACK_WEIGHT", pack_weight),
+                    text=True,
+                    check=True,
+                )
+                subprocess.run([exe], check=True, timeout=15)
 
 
 if __name__ == "__main__":

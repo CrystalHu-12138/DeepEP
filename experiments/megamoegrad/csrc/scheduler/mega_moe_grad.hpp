@@ -5,6 +5,11 @@
 
 namespace deep_ep::mega_moe_grad::pipeline {
 
+#ifndef MEGAMOEGRAD_HOME_ACK
+#define MEGAMOEGRAD_HOME_ACK 1
+#endif
+constexpr bool kHomeAck = MEGAMOEGRAD_HOME_ACK != 0;
+
 // For the balanced reference workload, each group of four adjacent AICs has
 // identical tile counts. Keep the four grids, not a timed replay.
 struct Quota {
@@ -131,6 +136,12 @@ struct Window {
             start += 32;
             bits = all(jobs - start);
         }
+    }
+    __aicore__ uint32_t remaining() const
+    {
+        uint32_t n = jobs - start > 32 ? jobs - start - 32 : 0;
+        for (uint32_t m = bits; m; m &= m - 1) ++n;
+        return n;
     }
 };
 
