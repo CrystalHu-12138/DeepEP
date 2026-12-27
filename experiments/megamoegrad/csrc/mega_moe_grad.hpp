@@ -18,7 +18,8 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
         Queue queues[2 * kSlotsPerWindow + 1]{};
         uint32_t done = first ? 1 : 0;
         uint64_t start = asc_get_system_cycle();
-        while (done != all(2 * count + 1)) {
+        bool helped = false;
+        while (done != all(2 * count + 1) || helped) {
             bool progress = false;
             for (uint32_t i = 0; i <= 2 * count; ++i) {
                 if (done & (1u << i)) continue;
@@ -47,6 +48,16 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
                     if (!inputs.bits) continue;
                     Expert e(a, w, first + (i <= count ? local + i - 1 : i - count - 1));
                     progress = issue_routed_input(inputs, a, w, e, timer);
+                }
+                // Drain ready home stripes even on the last idle pass.
+                // AIV0 can finish alone if this worker leaves early.
+                helped = false;
+                for (uint32_t i = 0; !progress && i < count; ++i) {
+                    auto& jobs = queues[count + 1 + i].dx_help;
+                    if (!jobs.bits) continue;
+                    Expert e(a, w, first + i);
+                    helped = assist_dx(jobs, a, w, e, timer);
+                    progress = helped;
                 }
             }
             if (progress)

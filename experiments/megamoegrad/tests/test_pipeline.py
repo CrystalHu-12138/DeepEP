@@ -15,7 +15,7 @@ MOCK = """
 #define __aicore__
 #define ASC_IS_AIV (false)
 constexpr unsigned DSB_DDR = 0;
-uint32_t block_idx;
+thread_local uint32_t block_idx;
 unsigned sub_block;
 unsigned asc_get_sub_block_id() { return sub_block; }
 uint64_t asc_get_system_cycle() { return 0; }
@@ -25,11 +25,14 @@ void asc_sync_data_barrier(unsigned) {}
 template <class T> T asc_load_dev(T* p) { return *p; }
 template <class T> void asc_store_dev(T* p, T value) { *p = value; }
 unsigned asc_atomic_add(unsigned* p, unsigned n) { auto v = *p; *p += n; return v; }
+unsigned asc_atomic_or(unsigned* p, unsigned n) { return __atomic_fetch_or(p,n,__ATOMIC_SEQ_CST); }
 """
 
 CHECK = """
 #include <scheduler/mega_moe_grad.hpp>
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cassert>
 #include <set>
 #include <tuple>
@@ -287,6 +290,137 @@ void check_pack_lanes(unsigned rows, unsigned workers, bool saved, bool replica,
         assert(t.events[0].first == timing::kPackW2 && t.events[1].first == timing::kPackW1);
         assert(t.events[2].first == timing::kPackDy && (t.coords[2].first & timing::kPackAssist));
         assert(e.block[3].packed == 1);
+        // On a fresh pass the input is already taken. Three ready full
+        // blocks drain even after vector completion, the fourth never waits.
+        std::fill(controls.begin(), controls.end(), 0u);
+        for (unsigned b = 0; b < e.blocks; ++b) {
+            e.block[b].arrived = workers;
+            e.block[b].dx = kDxShards - (b == 1);
+        }
+        e.block[3].claimed[7] = 1;
+        e.state->pairs = e.blocks;
+        CommTimer late;
+        idle_scans = 2;
+        compute<VectorQueue>(a,w,late);
+        assert(late.events.size() == 5);
+        for (unsigned i = 2; i < 5; ++i) {
+            assert(late.events[i].first == timing::kPutDx);
+            assert(late.coords[i].first == (timing::kDxAssist | (i == 2 ? 0 : i-1)));
+        }
+        assert(!e.block[1].dx_claimed);
+    }
+    sub_block = 0;
+}
+
+void check_dx_contention() {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.num_aic = 32;
+    c.num_local_experts = 1;
+    c.num_ranks = 8;
+    c.hidden = H;
+    c.intermediate_hidden = B;
+    c.num_rows = 512 * B;
+    a.gate = 512;
+    Workspace w(a);
+    std::vector<unsigned> controls(w.arena.control_bytes/4);
+    unsigned starts[] = {0, c.num_rows, c.num_rows};
+    a.scratch = uint64_t(controls.data());
+    a.peers[0] = uint64_t(starts) - w.expert_start.offset;
+    Expert e(a,w,0);
+    std::vector<unsigned> wins[2] = {std::vector<unsigned>(e.blocks),std::vector<unsigned>(e.blocks)};
+    std::atomic<bool> start{false};
+    std::vector<std::thread> lanes;
+    for (unsigned i = 0; i < 64; ++i) lanes.emplace_back([&,i] {
+        block_idx = i/2;
+        while (!start.load()) std::this_thread::yield();
+        for (unsigned b = 0; b < e.blocks; ++b) {
+            if (claim_dx(e,b)) asc_atomic_or(&wins[i%2][b],1u << block_idx);
+            if (!((i+b)%7)) std::this_thread::yield();
+        }
+    });
+    start.store(true);
+    for (auto& lane : lanes) lane.join();
+    for (unsigned b = 0; b < e.blocks; ++b) {
+        assert(e.block[b].dx_claimed == ~0u);
+        assert((wins[0][b] ^ wins[1][b]) == ~0u);
+    }
+}
+
+void check_dx_lanes(unsigned rows, unsigned workers, bool saved, bool replica, unsigned ranks) {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = H;
+    c.intermediate_hidden = B;
+    c.num_local_experts = 1;
+    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = rows;
+    c.num_aic = workers;
+    c.num_ranks = ranks;
+    a.gate = saved ? 512 : 0;
+    a.dw1 = a.dw2 = 512;
+    Workspace w(a);
+    std::vector<unsigned> controls(w.arena.control_bytes / 4);
+    unsigned starts[] = {0, replica ? 0u : rows, rows};
+    a.scratch = uint64_t(controls.data());
+    a.peers[0] = uint64_t(starts) - w.expert_start.offset;
+    Expert e(a,w,replica);
+    bool enabled = !replica && saved && ranks > 1 && workers >= 8 && workers <= 32 && rows >= 2*B;
+    assert(help_dx(a,e) == enabled);
+    unsigned seed = 17;
+    for (unsigned trial = 0; trial < 12; ++trial) {
+        std::fill(controls.begin(), controls.end(), 0u);
+        std::vector<unsigned> seen(rows);
+        for (block_idx = 0; block_idx < workers; ++block_idx) {
+            Window helper{};
+            if (enabled) helper.init(rows/B);
+            Returns r{};
+            r.initialized = true;
+            r.jobs[kDx].init(e.blocks);
+            CommTimer logs[2];
+            unsigned budget = 1;
+            for (unsigned b = 0; b < e.blocks; ++b) e.block[b].dx = kDxShards-1;
+            for (unsigned step = 0; step < 10*e.blocks && !r.complete(a, w, e); ++step) {
+                if (step < e.blocks) e.block[e.blocks-1-step].dx = kDxShards;
+                seed = seed*1664525u + 1013904223u;
+                sub_block = trial == 0 || step >= 3*e.blocks ? 0 : trial == 1 ? 1 : seed >> 31;
+                if (sub_block) assist_dx(helper,a,w,e,logs[1]);
+                else r.issue_return(a,w,e,logs[0],0,budget);
+                assert(budget == 1 && r.can_open_home() == r.complete(a, w, e));
+            }
+            assert(r.complete(a, w, e));
+            sub_block = 1;
+            while (helper.bits) assert(!assist_dx(helper,a,w,e,logs[1]));
+            assert(logs[0].events.size()+logs[1].events.size() == e.blocks);
+            if (!enabled || !trial) assert(logs[1].events.empty());
+            if (enabled && trial == 1) assert(logs[1].events.size() == rows/B);
+            std::set<unsigned> unique;
+            for (unsigned lane : {0u,1u}) for (auto [coord,n] : logs[lane].coords) {
+                unsigned b = coord & ~timing::kDxAssist;
+                assert(bool(coord & timing::kDxAssist) == bool(lane));
+                assert(b < e.blocks && unique.insert(b).second && n == e.count(b));
+                if (lane) assert(n == B && (e.block[b].dx_sent & (1u << block_idx)));
+                for (unsigned i = block_idx; i < n; i += workers) ++seen[b*B+i];
+            }
+        }
+        for (auto hits : seen) assert(hits == 1);
+    }
+    if (enabled) {
+        // A delayed AIV1 never authorizes a duplicate or an early AIV0 exit.
+        block_idx = workers-1;
+        sub_block = 0;
+        e.block[0].dx_claimed = e.block[0].dx_sent = 0;
+        Returns r{};
+        r.initialized = true;
+        r.jobs[kDx].init(1);
+        CommTimer t;
+        unsigned budget = 0;
+        assert(claim_dx(e,0));
+        for (unsigned i = 0; i < 128; ++i) {
+            assert(!r.issue_return(a,w,e,t,0,budget));
+            assert(!r.can_open_home() && !r.complete(a, w, e));
+        }
+        asc_atomic_or(&e.block[0].dx_sent,1u << block_idx);
+        assert(r.issue_return(a,w,e,t,0,budget) && r.complete(a, w, e) && t.events.empty());
     }
     sub_block = 0;
 }
@@ -671,6 +805,14 @@ void check_sparse_layout() {
 }
 
 int main() {
+    check_dx_contention();
+    check_dx_lanes(8*B,32,true,false,8);
+    check_dx_lanes(35*B+1,13,true,false,5);
+    check_dx_lanes(8*B,32,true,true,8);
+    check_dx_lanes(2*B,32,false,false,8);
+    check_dx_lanes(2*B,33,true,false,8);
+    check_dx_lanes(B+1,32,true,false,8);
+    check_dx_lanes(2*B,32,true,false,1);
     check_pack_lanes(8 * B, 32, true, true, 8);
     check_pack_lanes(4 * B, 32, true, false, 8);
     check_pack_lanes(35 * B + 1, 8, true, true, 2);
@@ -738,19 +880,20 @@ class PipelineTest(unittest.TestCase):
             start = end
             pack_weight = source[start : source.index("\n}", start) + 2]
             comm = (ROOT / "csrc/comm/mega_moe_grad.hpp").read_text()
-            returns = comm[comm.index("struct Returns {") : comm.index("__aicore__ inline bool expired")]
+            returns = comm[comm.index("__aicore__ inline bool claim_dx(") : comm.index("__aicore__ inline bool expired")]
             start = comm.index("template <typename Timer>\n__aicore__ inline void communicate(")
             communicate = comm[start : comm.index("\n}", start) + 2]
             communicate = comm[comm.index("__aicore__ inline uint32_t weight_slot"):start] + communicate
-            check = CHECK.replace("// RETURNS", returns).replace("// COMMUNICATE", communicate)
             start = source.index("struct VectorQueue {")
+            returns = source[source.index("__aicore__ inline bool help_dx("):start] + returns
+            check = CHECK.replace("// RETURNS", returns).replace("// COMMUNICATE", communicate)
             check = check.replace("// VECTOR_QUEUE", source[start : source.index("\n};", start) + 3])
             kernel = (ROOT / "csrc/mega_moe_grad.hpp").read_text()
             start = kernel.index("template <typename Queue, typename Timer>")
             check = check.replace("// COMPUTE", kernel[start : kernel.index("\n}", start) + 2])
             exe = root / "queue"
             subprocess.run(
-                ["c++", "-std=c++17", "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
+                ["c++", "-std=c++17", "-pthread", "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
                 input=check.replace("// PACK_INPUT", pack_input).replace("// PACK_WEIGHT", pack_weight),
                 text=True,
                 check=True,

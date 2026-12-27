@@ -18,6 +18,7 @@ ACTIVATION_SIMD = 1 << 30  # Activation and ActivationGrad. Bit 31 denotes legac
 GRAD8 = 1 << 29  # Eight-row SIMD ActivationGrad with a separately timed GradDot.
 INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
 PACK_ASSIST = 1 << 30  # Routed input shard won by idle AIV1.
+DX_ASSIST = 1 << 30  # Home PutDx won by idle AIV1.
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
 ACTIVATIONS = ("Activation", "ActivationGrad")
@@ -81,8 +82,8 @@ NAMES = {
     0x1001C: "GradDot",
 }
 
-# Preserve the physical AIV assignment. In backward AIV0 transfers payloads
-# and AIV1 prepares inputs and runs SwiGLU. Both lanes clear the return
+# Preserve physical AIV assignment, including assisted home PutDx on
+# AIV1's Combine track. Both lanes clear the return
 # slots and reduce disjoint stripes after the communication pipeline drains.
 GEMMS = {
     "DownDgrad": "GMM2_DGRAD",
@@ -242,7 +243,14 @@ def decode(raw):
                 raise ValueError(f"bad timer event on rank {rank} lane {lane} index {index}")
             x = coords & 0xFFFFFFFF
             assisted = stage in INPUT_PACKS and bool(x & PACK_ASSIST)
-            if assisted:
+            if stage == "PutDx":
+                assisted = bool(x & DX_ASSIST)
+                if assisted and (lane % 3 != 2 or issue or slot < 0 or coords >> 32 != 256 or x & PANEL_SIMD):
+                    raise ValueError(f"invalid assisted PutDx on rank {rank} lane {lane} index {index}")
+                if not assisted and lane % 3 != 1:
+                    raise ValueError(f"invalid PutDx lane on rank {rank} lane {lane} index {index}")
+                x &= ~DX_ASSIST
+            elif assisted:
                 if lane % 3 != 2 or slot < 0 or stage == "PackX" or issue or not (x & PANEL_SIMD):
                     raise ValueError(f"invalid AIV1 input pack on rank {rank} lane {lane} index {index}")
                 x &= ~PACK_ASSIST
@@ -323,7 +331,7 @@ def _track(e):
         return 1
     if e.stage in SWIGLU:
         return 3
-    if e.stage in COMBINE or e.stage in ("SyncReturns", "SyncRetire"):
+    if e.stage in COMBINE or e.stage in ("PutDx", "SyncReturns", "SyncRetire"):
         return 4
     return 2
 
@@ -399,6 +407,8 @@ def _details(e):
                 dw_worker=e.core // e.dw_groups,
                 dw_workers=e.dw_workers,
             )
+        elif e.stage == "PutDx":
+            args.update(assisted=e.assisted, stripe_owner=e.core)
     elif e.stage in ("ReduceDw1", "ReduceDw2"):
         args.update(contributor=e.x)
     return args

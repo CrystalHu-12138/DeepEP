@@ -1,4 +1,4 @@
-"""Run the production dW queues, DMA address loops and timing boundaries on a CPU."""
+"""Exercise grouped dW and assisted dX through the real queues and DMA address loops."""
 
 from pathlib import Path
 import subprocess
@@ -29,13 +29,14 @@ std::vector<Copy> copies;
 uint64_t bank[2];
 bool active;
 constexpr unsigned chunk = 32768;
+unsigned expected_bytes = chunk;
 void asc_copy_gm2ub(uint8_t* ub, uint8_t* from, unsigned bytes) {
-    assert(active && bytes == chunk && (uint64_t(ub) == 16384 || uint64_t(ub) == 16384 + chunk));
+    assert(active && bytes == expected_bytes && (uint64_t(ub) == 16384 || uint64_t(ub) == 16384 + chunk));
     busy = true;
     bank[(uint64_t(ub) - 16384) / chunk] = uint64_t(from);
 }
 void asc_copy_ub2gm(uint8_t* to, uint8_t* ub, unsigned bytes) {
-    assert(active && busy && bytes == chunk);
+    assert(active && busy && bytes == expected_bytes);
     copies.push_back({bank[(uint64_t(ub) - 16384) / chunk], uint64_t(to)});
 }
 #include <comm/mega_moe_grad.hpp>
@@ -48,12 +49,31 @@ struct Trace {
     unsigned groups;
     std::vector<bool> seen;
     unsigned total = 0;
+    bool dx[2*B]{};
     void begin() {
         assert(!busy && !active && copies.empty());
         active = true;
     }
     void end(unsigned stage, unsigned slot, unsigned row, unsigned route) {
         assert(active && !busy && kUbEmpty.empty() && kCopyFull.empty());
+        if (stage == timing::kPutDx) {
+            Expert e(a, w, slot);
+            const unsigned b = row & ~timing::kDxAssist;
+            assert(slot == 0 && b < 2 && route == B && bool(row & timing::kDxAssist) == bool(sub_block));
+            unsigned k = 0;
+            for (unsigned i = block_idx; i < B; i += e.workers) {
+                const unsigned r = b * B + i, peer = r % a.config.num_ranks;
+                assert(!dx[r] && copies.at(k).src == e.panel(b).pair + i * 2 * e.h);
+                assert(copies.at(k).dst == w.dx.address(a.peers[peer], r * 8 + r % 8));
+                dx[r] = true;
+                ++k;
+            }
+            assert(copies.size() == k);
+            copies.clear();
+            active = false;
+            return;
+        }
+        assert(!sub_block && expected_bytes == chunk);
         const bool down = stage == timing::kPutDw2;
         assert(down || stage == timing::kPutDw1);
         Expert e(a, w, slot);
@@ -89,17 +109,26 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
     c.hidden = h;
     c.intermediate_hidden = width;
     c.num_local_experts = c.num_return_slots = 8;
-    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = 8 * B;
+    const bool mixed = h * 2 <= chunk && workers <= 32;
+    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = (mixed ? 10 : 8) * B;
+    c.num_topk = 8;
     c.num_aic = workers;
     c.num_ranks = ranks;
+    a.gate = 512;
     Workspace w(a);
     std::vector<uint32_t> controls(w.arena.control_bytes / 4);
     std::vector<uint32_t> meta((w.weight_ready.offset - w.expert_start.offset) / 4);
     a.scratch = uint64_t(controls.data());
     a.peers[0] = uint64_t(meta.data()) - w.expert_start.offset;
+    std::vector<layout::SourceRow> rows(2 * B);
+    a.rows = uint64_t(rows.data());
+    if (mixed) {
+        for (unsigned i = 0; i < rows.size(); ++i) rows[i] = {0, i % ranks, i, i % 8};
+        std::fill_n(meta.begin()+1, 8, 2 * B);
+    }
     for (unsigned r = 1; r < ranks; ++r) a.peers[r] = uint64_t(r) << 40;
     for (unsigned j = 0; j < 8; ++j) {
-        meta[9 + j] = (j + 1) * B;
+        meta[9 + j] = meta[8] + (j + 1) * B;
         w.replica_request.store(a.local_base(), (ranks - 1 - j % (ranks - 1)) * 8 + j + 1, j);
         w.return_slot.store(a.local_base(), 7 - j, j);
     }
@@ -128,6 +157,33 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
             // No alternate can take an unready window from another slot.
             assert(q[j].issue_return(a, w, e, t, 7 - j, diverted) && !diverted);
         }
+        // Interleave one stripe on each lane between real replica dW sends.
+        // Neither a send nor a sibling acknowledgement can spend the dW budget.
+        if (mixed) {
+            Expert home(a, w, 0);
+            assert(help_dx(a, home));
+            Returns r{};
+            assert(!r.complete(a, w, home));
+            r.inputs.init(0);
+            r.jobs[kDp].init(0);
+            Window helper{};
+            helper.init(2);
+            diverted = 1;
+            expected_bytes = h * 2;
+            for (unsigned b = 0; b < 2; ++b) {
+                home.block[b].dx = kDxShards;
+                sub_block = 1;
+                if ((block_idx + b) % 2) assert(assist_dx(helper, a, w, home, t));
+                sub_block = 0;
+                assert(r.issue_return(a, w, home, t, 0, diverted) && diverted == 1);
+                sub_block = 1;
+                if (!((block_idx + b) % 2)) assert(!assist_dx(helper, a, w, home, t));
+                sub_block = 0;
+            }
+            assert(r.complete(a, w, home) && !helper.bits);
+            expected_bytes = chunk;
+            diverted = 0;
+        }
         for (unsigned j = 0; j < 8; ++j) {
             Expert e(a, w, 8 + j);
             while (q[j].jobs[kDw1].bits || q[j].jobs[kDw2].bits)
@@ -140,6 +196,7 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
         }
     }
     assert(t.total == (width + h) / 128 * 8 * (workers / groups));
+    for (bool sent : t.dx) assert(sent == mixed);
     assert(std::all_of(t.seen.begin(), t.seen.end(), [](bool bit){return bit;}));
 }
 
@@ -157,7 +214,12 @@ class DwGroupTest(unittest.TestCase):
     def test_physical_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name, body in (("c_api/asc_simd.h", MOCK), ("ascend/sync.hpp", ""), ("simd/mega_moe_grad.hpp", "")):
+            source = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
+            helpers = "namespace deep_ep::mega_moe_grad::pipeline {\n"
+            for func in ("help_pack", "help_dx"):
+                start = source.index(f"__aicore__ inline bool {func}(")
+                helpers += source[start : source.index("\n}", start) + 2] + "\n"
+            for name, body in (("c_api/asc_simd.h", MOCK), ("ascend/sync.hpp", ""), ("simd/mega_moe_grad.hpp", helpers + "}")):
                 path = root / name
                 path.parent.mkdir()
                 path.write_text(body)

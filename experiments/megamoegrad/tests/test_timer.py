@@ -149,7 +149,7 @@ class TimerTest(unittest.TestCase):
     def test_dw_group(self):
         for groups in (1, 4):
             cores = 32
-            raw = np.zeros((3 * cores, 44, 4), dtype=np.int64)
+            raw = np.zeros((3 * cores, 45, 4), dtype=np.int64)
             raw[:, 0] = timer.PROTOCOL, 0, 100, 900
             raw[:, 1, 1] = range(3 * cores)
             raw[:, 1, 2] = 1
@@ -186,6 +186,22 @@ class TimerTest(unittest.TestCase):
                     self.assertEqual(int(r["dw_group"]), core % groups)
                     self.assertEqual(int(r["dw_worker"]), core // groups)
                     self.assertEqual(int(r["dw_workers"]), cores // groups)
+            # The group bit in dW.y and assist bit in dX.x share bit 30.
+            # Mixed traces must retain both ownership schemes independently.
+            for core in range(cores):
+                lane = 3 * core + 1 + core % 2
+                i = raw[lane, 0, 1]
+                x = 3 | (timer.DX_ASSIST if core % 2 else 0)
+                raw[lane, 2 + i] = 600, 700, (1 << 32) | ids["PutDx"], (256 << 32) | x
+                raw[lane, 0, 1] += 1
+            mixed = timer.decode(raw)
+            timer.check_dw_returns(mixed, 3584, 1792, {slot: peer}, expected_groups=groups)
+            self.assertEqual([e for e in mixed if e.stage in timer.DW_PUTS], events)
+            dx = [e for e in mixed if e.stage == "PutDx"]
+            self.assertEqual([e.core for e in dx], list(range(cores)))
+            for e in dx:
+                self.assertEqual((e.x, e.y, e.assisted), (3, 256, bool(e.core % 2)))
+                self.assertNotIn("dw_group", timer._details(e))
             if groups == 4:
                 raw[1, 2, 3] ^= 1
                 with self.assertRaisesRegex(ValueError, "dW ownership"):
@@ -251,6 +267,36 @@ class TimerTest(unittest.TestCase):
             self.assertEqual(timer._family(e), ("AIV_SHARED_GMM1_PROLOGUE_X_TOKENS", "completion"))
             self.assertEqual(timer._details(e)["input_format"], "BF16")
             self.assertEqual(timer._details(e._replace(slot=1))["input_format"], "MXFP8")
+
+    def test_dx_assist(self):
+        raw = np.zeros((96, 4, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(len(raw))
+        raw[:, 1, 2] = 1
+        tag = next(code for code, name in timer.NAMES.items() if name == "PutDx")
+        for c in range(32):
+            assist = c % 2
+            lane = 3*c+1+assist
+            raw[lane, 0, 1] = 1
+            raw[lane, 2] = 110, 160, tag, (256 << 32) | 7 | (timer.DX_ASSIST if assist else 0)
+        puts = [e for e in timer.decode(raw) if e.stage == "PutDx"]
+        self.assertEqual([e.core for e in puts], list(range(32)))
+        for e in puts:
+            self.assertEqual((e.assisted, e.x, e.y), (bool(e.core % 2), 7, 256))
+            self.assertEqual(timer._track(e), 4 if e.assisted else 1)
+            self.assertEqual(timer._details(e)["stripe_owner"], e.core)
+            self.assertEqual(timer._family(e)[1], "completion")
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = [r for r in csv.DictReader(stream) if r["stage"] == "PutDx"]
+            self.assertEqual(sum(int(r["assisted"]) for r in rows), 16)
+            self.assertTrue(all((r["lane"] == "AIV1") == (r["assisted"] == "1") for r in rows))
+        for lane, flags, n in ((1, timer.DX_ASSIST, 256), (5, 0, 256), (5, timer.DX_ASSIST, 127)):
+            bad = raw.copy()
+            bad[lane, 2, 3] = (n << 32) | flags | 7
+            with self.assertRaisesRegex(ValueError, "PutDx"):
+                timer.decode(bad)
 
     def test_assisted_input(self):
         raw = np.zeros((3 * 32, 5, 4), dtype=np.int64)
@@ -585,6 +631,8 @@ class TimerTest(unittest.TestCase):
         self.assertIn("kSavedFull = 1u << 31", header)  # Legacy traces and the SIMT probe.
         self.assertIn("kActivationSimd = 1u << 30", header)
         self.assertIn("kPackAssist = 1u << 30", header)
+        self.assertIn("kDxAssist = 1u << 30", header)
+        self.assertEqual(timer.DX_ASSIST, 1 << 30)
         self.assertIn(f"kBf16Weight = {timer.BF16_WEIGHT};", header)
         self.assertIn("kDwGroup = 1u << 30", header)
         self.assertIn("kDwRoute = 1u << 29", header)
@@ -593,7 +641,8 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
             set(timer.NAMES.values())
-            | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight", "DwGroup", "DwRoute", "PackAssist"},
+            | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight"}
+            | {"DwGroup", "DwRoute", "PackAssist", "DxAssist"},
         )
 
     def test_device_writer(self):
