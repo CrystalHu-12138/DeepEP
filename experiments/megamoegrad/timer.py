@@ -14,7 +14,7 @@ from typing import NamedTuple
 PROTOCOL = 0x4D470002
 ISSUE = 1 << 31
 PANEL_SIMD = 1 << 31  # In the worker or block coordinate of MakePair and the input/U/Z packs.
-ACTIVATION_SIMD = 1 << 30  # Forward Activation only. Bit 31 is reserved for unrolled SIMT.
+ACTIVATION_SIMD = 1 << 30  # Activation and ActivationGrad. Bit 31 denotes legacy unrolled SIMT.
 INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
@@ -230,7 +230,7 @@ def decode(raw):
             x = coords & 0xFFFFFFFF
             panel_simd = (stage in PANEL_STAGES or stage == "MakePair") and bool(x & PANEL_SIMD)
             saved_full = stage in ACTIVATIONS and bool(x & SAVED_FULL)
-            if stage == "Activation" and x & ACTIVATION_SIMD:
+            if stage in ACTIVATIONS and x & ACTIVATION_SIMD:
                 if saved_full:
                     raise ValueError(f"conflicting activation flags on rank {rank} lane {lane} index {index}")
                 panel_simd = True
@@ -291,6 +291,8 @@ def _details(e):
             args.update(stripe_owner=e.core)
         if e.stage in ACTIVATIONS:
             args.update(implementation="SIMD" if e.panel_simd else "SIMT_saved_full" if e.saved_full else "SIMT")
+            if e.stage == "ActivationGrad" and e.panel_simd:
+                args.update(tile_lines=4, dp_reduction="none" if e.slot == -1 else "SIMT")
         if e.stage in PANEL_STAGES:
             args.update(
                 implementation="SIMD" if e.panel_simd else "SIMT", tile_lines=128 if e.stage == "PackUTokens" else 256
