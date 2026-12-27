@@ -142,21 +142,27 @@ class TimerTest(unittest.TestCase):
             self.assertTrue(all((r["x"], r["y"], r["category"]) == ("3", "7", "completion") for r in rows))
 
     def test_peer_rotation_windows(self):
-        # Alternate slot 9 before the original slot 8, keeping each
-        # logical window on the odd physical core that owns its stripe.
-        events = [(stage, slot, x) for stage, x in (("PutDw2", 13), ("PutDw1", 27)) for slot in (9, 8)]
-        raw = np.zeros((6, 6, 4), dtype=np.int64)
+        for core in range(4):
+            with self.subTest(core=core):
+                self._check_rotation(core)
+
+    def _check_rotation(self, core):
+        # Keep the selected replica, logical window and physical stripe together.
+        slots = (8 + core, 8) if core else (8,)
+        events = [(stage, slot, x) for stage, x in (("PutDw2", 13), ("PutDw1", 27)) for slot in slots]
+        raw = np.zeros((12, 6, 4), dtype=np.int64)
         raw[:, 0] = timer.PROTOCOL, 0, 100, 900
-        raw[:, 1, 1] = range(6)
+        raw[:, 1, 1] = range(12)
         raw[:, 1, 2] = 1
-        raw[4, 0, 1] = len(events)
+        lane = 3 * core + 1
+        raw[lane, 0, 1] = len(events)
         ids = {stage: code for code, stage in timer.NAMES.items()}
         for n, (stage, slot, x) in enumerate(events):
-            raw[4, n + 2] = 120 + 90 * n, 180 + 90 * n, (slot << 32) | ids[stage], (128 << 32) | x
+            raw[lane, n + 2] = 120 + 90 * n, 180 + 90 * n, (slot << 32) | ids[stage], (128 << 32) | x
         decoded = [e for e in timer.decode(raw) if e.stage != "Kernel"]
         self.assertEqual([(e.stage, e.slot, e.x) for e in decoded], events)
         for e in decoded:
-            self.assertEqual((e.core, e.lane, e.y, timer._family(e)[1]), (1, "AIV0", 128, "completion"))
+            self.assertEqual((e.core, e.lane, e.y, timer._family(e)[1]), (core, "AIV0", 128, "completion"))
 
     def test_pack_first_interleaved_returns(self):
         # Home 0 packs after replica 8's dX but before its dW1 finishes.

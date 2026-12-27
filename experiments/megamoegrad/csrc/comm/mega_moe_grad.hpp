@@ -228,7 +228,7 @@ struct Returns {
 
     template <typename Timer>
     __aicore__ bool issue_return(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer,
-                                 Returns* next, bool& diverted)
+                                 uint32_t replicas_ahead, bool& diverted)
     {
         for (uint32_t part = 0; part < 4; ++part) {
             auto& job = jobs[part];
@@ -237,17 +237,20 @@ struct Returns {
                 const bool weight = part == kDw2 || part == kDw1;
                 if (weight) {
                     if (!dw_ready(e, part, i)) continue;
-                    // Only replace an already eligible dW. Odd cores probe one
-                    // adjacent replica, then owe the original order one dW.
-                    // Keep the physical stripe, window and completion together.
-                    if ((block_idx & 1u) && !diverted && next && a.config.num_ranks > 2 &&
+                    // Interleave four physical core groups, identical on every
+                    // rank. Probe one forward slot only, falling back to parity
+                    // near the window end. Never wrap into a home or next window.
+                    const uint32_t group = block_idx & 3u;
+                    const uint32_t delta = group <= replicas_ahead ? group : (group & 1u);
+                    Returns* next = delta && replicas_ahead ? this + delta : nullptr;
+                    if (!diverted && next && a.config.num_ranks > 2 &&
                         next->initialized && !next->inputs.bits && next->jobs[part].bits) {
                         const auto base = a.local_base();
                         const uint32_t j = e.slot - e.local;
                         const uint32_t src = w.replica_request.load(base, j);
-                        const uint32_t dst = w.replica_request.load(base, j + 1);
+                        const uint32_t dst = w.replica_request.load(base, j + delta);
                         if (src && dst && (src - 1) / e.local != (dst - 1) / e.local) {
-                            Expert other(a, w, e.slot + 1);
+                            Expert other(a, w, e.slot + delta);
                             const uint32_t bits = next->jobs[part].bits;
                             if (dw_ready(other, part, next->jobs[part].index(bits))) {
                                 next->submit(a, w, other, timer, part, bits);
@@ -332,9 +335,9 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                     done |= 1u << i;
                     progress = true;
                 } else if (!progress) {
-                    Returns* next = i + 1 < count ? &queue[i + 1] : nullptr;
+                    const uint32_t ahead = i < count ? count - 1 - i : 0;
                     progress = queue[i].issue_input(a, w, e, timer) ||
-                               queue[i].issue_return(a, w, e, timer, next, diverted);
+                               queue[i].issue_return(a, w, e, timer, ahead, diverted);
                 }
                 if (!queue[i].inputs.bits) pending &= ~(1u << i);
             }

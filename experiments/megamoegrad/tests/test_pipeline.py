@@ -83,10 +83,10 @@ void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned
     if (!e.replica) {
         const auto rep = e.slot + e.local;
         assert(timer.dp[rep] && timer.dx[rep]);
-        assert(Expert(a, w, rep).block[0].packed == 1);
+        assert(Expert(a, w, rep).block[0].packed == unsigned(block_idx < kPackShards));
         // Replica 1 receives its final dX shard during the first dW1 return.
         // All other homes can open with both dW1 windows still outstanding.
-        assert(timer.returned[rep] == (e.slot == 1 ? 1u : 0u));
+        if (a.config.num_ranks == 2) assert(timer.returned[rep] == (e.slot == 1 ? 1u : 0u));
     }
     e.block[b].arrived = e.workers - (e.slot == e.local + 1);
     e.block[b].dx = kDxShards - (e.slot == e.local + 1);
@@ -104,13 +104,13 @@ bool expired(const KernelArgs&, const Workspace&, uint64_t) { assert(false); ret
 // COMMUNICATE
 }
 
-void check_peer_rotation() {
+void check_peer_rotation(unsigned count) {
     KernelArgs a{};
     auto& c = a.config;
     c.hidden = 3584;
     c.intermediate_hidden = 1792;
     c.num_local_experts = 8;
-    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = 2 * B;
+    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = count * B;
     c.num_aic = 32;
     c.num_ranks = 8;
     Workspace w(a);
@@ -118,9 +118,8 @@ void check_peer_rotation() {
     std::vector<uint32_t> meta((w.return_slot.offset - w.expert_start.offset) / 4);
     a.scratch = uint64_t(controls.data());
     a.peers[0] = uint64_t(meta.data()) - w.expert_start.offset;
-    meta[9] = B;
-    std::fill(meta.begin() + 10, meta.begin() + 17, 2 * B);
-    Expert e(a, w, 8), other(a, w, 9);
+    for (unsigned j = 0; j <= 8; ++j) meta[8 + j] = std::min(j, count) * B;
+    Expert e(a, w, 8);
     const unsigned stride = 2 * e.j * e.q;
     for (unsigned part : {kDw2, kDw1}) {
         const unsigned n = (part == kDw2 ? e.width : e.h) / 128;
@@ -129,18 +128,20 @@ void check_peer_rotation() {
         const unsigned stage = part == kDw2 ? timing::kPutDw2 : timing::kPutDw1;
         std::set<std::tuple<unsigned, unsigned, unsigned>> chunks;
         for (block_idx = 0; block_idx < 32; ++block_idx) {
-            Returns q[2]{};
-            for (auto& r : q) {
-                r.initialized = true;
-                r.jobs[part].init(n);
+            Returns q[8]{};
+            for (unsigned j = 0; j < count; ++j) {
+                q[j].initialized = true;
+                q[j].jobs[part].init(n);
+                w.replica_request.store(a.local_base(), (7 - j % 7) * 8 + j + 1, j);
+                std::fill_n(Expert(a, w, 8 + j).dw_done + base, n * cols, 1u);
             }
-            w.replica_request.store(a.local_base(), 57u, 0);
-            w.replica_request.store(a.local_base(), 50u, 1);
-            std::fill_n(e.dw_done + base, n * cols, 1u);
-            std::fill_n(other.dw_done + base, n * cols, 1u);
+            unsigned offset = block_idx % 4;
+            if (offset >= count) offset = block_idx % 2;
+            unsigned probe = offset ? offset : 1;
+            Expert other(a, w, 8 + probe);
             CommTimer timer;
             bool diverted = false;
-            auto issue = [&] { return q[0].issue_return(a, w, e, timer, q + 1, diverted); };
+            auto issue = [&] { return q[0].issue_return(a, w, e, timer, count - 1, diverted); };
             // The alternate must not promote an unready primary or skip
             // a missing column. Equal owners and pending packs also fall back.
             std::fill_n(e.dw_done + base, n * cols, 0u);
@@ -149,28 +150,73 @@ void check_peer_rotation() {
             other.dw_done[base + cols - 1] = 0;
             assert(issue() && !diverted);
             other.dw_done[base + cols - 1] = 1;
-            w.replica_request.store(a.local_base(), 58u, 1);
+            w.replica_request.store(a.local_base(), 57u + probe, probe);
             assert(issue() && !diverted);
-            w.replica_request.store(a.local_base(), 50u, 1);
-            q[1].inputs.init(1);
+            w.replica_request.store(a.local_base(), (7 - probe) * 8 + probe + 1, probe);
+            q[probe].inputs.init(1);
             assert(issue() && !diverted);
-            q[1].inputs.pop(1);
-            assert(issue() && diverted == bool(block_idx & 1));
-            assert(timer.events.back().second == 8 + (block_idx & 1));
+            q[probe].inputs.pop(1);
+            assert(issue() && diverted == bool(offset));
+            assert(timer.events.back().second == 8 + offset);
             assert(issue() && !diverted && timer.events.back().second == 8);
-            while (issue()) {}
-            while (q[1].issue_return(a, w, other, timer, nullptr, diverted)) {}
-            assert(timer.events.size() == 2 * n);
-            for (unsigned i = 0; i < 2 * n; ++i) {
+            for (unsigned j = 0; j < count; ++j) {
+                Expert current(a, w, 8 + j);
+                while (q[j].jobs[part].bits) {
+                    const bool owed = diverted;
+                    assert(q[j].issue_return(a, w, current, timer, count - 1 - j, diverted));
+                    assert(!owed || (!diverted && timer.events.back().second == 8 + j));
+                    assert(timer.events.size() <= count * n);
+                }
+            }
+            assert(timer.events.size() == count * n);
+            for (unsigned i = 0; i < count * n; ++i) {
                 auto [kind, slot] = timer.events[i];
                 auto [window, rows] = timer.coords[i];
-                assert(kind == stage && (slot == 8 || slot == 9) && window < n && rows == 128);
+                assert(kind == stage && slot >= 8 && slot < 8 + count && window < n && rows == 128);
                 // Reconstruct the unchanged 32 KiB physical stripe mapping.
                 for (unsigned chunk = block_idx; chunk < 56; chunk += 32)
                     assert(chunks.emplace(slot, window, chunk).second);
             }
         }
-        assert(chunks.size() == 2 * n * 56);
+        assert(chunks.size() == count * n * 56);
+    }
+}
+
+// Exercise the real outer progress loop with a full window and a singleton
+// tail. The delayed arrival and dX completions come from send() above.
+void check_peer_progress() {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = c.intermediate_hidden = B;
+    c.num_local_experts = 9;
+    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = 18 * B;
+    c.num_aic = 32;
+    c.num_ranks = 8;
+    a.gate = a.dw1 = a.dw2 = 512;
+    Workspace w(a);
+    std::vector<uint32_t> meta((w.return_slot.offset - w.expert_start.offset) / 4);
+    a.peers[0] = uint64_t(meta.data()) - w.expert_start.offset;
+    for (unsigned i = 0; i <= 18; ++i) meta[i] = i * B;
+    for (unsigned i = 0; i < 9; ++i)
+        w.replica_request.store(a.local_base(), (7 - i % 7) * 9 + i + 1, i);
+    for (block_idx = 0; block_idx < 32; ++block_idx) {
+        std::vector<uint32_t> controls(w.arena.control_bytes / 4);
+        a.scratch = uint64_t(controls.data());
+        CommTimer timer;
+        communicate(a, w, timer);
+        std::set<std::tuple<unsigned, unsigned, unsigned>> sent;
+        for (unsigned i = 0; i < timer.events.size(); ++i) {
+            auto [stage, slot] = timer.events[i];
+            if (stage != timing::kPutDw1 && stage != timing::kPutDw2) continue;
+            auto [x, rows] = timer.coords[i];
+            assert(slot >= 9 && slot < 18 && x < 2 && rows == 128);
+            assert(sent.emplace(stage, slot, x).second);
+        }
+        assert(sent.size() == 36);
+        for (unsigned i = 0; i < 18; ++i) {
+            assert(timer.dp[i] && timer.dx[i]);
+            assert(Expert(a, w, i).block[0].packed == unsigned(block_idx < kPackShards));
+        }
     }
 }
 
@@ -359,7 +405,6 @@ void check_sparse_layout() {
 }
 
 int main() {
-    check_peer_rotation();
     for (unsigned n = 1; n <= 33; ++n) {
         for (unsigned core = 0; core < 32; ++core) {
             std::set<unsigned> slots;
@@ -370,6 +415,8 @@ int main() {
             }
         }
     }
+    check_peer_progress();
+    for (unsigned count = 2; count <= 8; ++count) check_peer_rotation(count);
     for (unsigned local : {4u, 8u, 9u}) check_pack_first(local);
     Returns r{};
     assert(r.can_open_home());
