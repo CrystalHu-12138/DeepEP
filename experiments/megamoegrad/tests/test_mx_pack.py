@@ -45,7 +45,7 @@ float asc_reduce_max(float x) {
 
 PANEL_MOCK = r"""
 using vector_float = Vec<float>;
-constexpr unsigned PAT_VL64 = 64;
+constexpr unsigned PAT_VL64 = 64, PAT_VL8 = 8;
 enum class asc_position_quarter_mode {
     DISPERSE_FIRST_QUARTER, DISPERSE_SECOND_QUARTER, DISPERSE_THIRD_QUARTER, DISPERSE_FOURTH_QUARTER
 };
@@ -308,7 +308,71 @@ void check_tokens(unsigned hidden, unsigned rows, unsigned shards) {
     assert(expected == actual);
 }
 
+void check_pair(unsigned rows, unsigned h, unsigned workers, bool sweep = false) {
+    namespace simd = deep_ep::mega_moe_grad::simd;
+    const unsigned record = h + h / 32, pitch = (2 * record + 31) & ~31u;
+    assert(simd::pair_simd(rows, h, pitch, workers));
+    assert(!simd::pair_simd(rows, h, pitch + 32, workers));
+    assert(!simd::pair_simd(rows, h, pitch, rows + 1));
+    std::mt19937 rng(rows + h);
+    std::vector<uint16_t> x(rows * h), dy(rows * h);
+    const uint16_t ties[] = {0x43e0, 0x3f88, 0x3f98, 0x3a80, 0x3b40, 0, 0x0080, 0x3c70};
+    for (auto src : {&x, &dy}) {
+        for (unsigned i = 0; i < src->size(); ++i) {
+            unsigned g = i / 32, sign = (i & 1) << 15;
+            if (sweep) {
+                unsigned peak = std::min(g, 0x7f80u);
+                (*src)[i] = sign | (i % 32 < 2 ? peak : rng() % (peak + 1));
+            } else if (g % 19 == 0) {
+                (*src)[i] = sign;
+            } else if (g % 19 == 1) {
+                (*src)[i] = sign | ties[(i / 2) % 8];
+            } else {
+                (*src)[i] = round_bf16(int(rng()) * (src == &x ? 0x1p-32f : 0x1p-20f));
+            }
+        }
+    }
+    std::vector<uint8_t> ref(rows * pitch, 0x5a), out(ref.size() + 64, 0xa5);
+    for (unsigned c = 0; c < workers; ++c)
+        for (unsigned w = 0; w < 8; ++w) {
+            maxima.clear();
+            // The second pass sees all warp maxima.
+            for (unsigned i = 0; i < 64; ++i) {
+                cursor = 0;
+                threadIdx.x = 32 * w + i % 32;
+                vf_make_pair(x.data(), dy.data(), ref.data(), rows, h, pitch, c, workers);
+            }
+        }
+    for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull})
+        for (unsigned i = 0; i < 8; ++i) if (i != 2 && i != 3) e->notify(i);
+    memset(ub, 0xcd, sizeof(ub));
+    for (unsigned c = workers; c--;) {
+        simd::make_pair_rows(x.data(), dy.data(), out.data() + 32, rows, h, pitch, c, workers);
+        for (auto e : {kUbEmpty, kInputFull, kOutputFull})
+            for (unsigned i = 0; i < 8; ++i) assert(e.set[i] == (i != 2 && i != 3));
+        for (unsigned r = 0; r < rows && rows < 100; ++r)
+            for (unsigned i = r * pitch; i < (r + 1) * pitch; ++i)
+                assert(out[32 + i] == (r % workers >= c ? ref[i] : 0xa5));
+    }
+    assert(!memcmp(ref.data(), out.data() + 32, ref.size()));
+    for (unsigned r = 0; r < rows; ++r)
+        for (unsigned i = 2 * record; i < pitch; ++i) assert(!out[32 + r * pitch + i]);
+    for (unsigned i = 0; i < 32; ++i) assert(out[i] == 0xa5 && out[32 + ref.size() + i] == 0xa5);
+    for (unsigned i = 0; i < sizeof(ub); ++i)
+        if (i < 16 * 1024 || i >= 96 * 1024) assert(ub[i] == 0xcd);
+    for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull})
+        for (unsigned i = 0; i < 8; ++i) if (i != 2 && i != 3) e->wait(i);
+}
+
 int main() {
+    assert(!deep_ep::mega_moe_grad::simd::pair_simd(64, 6912, 14272, 64));
+    assert(!deep_ep::mega_moe_grad::simd::pair_simd(64, 128, 288, 64));
+    check_pair(11, 256, 4);
+    check_pair(17, 512, 6);
+    check_pair(23, 768, 6);
+    check_pair(65, 6656, 64);
+    check_pair(1024, 1024, 8, true);
+    check_pair(257, 3584, 64);
     check_dy(256, 8);
     check_dy(768, 3, 64);
     check_dy(3584, 8);
@@ -354,7 +418,7 @@ class MxPackTest(unittest.TestCase):
             "reinterpret_cast<__ubuf__ uint8_t*>(16384 + slot * bytes)", "ub + 16384 + slot * bytes"
         )
         mock_simd = (ROOT / "tests/mx_weight_mock.hpp").read_text()
-        for header in ("mx_panel.hpp", "mx_dy.hpp"):
+        for header in ("mx_panel.hpp", "mx_dy.hpp", "mx_pair.hpp"):
             panel = (ROOT / "csrc/simd" / header).read_text()
             mx += panel[panel.index("namespace deep_ep") :].replace(
                 "reinterpret_cast<__ubuf__ uint8_t*>(base + slot * bytes)", "ub + base + slot * bytes"

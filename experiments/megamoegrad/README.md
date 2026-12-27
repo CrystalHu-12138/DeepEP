@@ -68,6 +68,8 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out, timer
 
 完整 256 行块使用 SIMD 双缓冲，`PackUTokens`、`PackZTokens` 每次处理 128 行 × 64 列，横向 `PackZ` 每次处理 64 行 × 128 列。三者都计到写回完成。尾块走 SIMT 补零，`PackUTokens` 计到写回完成，两个 Z 量化任务记录下发区间。原始 x 的第 31 位标记 SIMD，离线解析后 x 仍为行块号。时间线和逐核 CSV 的 `implementation` 标记实际路径。
 
+`MakePair` 使用两个 AIV，按 `worker = 2 * core + sub_block` 分配整行。每行依次写入 X 的 H 个 E4M3 字节和 H/32 个指数、dY 的同样两段，行尾补零至 32 字节对齐。每个 AIV 在 UB 的 [16, 96) KiB 区间使用双槽，按 256 列分块直接量化 BF16。H 为 256 的倍数且不超过 6656、行数至少等于 worker 总数时启用 SIMD，其余情况沿用 SIMT。计时结束于本 AIV 写回完成，早于核间等待。原始 x 的第 31 位标识 SIMD，解析后 `x`、`y` 分别保留 worker 编号和总数，详情显示 `implementation`。
+
 路由专家在 AIV0 打包输入，共享专家在 AIV1 打包输入。`PackDy` 按 128 行 × 128 列重排已量化的 256 行满块，尾块用 SIMT 补齐。`PackDy`、重算时的 `PackX` 和所需的 `PackDyTokens`、`PackXTokens` 分别计到写回完成，坐标为行块号和分片号。解析器保留旧版 `ISSUE` 记录的下发语义。
 
 TopK 为 8 且 H 为 64 的倍数时，`AIV_COMBINE` 计时到两个 SIMD 槽全部写回完成。GatherDp 在进入 Combine 前完成，dW 在 Combine 写回后复用 UB。其他配置的 `AIV_COMBINE_ISSUE` 记录 SIMT 下发区间。

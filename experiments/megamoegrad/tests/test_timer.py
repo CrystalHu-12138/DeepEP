@@ -25,12 +25,33 @@ else:
 
 class TimerTest(unittest.TestCase):
     def test_make_pair_workers(self):
+        raw = np.zeros((3 * 32, 4, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 500
+        raw[:, 1, 1] = range(len(raw))
+        raw[:, 1, 2] = 1
         for worker in range(64):
-            e = timer.Event(0, "pipeline", worker // 2, "AIV" + str(worker % 2), 1,
-                            "MakePair", -2, worker, 64, 100, 150, False)
+            lane = 3 * (worker // 2) + 1 + worker % 2
+            raw[lane, 0, 1] = 2
+            for i, flag in enumerate((0, timer.PANEL_SIMD)):
+                raw[lane, 2 + i] = 110 + i * 100, 170 + i * 100, 0x10007 - (2 << 32), (64 << 32) | flag | worker
+        tasks = [e for e in timer.decode(raw) if e.stage == "MakePair"]
+        self.assertEqual(len(tasks), 128)
+        for index, e in enumerate(tasks):
+            worker, path = divmod(index, 2)
+            self.assertEqual((e.core, e.lane, e.slot), (worker // 2, f"AIV{worker % 2}", -2))
+            self.assertEqual((e.x, e.y, e.panel_simd), (worker, 64, bool(path)))
+            self.assertEqual(timer._details(e)["implementation"], ("SIMT", "SIMD")[path])
             self.assertEqual(timer._family(e)[1], "completion")
             self.assertEqual((timer._details(e)["worker"], timer._details(e)["workers"]), (worker, 64))
             self.assertNotIn("worker", timer._details(e._replace(issue=True, x=0, y=0)))
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = [r for r in csv.DictReader(stream) if r["stage"] == "MakePair"]
+            self.assertEqual(
+                [(int(r["x"]), int(r["y"]), r["implementation"]) for r in rows],
+                [(w, 64, path) for w in range(64) for path in ("SIMT", "SIMD")],
+            )
 
     def test_dp_path(self):
         raw = np.zeros((3, 4, 4), dtype=np.int64)
