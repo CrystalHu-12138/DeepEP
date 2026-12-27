@@ -210,6 +210,36 @@ class TimerTest(unittest.TestCase):
             self.assertEqual(timer._details(e)["input_format"], "BF16")
             self.assertEqual(timer._details(e._replace(slot=1))["input_format"], "MXFP8")
 
+    def test_dx_assist(self):
+        raw = np.zeros((96, 4, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(len(raw))
+        raw[:, 1, 2] = 1
+        tag = next(code for code, name in timer.NAMES.items() if name == "PutDx")
+        for c in range(32):
+            assist = c % 2
+            lane = 3*c+1+assist
+            raw[lane, 0, 1] = 1
+            raw[lane, 2] = 110, 160, tag, (256 << 32) | 7 | (timer.DX_ASSIST if assist else 0)
+        puts = [e for e in timer.decode(raw) if e.stage == "PutDx"]
+        self.assertEqual([e.core for e in puts], list(range(32)))
+        for e in puts:
+            self.assertEqual((e.assisted, e.x, e.y), (bool(e.core % 2), 7, 256))
+            self.assertEqual(timer._track(e), 4 if e.assisted else 1)
+            self.assertEqual(timer._details(e)["stripe_owner"], e.core)
+            self.assertEqual(timer._family(e)[1], "completion")
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = [r for r in csv.DictReader(stream) if r["stage"] == "PutDx"]
+            self.assertEqual(sum(int(r["assisted"]) for r in rows), 16)
+            self.assertTrue(all((r["lane"] == "AIV1") == (r["assisted"] == "1") for r in rows))
+        for lane, flags, n in ((1, timer.DX_ASSIST, 256), (5, 0, 256), (5, timer.DX_ASSIST, 127)):
+            bad = raw.copy()
+            bad[lane, 2, 3] = (n << 32) | flags | 7
+            with self.assertRaisesRegex(ValueError, "PutDx"):
+                timer.decode(bad)
+
     def test_assisted_input(self):
         raw = np.zeros((3 * 32, 5, 4), dtype=np.int64)
         raw[:, 0] = timer.PROTOCOL, 0, 100, 900
@@ -543,13 +573,15 @@ class TimerTest(unittest.TestCase):
         self.assertIn("kSavedFull = 1u << 31", header)  # Legacy traces and the SIMT probe.
         self.assertIn("kActivationSimd = 1u << 30", header)
         self.assertIn("kPackAssist = 1u << 30", header)
+        self.assertIn("kDxAssist = 1u << 30", header)
+        self.assertEqual(timer.DX_ASSIST, 1 << 30)
         self.assertIn(f"kBf16Weight = {timer.BF16_WEIGHT};", header)
         self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
             set(timer.NAMES.values())
-            | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight", "PackAssist"},
+            | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight", "PackAssist", "DxAssist"},
         )
 
     def test_device_writer(self):

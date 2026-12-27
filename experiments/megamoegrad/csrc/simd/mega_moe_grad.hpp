@@ -700,7 +700,14 @@ __aicore__ inline bool pack_weight(const KernelArgs& a, const Workspace& w, cons
     return true;
 }
 
+__aicore__ inline bool help_dx(const KernelArgs& a, const Expert& e)
+{
+    // Never change the replica completion gate for shared packed weights.
+    return !e.replica && e.workers <= 32 && help_pack(a, e);
+}
+
 struct VectorQueue {
+    Window dx_help;  // Optional, never part of vector completion.
     Window u, inputs, grad, dp, dx;
     uint32_t u_owner, grad_owner;
     bool initialized = false, w2 = false, w1 = false;
@@ -720,6 +727,7 @@ struct VectorQueue {
             if (e.shared) inputs.split(e.blocks * kPackShards, e.workers);
             if (!e.shared) {
                 if (help_pack(a, e)) inputs.split(e.rows / B * kPackShards, e.workers);
+                if (help_dx(a, e)) dx_help.init(e.rows / B);
                 dp.split(e.blocks, e.workers);
                 dx.split(e.blocks * kDxShards, e.workers);
             }

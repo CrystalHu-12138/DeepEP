@@ -62,6 +62,7 @@ constexpr uint32_t kIssue = 1u << 31;
 // Input and U/Z packs store the block index in x. MakePair stores its worker. Bit 31 flags SIMD.
 constexpr uint32_t kPanelSimd = 1u << 31;
 constexpr uint32_t kPackAssist = 1u << 30;  // Routed input shard won by AIV1, in x.
+constexpr uint32_t kDxAssist = 1u << 30;    // Home PutDx stripe won by AIV1, in x.
 // Activation and ActivationGrad use bit 30 for SIMD. Bit 31 identifies legacy unrolled SIMT.
 constexpr uint32_t kActivationSimd = 1u << 30;
 constexpr uint32_t kGrad8 = 1u << 29;  // Eight-row SIMD with a separate routed GradDot.

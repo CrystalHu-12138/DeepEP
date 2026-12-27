@@ -158,6 +158,32 @@ __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Exper
     flush();
 }
 
+// Sibling lanes compete only for rows core + k * workers. AIV0 retains
+// the job until AIV1 drains both MTE stages and flushes the remote stores.
+__aicore__ inline bool claim_dx(const Expert& e, uint32_t b)
+{
+    const uint32_t bit = 1u << block_idx;
+    return !(asc_atomic_or(&e.block[b].dx_claimed, bit) & bit);
+}
+
+template <typename Timer>
+__aicore__ inline bool assist_dx(Window& jobs, const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer)
+{
+    for (uint32_t mask = jobs.bits; mask; mask &= mask - 1) {
+        const uint32_t b = jobs.index(mask);
+        if (load(&e.block[b].dx) != kDxShards) continue;
+        jobs.pop(mask);
+        if (!claim_dx(e, b)) return false;
+        asc_sync_data_barrier(DSB_DDR);
+        timer.begin();
+        send(a, w, e, kDx, b);
+        timer.end(timing::kPutDx, e.slot, b | timing::kDxAssist, e.count(b));
+        asc_atomic_or(&e.block[b].dx_sent, 1u << block_idx);
+        return true;
+    }
+    return false;
+}
+
 // Each AIV0 keeps its own acknowledgements. A missing part does not
 // prevent other ready rows or slots from using this core's DMA banks.
 struct Returns {
@@ -254,6 +280,12 @@ struct Returns {
                     diverted = 0;
                 } else if (part == kDp ? !load(&e.block[i].dp) : load(&e.block[i].dx) != kDxShards)
                     continue;
+                if (part == kDx && help_dx(a, e) && i < e.rows / B && !claim_dx(e, i)) {
+                    if (!(load(&e.block[i].dx_sent) & (1u << block_idx))) continue;
+                    asc_sync_data_barrier(DSB_DDR);
+                    job.pop(mask);
+                    return true;
+                }
                 submit(a, w, e, timer, part, mask);
                 return true;
             }
