@@ -272,6 +272,59 @@ void check_dy(unsigned hidden, unsigned shards, unsigned padding = 0) {
     }
 }
 
+void check_bf16_weight(unsigned lines, unsigned depth, unsigned cores, bool sweep = false) {
+    std::mt19937 rng(lines * depth + cores);
+    std::vector<uint16_t> src(lines * depth);
+    const uint16_t ties[] = {0x43e0, 0x3f88, 0x3f98, 0x3a80, 0x3b40, 0, 0x0080, 0x3c70};
+    for (unsigned i = 0; i < src.size(); ++i) {
+        const unsigned group = i / 32, sign = (i & 1) << 15;
+        if (sweep) {
+            const unsigned peak = std::min(group, 0x7f80u);
+            src[i] = sign | (i % 32 < 2 ? peak : rng() % (peak + 1));
+        } else if (group % 11 == 0) {
+            src[i] = sign;
+        } else if (group % 11 == 1) {
+            src[i] = sign | ties[(i / 2) % 8];
+        } else {
+            src[i] = round_bf16(int(rng()) * 0x1p-31f);
+        }
+    }
+    // Run the actual fallback twice per warp so asc_reduce_max has seen all lanes.
+    std::vector<uint8_t> expected(lines * depth / 32 * 33, 0x5a), out(expected.size() + 64, 0xa5);
+    for (unsigned c = 0; c < cores; ++c) {
+        for (unsigned w = 0; w < 8; ++w) {
+            maxima.clear();
+            for (unsigned i = 0; i < 64; ++i) {
+                cursor = 0;
+                threadIdx.x = 32 * w + i % 32;
+                vf_pack<false>(reinterpret_cast<uint8_t*>(src.data()), nullptr, expected.data(),
+                               Format::kBfloat16, lines, depth, 0, 256, c, cores);
+            }
+        }
+    }
+    for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull})
+        for (unsigned i = 0; i < 8; ++i) if (i != 2 && i != 3) e->notify(i);
+    memset(ub, 0xcd, sizeof(ub));
+    for (unsigned c = cores; c--;) {
+        deep_ep::mega_moe_grad::simd::pack_bf16_weight(src.data(), out.data() + 32, lines, depth, c, cores);
+        for (auto e : {kUbEmpty, kInputFull, kOutputFull})
+            for (unsigned i = 0; i < 8; ++i) assert(e.set[i] == (i != 2 && i != 3));
+        for (unsigned i = 0; i < sizeof(ub); ++i)
+            if (i < 16384 || i >= 16384 + 2 * 64 * 388) assert(ub[i] == 0xcd);
+        if (lines <= 512) {
+            for (unsigned i = 0; i < expected.size(); ++i) {
+                unsigned tile = i / (256 * 132), pos = i % (256 * 132);
+                unsigned quarter = pos < 32768 ? (pos / 2048) % 4 : (pos - 32768) / 256;
+                assert(out[32 + i] == ((tile * 4 + quarter) % cores >= c ? expected[i] : 0xa5));
+            }
+        }
+    }
+    assert(!memcmp(out.data() + 32, expected.data(), expected.size()));
+    for (unsigned i = 0; i < 32; ++i) assert(out[i] == 0xa5 && out[32 + expected.size() + i] == 0xa5);
+    for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull})
+        for (unsigned i = 0; i < 8; ++i) if (i != 2 && i != 3) e->wait(i);
+}
+
 void check_bf16_tokens(unsigned hidden, unsigned shards, bool sweep = false) {
     std::mt19937 rng(hidden + shards);
     std::vector<uint16_t> src(256 * hidden);
@@ -356,6 +409,11 @@ void check_tokens(unsigned hidden, unsigned rows, unsigned shards) {
 }
 
 int main() {
+    check_bf16_weight(256, 128, 4);
+    check_bf16_weight(512, 768, 7);
+    check_bf16_weight(1024, 1024, 3, true);
+    check_bf16_weight(1792, 3584, 32);
+    check_bf16_weight(3584, 3584, 32);
     check_bf16_tokens(256, 8);
     check_bf16_tokens(768, 3);
     check_bf16_tokens(3584, 8);

@@ -36,11 +36,17 @@ using namespace deep_ep::mega_moe_grad;
 using namespace deep_ep::mega_moe_grad::pipeline;
 
 // Keep each pack busy until the real pipeline flush retires it.
-enum class Format { kPair, kBfloat16 };
+enum class Format { kPair, kBfloat16, kWeight, kWeightTransposed, kBfloat16Transposed };
 bool simd_path;
 uint64_t original_x;
 template<bool Dw, class... T> void pack(T...) { busy = true; simd_path = false; }
 namespace simd {
+    template<class... T> void pack_mx_weight(T...) { busy = simd_path = true; }
+    void pack_bf16_weight(uint16_t* src, uint8_t*, unsigned lines, unsigned depth, unsigned core, unsigned workers) {
+        assert(uint64_t(src) == (lines == 256 ? 512 : 1024));
+        assert(depth == (lines == 256 ? 1024 : 256) && core < workers);
+        busy = simd_path = true;
+    }
     void pack_bf16_tokens(uint16_t* x, uint8_t*, unsigned, unsigned, unsigned) {
         assert(uint64_t(x) == original_x);
         busy = simd_path = true;
@@ -61,6 +67,46 @@ struct PackTimer {
     }
 };
 // PACK_INPUT
+// PACK_WEIGHT
+
+struct WeightTimer {
+    std::vector<std::pair<unsigned, unsigned>> stages;
+    void begin() { assert(!busy); }
+    void end(unsigned stage, int slot, unsigned path = 0) {
+        assert(!busy && slot == -1 && bool(path) == simd_path);
+        stages.emplace_back(stage, path);
+    }
+};
+
+void check_shared_weights(unsigned workers, unsigned sf, bool recompute) {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = 256;
+    c.intermediate_hidden = c.shared_intermediate_hidden = 512;
+    c.num_local_experts = c.num_tokens = c.num_max_tokens_per_rank = c.num_ranks = 1;
+    c.num_aic = workers;
+    a.shared_gate = recompute ? 0 : 512;
+    a.shared_w1 = 512;
+    a.shared_w2 = 1024;
+    a.shared_sf1 = sf & 1 ? 2048 : 0;
+    a.shared_sf2 = sf & 2 ? 4096 : 0;
+    Workspace w(a);
+    std::vector<uint32_t> controls(w.arena.control_bytes / 4);
+    a.scratch = uint64_t(controls.data());
+    Expert e(a, w, 2);
+    for (block_idx = 0; block_idx < workers; ++block_idx) {
+        WeightTimer timer;
+        assert(pack_weight<true>(a, w, e, timer));
+        assert(pack_weight<false>(a, w, e, timer));
+        WeightTimer expected;
+        expected.stages.emplace_back(timing::kPackW2, a.shared_sf2 ? workers <= 4 : workers <= 16 ? 2 : 0);
+        if (recompute) expected.stages.emplace_back(timing::kPackW1Transposed, 0);
+        expected.stages.emplace_back(timing::kPackW1, a.shared_sf1 ? workers <= 8 : workers <= 32 ? 2 : 0);
+        assert(timer.stages == expected.stages);
+    }
+    assert(e.state->packed1 == workers && e.state->packed2 == workers);
+    assert(e.state->transposed == (recompute ? workers : 0));
+}
 
 void check(unsigned h, unsigned i, unsigned local, unsigned rows, unsigned workers, bool saved, bool shared) {
     KernelArgs a{};
@@ -191,6 +237,9 @@ void check_sparse_layout() {
 }
 
 int main() {
+    for (unsigned workers : {1u, 4u, 8u, 16u, 32u, 64u})
+        for (unsigned sf = 0; sf < 4; ++sf)
+            for (bool recompute : {false, true}) check_shared_weights(workers, sf, recompute);
     check_sparse_layout();
     check(3584, 1792, 8, 2048, 32, true, false);
     check(3584, 1792, 8, 4096, 32, true, true);
@@ -214,10 +263,12 @@ class PipelineTest(unittest.TestCase):
             source = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
             start = source.index("template <typename Timer>\n__aicore__ inline void pack_input(")
             pack_input = source[start : source.index("\n}", start) + 2]
+            start = source.index("template <bool kDown, typename Timer>\n__aicore__ inline bool pack_weight(")
+            pack_weight = source[start : source.index("\n}", start) + 2]
             exe = root / "queue"
             subprocess.run(
                 ["c++", "-std=c++17", "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
-                input=CHECK.replace("// PACK_INPUT", pack_input),
+                input=CHECK.replace("// PACK_INPUT", pack_input).replace("// PACK_WEIGHT", pack_weight),
                 text=True,
                 check=True,
             )

@@ -382,11 +382,12 @@ class TimerTest(unittest.TestCase):
         entries = re.findall(r"k(\w+) = (0x[\da-fA-F]+)", stages)
         self.assertEqual(len(entries), len(timer.NAMES))
         self.assertEqual({int(value, 16): name for name, value in entries}, timer.NAMES)
+        self.assertIn(f"kBf16Weight = {timer.BF16_WEIGHT};", header)
         self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
-            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd", "SavedFull", "ActivationSimd"},
+            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd", "SavedFull", "ActivationSimd", "Bf16Weight"},
         )
 
     def test_device_writer(self):
@@ -564,6 +565,29 @@ int main() {
             timer.decode(raw)
         raw[:, 2, 2] &= ~timer.ISSUE
         self.assertFalse(any(e.issue for e in timer.decode(raw)))
+
+    def test_shared_bf16_weight_paths(self):
+        raw = np.zeros((3, 8, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 6
+        for i, code in enumerate((0x2000, 0x20)):
+            for x in range(3):
+                t = 100 + (i * 3 + x) * 100
+                raw[2, 2 + i * 3 + x] = t, t + 80, code - (1 << 32), x
+        packs = [e for e in timer.decode(raw) if e.stage != "Kernel"]
+        for e in packs:
+            self.assertEqual(timer._family(e)[1], "completion")
+            self.assertEqual((e.lane, e.slot, e.y), ("AIV1", -1, 0))
+            if e.x == timer.BF16_WEIGHT:
+                self.assertEqual(timer._details(e)["input_format"], "BF16")
+                self.assertEqual(timer._details(e)["tile_lines"], 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = [r for r in csv.DictReader(stream) if r["stage"] != "Kernel"]
+            self.assertEqual([r["implementation"] for r in rows], ["SIMT", "SIMD", "SIMD_BF16"] * 2)
 
     def test_weight_pack_tracks(self):
         for stage, name in (

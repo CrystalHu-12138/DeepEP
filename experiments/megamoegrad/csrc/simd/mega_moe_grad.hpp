@@ -640,18 +640,22 @@ __aicore__ inline bool pack_weight(const KernelArgs& a, const Workspace& w, cons
     }
     const uint32_t lines = kDown ? e.width : e.h, depth = kDown ? e.h : 2 * e.width;
     const uint64_t dst = kDown ? e.w2 : e.w1;
-    // H and I are multiples of 256. Keep warp striping for small matrices
-    // where assigning whole tiles would leave workers idle.
+    // BF16 splits each tile into four 64-row quarters. Keep warp striping
+    // when assigning whole work units would leave workers idle.
     static_assert(B == 256);
-    const bool use_simd = sf && (lines / B) * (depth / 128) >= e.workers;
+    const uint32_t tiles = (lines / B) * (depth / 128);
+    const bool use_simd = sf && tiles >= e.workers;
+    const bool bf16 = e.shared && !sf && !(lines % B) && !(depth % 128) && tiles * 4 >= e.workers;
     timer.begin();
-    if (use_simd)
+    if (bf16)
+        simd::pack_bf16_weight(get_ptr<uint16_t>(data), get_ptr<uint8_t>(dst), lines, depth, idx, e.workers);
+    else if (use_simd)
         simd::pack_mx_weight(get_ptr<uint8_t>(data), get_ptr<uint8_t>(sf), get_ptr<uint8_t>(dst), lines, depth, idx,
                              e.workers);
     else
         pack<false>(data, dst, sf ? Format::kWeight : Format::kBfloat16, lines, depth, B, idx, e.workers, sf);
     flush();
-    timer.end(kDown ? timing::kPackW2 : timing::kPackW1, e.trace_slot(), use_simd);
+    timer.end(kDown ? timing::kPackW2 : timing::kPackW1, e.trace_slot(), bf16 ? timing::kBf16Weight : use_simd);
     asc_atomic_add(kDown ? &e.state->packed2 : &e.state->packed1, 1u);
     return true;
 }

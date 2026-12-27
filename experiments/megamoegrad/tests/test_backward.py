@@ -7,7 +7,7 @@ import torch
 
 pytest.importorskip("torch_npu")
 from experiments.megamoegrad import Layout, SymBuffer, allocate_timer, megamoe_backward, save_metadata
-from experiments.megamoegrad.timer import decode
+from experiments.megamoegrad.timer import BF16_WEIGHT, decode
 from experiments.megamoegrad.tests.device_cases import prepare_random
 from experiments.megamoegrad.tests.reference import mx, ref
 from experiments.megamoegrad.tests.run_megamoegrad import parse_args
@@ -286,6 +286,10 @@ def test_saved_activation_timer(clamp):
     )
     case.check(out, False)
     events = decode(raw.cpu())
+    for stage in ("PackW1", "PackW2"):
+        weights = [e for e in events if e.stage == stage and e.slot == -1]
+        assert sorted(e.core for e in weights) == list(range(b.cores))
+        assert all(e.lane == "AIV1" and e.x == BF16_WEIGHT and not e.issue for e in weights)
     for slot in (-1, *range(cfg.local)):
         for stage in ("Activation", "ActivationGrad"):
             work = [e for e in events if e.stage == stage and e.slot == slot]
