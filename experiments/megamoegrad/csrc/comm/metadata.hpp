@@ -2,6 +2,7 @@
 
 #include <comm/mega_moe_grad.hpp>
 #include <simd/mega_moe_grad.hpp>
+#include <simd/mx_pair.hpp>
 
 namespace deep_ep::mega_moe_grad::comm {
 
@@ -109,6 +110,17 @@ __simt_vf__ __aicore__ __launch_bounds__(256) void vf_clear_queues(__gm__ uint32
     for (uint64_t i = core * 256 + threadIdx.x; i < words; i += workers * 256) queue[i] = 0;
 }
 
+__aicore__ inline bool make_pair(__gm__ uint16_t* x, __gm__ uint16_t* dy, __gm__ uint8_t* out, uint32_t rows,
+                                 uint32_t h, uint32_t pitch, uint32_t worker, uint32_t workers)
+{
+    const bool use_simd = simd::pair_simd(rows, h, pitch, workers);
+    if (use_simd)
+        simd::make_pair_rows(x, dy, out, rows, h, pitch, worker, workers);
+    else
+        asc_vf_call<simd::vf_make_pair>(cce::dim3(simd::kNumThreads), x, dy, out, rows, h, pitch, worker, workers);
+    return use_simd;
+}
+
 template <typename Timer>
 __aicore__ inline bool build_metadata(const KernelArgs& args, const Workspace& workspace, Timer& timer)
 {
@@ -147,6 +159,9 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, const Workspace& w
         timer.issue(timing::kClearReturns);
     }
     if (!sync_peers(args, workspace, timer, timing::kSyncRoutes)) return false;
+    const uint32_t workers = 2 * config.num_aic;
+    uint32_t worker = 0;
+    bool pair_simd = false;
     if ASC_IS_AIV {
         if (core_idx == 0 && !asc_get_sub_block_id()) {
             timer.begin();
@@ -154,16 +169,17 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, const Workspace& w
                 workspace.peer_tokens.store(base, workspace.num_tokens.load(args.peers[i]), i);
             timer.end(timing::kExchangeLengths);
         }
-        if (asc_get_sub_block_id()) {
-            timer.begin();
-            asc_vf_call<simd::vf_make_pair>(cce::dim3(simd::kNumThreads), get_ptr<uint16_t>(args.x),
-                                            get_ptr<uint16_t>(args.dy), workspace.pair.get_ptr(base), config.num_tokens,
-                                            config.hidden, uint32_t(workspace.pair.stride_bytes), core_idx,
-                                            config.num_aic);
-            timer.issue(timing::kMakePair);
-        }
+        worker = 2 * core_idx + asc_get_sub_block_id();
+        timer.begin();
+        pair_simd = make_pair(get_ptr<uint16_t>(args.x), get_ptr<uint16_t>(args.dy), workspace.pair.get_ptr(base),
+                              config.num_tokens, config.hidden, uint32_t(workspace.pair.stride_bytes), worker, workers);
     }
-    sync_groups();
+    // Timestamp at the existing group drain, before waiting for other lanes.
+    asc_sync();
+    if ASC_IS_AIV {
+        timer.end(timing::kMakePair, timing::kGlobal, pair_simd ? worker | timing::kPanelSimd : worker, workers);
+    }
+    sync_groups<true>();
     if ASC_IS_AIV {
         if (asc_get_sub_block_id()) {
             timer.begin();

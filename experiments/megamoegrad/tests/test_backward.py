@@ -318,6 +318,11 @@ def test_timer_preserves_pipeline_results(topk):
     case.check(normal, False)
     events = decode(raw.cpu())
     assert {e.path for e in events} == {"pipeline"}
+    pairs = [e for e in events if e.stage == "MakePair"]
+    assert sorted(e.x for e in pairs) == list(range(2 * b.cores))
+    for e in pairs:
+        assert e.panel_simd and not e.issue and e.slot == -2 and e.y == 2 * b.cores
+        assert (e.core, e.lane) == (e.x // 2, f"AIV{e.x % 2}")
     assert {e.core for e in events if e.lane == "AIV0" and e.stage == "Metadata"} == set(range(b.cores))
     assert all(e.issue for e in events if e.lane == "AIC" and e.slot != -2)
     assert not any(

@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 PROTOCOL = 0x4D470002
 ISSUE = 1 << 31
-PANEL_SIMD = 1 << 31  # In the x coordinate of input and U/Z packs.
+PANEL_SIMD = 1 << 31  # In the worker or block coordinate of MakePair and the input/U/Z packs.
 ACTIVATION_SIMD = 1 << 30  # Forward Activation only. Bit 31 is reserved for unrolled SIMT.
 INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
@@ -228,7 +228,7 @@ def decode(raw):
             if not stage or slot < -2 or not valid or (version != PROTOCOL and (metadata_seen or issue)):
                 raise ValueError(f"bad timer event on rank {rank} lane {lane} index {index}")
             x = coords & 0xFFFFFFFF
-            panel_simd = stage in PANEL_STAGES and bool(x & PANEL_SIMD)
+            panel_simd = (stage in PANEL_STAGES or stage == "MakePair") and bool(x & PANEL_SIMD)
             saved_full = stage in ACTIVATIONS and bool(x & SAVED_FULL)
             if stage == "Activation" and x & ACTIVATION_SIMD:
                 if saved_full:
@@ -277,7 +277,9 @@ def _details(e):
     if e.path == "waves":
         return dict(args, wave=e.index + 1, offset=e.x, joined_cycles=e.y)
     args.update(x=e.x, y=e.y)
-    if e.stage == "ReduceDp":
+    if e.stage == "MakePair" and not e.issue and e.y:
+        args.update(worker=e.x, workers=e.y, implementation="SIMD" if e.panel_simd else "SIMT")
+    elif e.stage == "ReduceDp":
         args.update(m_block=e.x, implementation="SIMD" if e.y else "SIMT")
     elif e.stage == "CastDx":
         args.update(m_block=e.x, shard=e.y)

@@ -23,9 +23,10 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_V> kInputFull{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kOutputFull{0};
 
 // All groups, including groups without a tail tile, retire the same issue.
+template <bool Drained = false>
 __aicore__ inline void sync_groups() {
     constexpr uint32_t kCubeDone = 0, kVectorDone = 1, kAllVectors = 2;
-    asc_sync();
+    if constexpr (!Drained) asc_sync();
     if ASC_IS_AIC {
         asc_sync_block_arrive(PIPE_FIX, kCubeDone);
         asc_sync_block_wait(PIPE_S, kVectorDone);

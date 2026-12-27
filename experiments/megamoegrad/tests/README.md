@@ -10,6 +10,8 @@
 
 运行 `python experiments/megamoegrad/tests/test_mx_pack.py` 可逐字节对照 dY 横向重排、FP32 U/Z 的 token 方向量化和 Z 的横向量化，比较 SIMD 和 SIMT 的 NZ 数据与配对指数，并检查舍入中点、全零组、UB 上下界和事件回收。dY 用例覆盖 H 为 256、768、3584，逐分片检查写入区域和 256 种指数值。
 
+同一测试还将 `MakePair` 与原 SIMT 逐字节比较，覆盖两个 BF16 输入、每 32 列的指数、行尾补零、不同 worker 分配、舍入中点及全部有限 BF16 峰值。检查 UB 的两端和事件回收，并验证小行数和超宽的回退条件。
+
 运行 `python experiments/megamoegrad/tests/test_activation.py` 可在 CPU 上逐位核对 SIMD 前向、展开 SIMT 和通用 SIMT，覆盖 U、两路 Z、dP 各线程的累加值、共享与路由专家、全部 BF16 编码、不同截断值和 1792 列的不同条带。CPU 共用数学库，设备端的指数和除法需要另行对照。`test_backward.py::test_saved_activation_matches_generic` 在设备上核对无截断的展开反向与设置 FP32 最大截断值的通用反向。
 
 后续参考测试需要支持 `torch.float8_e4m3fn` 的 PyTorch、pytest 和 NumPy。CPU 用例不依赖 torch_npu，也不加载设备动态库。
@@ -23,6 +25,18 @@ python -m pytest -q experiments/megamoegrad/tests/test_reference.py
 CPU 测试用自动求导核对激活截断、边界点和零概率下的 dP，并检查 MX 尾组、逆映射唯一性、四个物理槽归并到一个专家、EP32 行数、回放文件和计时统计。测试生成的 `rows`、`row_prob`、`planned_input` 和可选激活模拟正向输出。它不调用真实的正向算子或 FlexBal 规划器。反向算子的元数据解析和任务调度仍全部在设备端执行。
 
 ## 单卡
+
+在 `experiments/megamoegrad` 目录可独立验证 `MakePair`。探针在两个 AIV 上先后运行原 SIMT 和生产代码，逐字节核对 X、dY 的数据、指数和行尾填充，并检查输出保护行、worker 编号、总数和完成事件。该探针会读回数据，仅用于精度校验。
+
+```sh
+source /usr/local/Ascend/cann/set_env.sh
+bisheng -DMEGAMOEGRAD_L1_SLOTS=4 -x asc --npu-arch=dav-3510 -std=c++17 -O3 -fPIC -shared \
+    -Icsrc -I"$ASCEND_HOME_PATH/include" tests/make_pair_probe.asc \
+    -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime -o /tmp/make_pair_probe.so
+python tests/check_make_pair.py /tmp/make_pair_probe.so --device 0 --cores 32
+```
+
+共 8 组，前 6 组走 SIMD，包含 4096 × 3584、非均匀行数和 6656 列上界。后 2 组验证行数不足、6912 列时的 SIMT 回退。每组均应输出 `MX=0 SF=0 PAD=0`。
 
 在 `experiments/megamoegrad` 目录可单独验证前向 Activation。精度探针在同一 AIV1 依次执行 SIMT、SIMD，两次都做相同的 U 量化。输出 `FP32`、`MX`、`SF` 分别为 U 的 FP32 位模式、MXFP8 数据和指数的差异数量。探针会读回结果，仅用于精度验证。整核路径与尾块覆盖见 `test_backward.py::test_saved_activation_timer`。
 
