@@ -219,6 +219,39 @@ def test_reject_overwritten_context_policy_and_aliasing():
         launch(out["dx"], **case.inputs)
 
 
+@pytest.mark.parametrize("clamp", [[], ["--swiglu-limit", "1"]])
+def test_saved_activation_timer(clamp):
+    args, cfg = parse_args(
+        ["--seq", "257", "--ffn", "512", "--shared-expert", "fused", "--save-shared-gate-up", *clamp], 1
+    )
+    storage = torch.zeros(cfg.size, dtype=torch.uint8, device="npu")
+    case = prepare_random(cfg, 0, storage, (storage.data_ptr(),), args)
+    b = case.meta.buffer
+    b.cores = 3
+    out = case.outputs(False)
+    raw = allocate_timer(b, capacity=1024)[0]
+    megamoe_backward(
+        b,
+        case.dy,
+        out["dx"],
+        out["dp"],
+        out["dw1"],
+        out["dw2"],
+        case.meta,
+        timer=raw,
+        shared_l1_weight_grad=out["shared_dw1"],
+        shared_l2_weight_grad=out["shared_dw2"],
+        **case.inputs,
+    )
+    case.check(out, False)
+    events = decode(raw.cpu())
+    for slot in (-1, *range(cfg.local)):
+        for stage in ("Activation", "ActivationGrad"):
+            work = [e for e in events if e.stage == stage and e.slot == slot]
+            assert sorted((e.x, e.y) for e in work) == [(r, j) for r in range(2) for j in range(2)]
+            assert all(not e.issue and e.panel_simd == (stage == "Activation" and e.x == 0) for e in work)
+
+
 @pytest.mark.parametrize("topk", [2, 8])
 def test_timer_preserves_pipeline_results(topk):
     # Correctness only. Make every output and input live through both launches.
@@ -242,6 +275,7 @@ def test_timer_preserves_pipeline_results(topk):
     assert {e.path for e in events} == {"pipeline"}
     assert {e.core for e in events if e.lane == "AIV0" and e.stage == "Metadata"} == set(range(b.cores))
     assert all(e.issue for e in events if e.lane == "AIC" and e.slot != -2)
+    assert not any(e.panel_simd or e.issue for e in events if e.stage == "Activation")
     assert not any(e.issue for e in events if e.stage == "GatherDp")
     combine = [e for e in events if e.stage == "Combine"]
     assert {(e.core, e.lane) for e in combine} == {(i, lane) for i in range(b.cores) for lane in ("AIV0", "AIV1")}

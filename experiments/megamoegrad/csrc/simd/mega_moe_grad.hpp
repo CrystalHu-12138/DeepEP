@@ -2,6 +2,7 @@
 
 #include <ascend/sync.hpp>
 #include <scheduler/mega_moe_grad.hpp>
+#include <simd/activation.hpp>
 #include <simd/mx_dy.hpp>
 #include <simd/mx_panel.hpp>
 #include <simd/mx_tokens.hpp>
@@ -493,15 +494,20 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
     auto p = e.panel(b);
     auto tmp = w.arena.temp.get_ptr(a.scratch, block_idx);
     uint32_t n = e.count(b);
-    timer.begin();
-    asc_vf_call<vf_stripe<kBackward>>(
-        cce::dim3(B), e.gate ? e.gate + uint64_t(b) * B * 2 * e.width : get_ptr<uint16_t>(0), get_ptr<float>(p.gate),
-        e.shared ? get_ptr<float>(0) : e.prob + b * B, get_ptr<float>(p.du), get_ptr<float>(p.partial), tmp, n, e.width,
-        j, a.config.activation_clamp);
-    flush();
-    timer.end(kBackward ? timing::kActivationGrad : timing::kActivation, e.trace_slot(), b, j);
     static_assert(B == 256);
     const bool full = n == B;
+    timer.begin();
+    auto gate = e.gate ? e.gate + uint64_t(b) * B * 2 * e.width : get_ptr<uint16_t>(0);
+    auto prob = e.shared ? get_ptr<float>(0) : e.prob + b * B;
+    const bool use_simd = !kBackward && full && gate;
+    if (use_simd)
+        simd::activation(gate, prob, tmp, e.width, j, a.config.activation_clamp);
+    else
+        asc_vf_call<vf_stripe<kBackward>>(cce::dim3(B), gate, get_ptr<float>(p.gate), prob, get_ptr<float>(p.du),
+                                          get_ptr<float>(p.partial), tmp, n, e.width, j, a.config.activation_clamp);
+    flush();
+    timer.end(kBackward ? timing::kActivationGrad : timing::kActivation, e.trace_slot(),
+              use_simd ? b | timing::kActivationSimd : b, j);
     if constexpr (!kBackward) {
         timer.begin();
         const auto dst = p.us + j * mx_bytes(B * B);

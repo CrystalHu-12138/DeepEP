@@ -14,6 +14,7 @@ from typing import NamedTuple
 PROTOCOL = 0x4D470002
 ISSUE = 1 << 31
 PANEL_SIMD = 1 << 31  # In the x coordinate of input and U/Z packs.
+ACTIVATION_SIMD = 1 << 30  # Activation only. Bit 31 was used by the unrolled SIMT variant.
 INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 CAPTURE_STEPS = 30
@@ -225,7 +226,10 @@ def decode(raw):
                 raise ValueError(f"bad timer event on rank {rank} lane {lane} index {index}")
             x = coords & 0xFFFFFFFF
             panel_simd = stage in PANEL_STAGES and bool(x & PANEL_SIMD)
-            if panel_simd:
+            if stage == "Activation":
+                panel_simd = bool(x & ACTIVATION_SIMD)
+                x &= ~(ACTIVATION_SIMD | PANEL_SIMD)
+            elif panel_simd:
                 x &= ~PANEL_SIMD
             events.append(Event(*prefix, index, stage, slot, x, coords >> 32, start, end, issue, panel_simd))
             previous = end
@@ -275,6 +279,8 @@ def _details(e):
         args.update(m_block=e.x, n_block=e.y)
         if e.stage in SWIGLU:
             args.update(stripe_owner=e.core)
+        if e.stage == "Activation":
+            args.update(implementation="SIMD" if e.panel_simd else "SIMT")
         if e.stage in PANEL_STAGES:
             args.update(
                 implementation="SIMD" if e.panel_simd else "SIMT", tile_lines=128 if e.stage == "PackUTokens" else 256

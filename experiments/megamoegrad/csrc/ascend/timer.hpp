@@ -60,6 +60,8 @@ constexpr uint64_t kProtocol = 0x4d470002;
 constexpr uint32_t kIssue = 1u << 31;
 // Input and U/Z packs store the block index and SIMD path flag in x.
 constexpr uint32_t kPanelSimd = 1u << 31;
+// Keep bit 31 distinct from the earlier unrolled SIMT activation trace.
+constexpr uint32_t kActivationSimd = 1u << 30;
 constexpr int32_t kGlobal = -2, kSharedSlot = -1;
 
 // Each lane owns a header and a bounded append-only array. No atomics,
