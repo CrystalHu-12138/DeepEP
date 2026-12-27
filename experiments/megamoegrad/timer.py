@@ -22,6 +22,9 @@ PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
 ACTIVATIONS = ("Activation", "ActivationGrad")
 BF16_WEIGHT = 2  # PackW1/2 x. Legacy traces use 0 for SIMT and 1 for MXFP8 SIMD.
+DW_ROUTE = 1 << 29  # PutDw y contains a target rank and a row count.
+DW_GROUP = 1 << 30  # Four physical groups instead of full-grid striping.
+DW_PUTS = ("PutDw1", "PutDw2")
 CAPTURE_STEPS = 30
 DISCARD_STEPS = 5
 CYCLES_PER_US = 1000  # Ascend 950 DT system counter, independent of the Cube clock.
@@ -166,6 +169,9 @@ class Event(NamedTuple):
     saved_full: bool = False
     grad8: bool = False
     assisted: bool = False
+    dw_peer: int = -1
+    dw_groups: int = 0
+    dw_workers: int = 0
 
     @property
     def duration_us(self):
@@ -257,13 +263,57 @@ def decode(raw):
                     x &= ~GRAD8
             elif panel_simd or saved_full:
                 x &= 0x7FFFFFFF
-            events.append(
-                Event(
-                    *prefix, index, stage, slot, x, coords >> 32, start, end, issue, panel_simd, saved_full, grad8, assisted
-                )
-            )
+            y = coords >> 32
+            event = Event(*prefix, index, stage, slot, x, y, start, end, issue, panel_simd, saved_full, grad8, assisted)
+            if stage in DW_PUTS and y & DW_ROUTE:
+                groups = 4 if y & DW_GROUP else 1
+                peer = (y & ~(DW_ROUTE | DW_GROUP)) >> 8
+                if (
+                    lane % 3 != 1
+                    or slot < 0
+                    or issue
+                    or y & 255 != 128
+                    or not 0 <= peer < 64
+                    or (lanes // 3) % groups
+                    or event.core % groups != (peer + 2 * slot + x) % groups
+                ):
+                    raise ValueError(f"invalid dW ownership on rank {rank} lane {lane} index {index}")
+                event = event._replace(y=128, dw_peer=peer, dw_groups=groups, dw_workers=lanes // 3 // groups)
+            events.append(event)
             previous = end
     return events
+
+
+def check_dw_returns(events, hidden, intermediate, replicas, expected_groups=None):
+    """Check a decoded launch against its active physical replica slot -> target rank map."""
+    seen = set()
+    workers = set()
+    for e in events:
+        if e.stage not in DW_PUTS:
+            continue
+        key = e.stage, e.slot, e.x, e.core
+        if not e.dw_groups or replicas.get(e.slot) != e.dw_peer or key in seen:
+            raise ValueError(f"invalid or duplicate dW transfer {key}")
+        seen.add(key)
+        workers.add((e.dw_groups, e.dw_workers))
+    if not replicas:
+        return
+    if len(workers) != 1:
+        raise ValueError("missing or inconsistent dW transfer path")
+    groups, size = workers.pop()
+    if expected_groups is not None and groups != expected_groups:
+        raise ValueError(f"expected {expected_groups} dW groups, observed {groups}")
+    for slot, peer in replicas.items():
+        for stage, rows in zip(DW_PUTS, (hidden, intermediate)):
+            for x in range(rows // 128):
+                group = (peer + 2 * slot + x) % groups
+                for worker in range(size):
+                    key = stage, slot, x, group + worker * groups
+                    if key not in seen:
+                        raise ValueError(f"missing dW transfer {key}")
+                    seen.remove(key)
+    if seen:
+        raise ValueError(f"unexpected dW transfer {next(iter(seen))}")
 
 
 def _track(e):
@@ -341,6 +391,14 @@ def _details(e):
         args.update(target_rank=e.x, replica=e.y)
     elif e.stage in TRANSFERS:
         args.update(m_block=e.x, rows=e.y)
+        if e.dw_groups:
+            args.update(
+                implementation="group4" if e.dw_groups == 4 else "all_cores",
+                target_rank=e.dw_peer,
+                dw_group=e.core % e.dw_groups,
+                dw_worker=e.core // e.dw_groups,
+                dw_workers=e.dw_workers,
+            )
     elif e.stage in ("ReduceDw1", "ReduceDw2"):
         args.update(contributor=e.x)
     return args
@@ -419,10 +477,11 @@ def export_trace(raw, directory, step=1):
     with stem.with_suffix(".csv").open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
         fields = Event._fields.index("issue")
-        writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", "implementation", "assisted"))
+        details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers")
+        writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", *details))
         for e in events:
-            implementation = _details(e).get("implementation", "")
-            writer.writerow((*e[:fields], e.duration_us, *_family(e), implementation, int(e.assisted)))
+            args = _details(e)
+            writer.writerow((*e[:fields], e.duration_us, *_family(e), *(int(e.assisted) if k == "assisted" else args.get(k, "") for k in details)))
             durations[e.lane, e.stage].append(e.duration_us)
             # One logical pipeline GEMM spans many independently scheduled tiles.
             # Keep the individual coordinates in the raw CSV and Perfetto trace.

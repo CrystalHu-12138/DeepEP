@@ -148,12 +148,17 @@ void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned
         // All other homes can open with both dW1 windows still outstanding.
         if (a.config.num_ranks == 2) assert(timer.returned[rep] == (e.slot == 1 ? 1u : 0u));
     }
-    e.block[b].arrived = e.workers - (e.slot == e.local + 1);
-    e.block[b].dx = kDxShards - (e.slot == e.local + 1);
+    const bool delayed = e.slot == e.local + 1 && e.h == B;
+    e.block[b].arrived = e.workers - delayed;
+    e.block[b].dx = kDxShards - delayed;
     e.block[b].dp = 1;
-    if (e.replica) std::fill_n(e.dw_done, 6, 1u);
+    if (e.replica) std::fill_n(e.dw_done, 6 * e.q * e.j, 1u);
 }
-void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i) {
+void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i, unsigned, unsigned shift) {
+    if (shift) {
+        assert(shift == 2 && e.replica);
+        return;
+    }
     if (e.slot == e.local && part == kDw2 && i == 0)
         Expert(a, w, e.local + 1).block[0].arrived = e.workers;
     if (e.slot == e.local + 1 && part == kDw1 && i == 0)
@@ -190,9 +195,10 @@ void check_pack_lanes(unsigned rows, unsigned workers, bool saved, bool replica,
     a.dw1 = a.dw2 = 512;
     Workspace w(a);
     std::vector<uint32_t> controls(w.arena.control_bytes / 4);
-    uint32_t starts[] = {0, replica ? 0u : rows, rows};
+    std::vector<uint32_t> starts((w.return_slot.offset - w.expert_start.offset) / 4); starts[1] = replica ? 0u : rows; starts[2] = rows;
     a.scratch = uint64_t(controls.data());
-    a.peers[0] = uint64_t(starts) - w.expert_start.offset;
+    a.peers[0] = uint64_t(starts.data()) - w.expert_start.offset;
+    w.replica_request.store(a.local_base(), 1u, 0);
     Expert e(a, w, replica);
     const bool enabled = saved && workers >= 8 && ranks > 1 && rows >= 2 * B;
     assert(help_pack(a, e) == enabled);
@@ -202,7 +208,7 @@ void check_pack_lanes(unsigned rows, unsigned workers, bool saved, bool replica,
         std::set<std::pair<unsigned, unsigned>> seen;
         for (block_idx = 0; block_idx < workers; ++block_idx) {
             Returns q{};
-            assert(!q.complete(e));
+            assert(!q.complete(a, w, e));
             Window other;
             if (enabled) other.split(rows / B * kPackShards, workers);
             CommTimer t[2];
@@ -253,7 +259,7 @@ void check_pack_lanes(unsigned rows, unsigned workers, bool saved, bool replica,
         e.block[0].claimed[0] = 1;
         e.state->packed2 = workers;
         Returns r{};
-        assert(!r.complete(e));
+        assert(!r.complete(a, w, e));
         CommTimer t;
         assert(!r.issue_input(a, w, e, t) && t.events.empty() && !r.can_open_home());
         assert(e.block[0].packed == kPackShards - 1 && e.state->input == 0);
@@ -312,8 +318,8 @@ void check_peer_rotation(unsigned count, bool single_owner = false) {
             Returns q[8]{};
             for (unsigned j = 0; j < count; ++j) {
                 q[j].initialized = true;
+                q[j].dw_peer = single_owner ? 7 : 7 - j % 7;
                 q[j].jobs[part].init(n);
-                w.replica_request.store(a.local_base(), (single_owner ? 7 : 7 - j % 7) * 8 + j + 1, j);
                 std::fill_n(Expert(a, w, 8 + j).dw_done + base, n * cols, 1u);
             }
             unsigned offset = block_idx % 4;
@@ -332,9 +338,9 @@ void check_peer_rotation(unsigned count, bool single_owner = false) {
             other.dw_done[base + cols - 1] = 0;
             assert(issue() && !diverted);
             other.dw_done[base + cols - 1] = 1;
-            w.replica_request.store(a.local_base(), 57u + probe, probe);
+            q[probe].dw_peer = 7;
             assert(issue() && !diverted);
-            w.replica_request.store(a.local_base(), (single_owner ? 7 : 7 - probe) * 8 + probe + 1, probe);
+            q[probe].dw_peer = single_owner ? 7 : 7 - probe;
             q[probe].inputs.init(1);
             assert(issue() && !diverted);
             q[probe].inputs.pop(1);
@@ -366,7 +372,8 @@ void check_peer_rotation(unsigned count, bool single_owner = false) {
             for (unsigned i = 0; i < count * n; ++i) {
                 auto [kind, slot] = timer.events[i];
                 auto [window, rows] = timer.coords[i];
-                assert(kind == stage && slot >= 8 && slot < 8 + count && window < n && rows == 128);
+                assert(kind == stage && slot >= 8 && slot < 8 + count && window < n);
+                assert(rows == (timing::kDwRoute | 128 | ((single_owner ? 7 : 7 - (slot - 8) % 7) << 8)));
                 // Reconstruct the unchanged 32 KiB physical stripe mapping.
                 for (unsigned chunk = block_idx; chunk < 56; chunk += 32)
                     assert(chunks.emplace(slot, window, chunk).second);
@@ -398,7 +405,7 @@ void check_mixed_returns() {
     block_idx = 1;
     Expert primary(a, w, 2), next(a, w, 3);
     Returns q[2]{};
-    assert(!q[0].complete(primary) && !q[1].complete(next));
+    assert(!q[0].complete(a, w, primary) && !q[1].complete(a, w, next));
     q[0].inputs.pop(1);
     q[1].inputs.pop(1);
     std::fill_n(primary.dw_done + 2, 4, 1u);
@@ -422,10 +429,11 @@ void check_mixed_returns() {
 
 // Exercise the real outer progress loop with a full window and a singleton
 // tail. The delayed arrival and dX completions come from send() above.
-void check_peer_progress() {
+void check_peer_progress(bool grouped) {
     KernelArgs a{};
     auto& c = a.config;
-    c.hidden = c.intermediate_hidden = B;
+    c.hidden = grouped ? 3584 : B;
+    c.intermediate_hidden = grouped ? 1792 : B;
     c.num_local_experts = 9;
     c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = 18 * B;
     c.num_aic = 32;
@@ -441,16 +449,34 @@ void check_peer_progress() {
         std::vector<uint32_t> controls(w.arena.control_bytes / 4);
         a.scratch = uint64_t(controls.data());
         CommTimer timer;
+        weights.clear();
         communicate(a, w, timer);
+        assert(weights.size() == 18);
+        for (unsigned i = 0; i < 18; ++i)
+            assert(weights[i] == 2 * weight_slot(i / 2, block_idx, 9) + i % 2);
         std::set<std::tuple<unsigned, unsigned, unsigned>> sent;
+        std::set<std::pair<unsigned, unsigned>> tokens;
         for (unsigned i = 0; i < timer.events.size(); ++i) {
             auto [stage, slot] = timer.events[i];
+            if (stage == timing::kPutDx || stage == timing::kPutDp) {
+                assert(timer.coords[i] == std::make_pair(0u, unsigned(B)));
+                assert(tokens.emplace(stage, slot).second);
+            }
             if (stage != timing::kPutDw1 && stage != timing::kPutDw2) continue;
             auto [x, rows] = timer.coords[i];
-            assert(slot >= 9 && slot < 18 && x < 2 && rows == 128);
+            const unsigned peer = 7 - (slot - 9) % 7;
+            assert(slot >= 9 && slot < 18);
+            assert(rows == (timing::kDwRoute | 128 | (peer << 8) | (grouped ? timing::kDwGroup : 0)));
             assert(sent.emplace(stage, slot, x).second);
         }
-        assert(sent.size() == 36);
+        for (unsigned slot = 9; slot < 18; ++slot)
+            for (unsigned stage : {timing::kPutDw1, timing::kPutDw2}) {
+                const unsigned rows = (stage == timing::kPutDw1 ? c.hidden : c.intermediate_hidden) / 128;
+                for (unsigned x = 0; x < rows; ++x)
+                    if (!grouped || (7 - (slot - 9) % 7 + 2 * slot + x) % 4 == block_idx % 4)
+                        assert(sent.erase({stage, slot, x}) == 1);
+            }
+        assert(sent.empty() && tokens.size() == 36);
         for (unsigned i = 0; i < 18; ++i) {
             assert(timer.dp[i] && timer.dx[i]);
             assert(Expert(a, w, i).block[0].packed == unsigned(block_idx < kPackShards));
@@ -470,10 +496,11 @@ void check_pack_first(unsigned local) {
     a.gate = a.dw1 = a.dw2 = 512;
     Workspace w(a);
     std::vector<uint32_t> controls(w.arena.control_bytes / 4);
-    std::vector<uint32_t> starts(2 * local + 1);
+    std::vector<uint32_t> starts((w.return_slot.offset - w.expert_start.offset) / 4);
     for (unsigned i = 0; i <= 2 * local; ++i) starts[i] = i * B;
     a.scratch = uint64_t(controls.data());
     a.peers[0] = uint64_t(starts.data()) - w.expert_start.offset;
+    for (unsigned j = 0; j < local; ++j) w.replica_request.store(a.local_base(), local + j + 1, j);
     CommTimer timer;
     weights.clear();
     communicate(a, w, timer);
@@ -661,7 +688,8 @@ int main() {
             }
         }
     }
-    check_peer_progress();
+    check_peer_progress(false);
+    check_peer_progress(true);
     check_mixed_returns();
     check_peer_rotation(8, true);
     for (unsigned count = 2; count <= 8; ++count) check_peer_rotation(count);

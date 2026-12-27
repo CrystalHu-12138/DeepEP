@@ -146,13 +146,55 @@ class TimerTest(unittest.TestCase):
             with self.subTest(core=core):
                 self._check_rotation(core)
 
+    def test_dw_group(self):
+        for groups in (1, 4):
+            cores = 32
+            raw = np.zeros((3 * cores, 44, 4), dtype=np.int64)
+            raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+            raw[:, 1, 1] = range(3 * cores)
+            raw[:, 1, 2] = 1
+            slot, peer = 9, 6
+            ids = {stage: code for code, stage in timer.NAMES.items()}
+            route = timer.DW_ROUTE | (timer.DW_GROUP if groups == 4 else 0) | (peer << 8) | 128
+            for core in range(cores):
+                lane = core * 3 + 1
+                i = 0
+                for stage, count in (("PutDw1", 28), ("PutDw2", 14)):
+                    for x in range(count):
+                        if core % groups == (peer + 2 * slot + x) % groups:
+                            raw[lane, i + 2] = 100 + 10 * i, 105 + 10 * i, (slot << 32) | ids[stage], (route << 32) | x
+                            i += 1
+                raw[lane, 0, 1] = i
+            events = [e for e in timer.decode(raw) if e.stage != "Kernel"]
+            self.assertEqual(len(events), 42 * cores // groups)
+            timer.check_dw_returns(events, 3584, 1792, {slot: peer}, expected_groups=groups)
+            with self.assertRaisesRegex(ValueError, "dW groups"):
+                timer.check_dw_returns(events, 3584, 1792, {slot: peer}, expected_groups=5 - groups)
+            for bad in (events[:-1], events + events[:1]):
+                with self.assertRaises(ValueError):
+                    timer.check_dw_returns(bad, 3584, 1792, {slot: peer})
+            with self.assertRaises(ValueError):
+                timer.check_dw_returns(events, 3584, 1792, {slot: peer - 1})
+            with tempfile.TemporaryDirectory() as tmp:
+                timer.export_trace(raw, tmp)
+                with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                    rows = [r for r in csv.DictReader(stream) if r["stage"] != "Kernel"]
+                for r in rows:
+                    core = int(r["core"])
+                    self.assertEqual((r["y"], r["category"], r["target_rank"]), ("128", "completion", "6"))
+                    self.assertEqual(r["implementation"], "group4" if groups == 4 else "all_cores")
+                    self.assertEqual(int(r["dw_group"]), core % groups)
+                    self.assertEqual(int(r["dw_worker"]), core // groups)
+                    self.assertEqual(int(r["dw_workers"]), cores // groups)
+            if groups == 4:
+                raw[1, 2, 3] ^= 1
+                with self.assertRaisesRegex(ValueError, "dW ownership"):
+                    timer.decode(raw)
+
     def _check_rotation(self, core):
         # Keep the selected replica, logical window and physical stripe together.
-        events = []
-        for stage, x in (("PutDw2", 13), ("PutDw1", 27)):
-            if core:
-                events.extend([(stage, 8 + core, x - 1), (stage, 8 + core, x)])
-            events.append((stage, 8, x))
+        slots = ((8 + core, 4), (8 + core, 0), (8, 0)) if core else ((8, 0),)
+        events = [(stage, slot, x - d) for stage, x in (("PutDw2", 13), ("PutDw1", 27)) for slot, d in slots]
         raw = np.zeros((12, 2 + len(events), 4), dtype=np.int64)
         raw[:, 0] = timer.PROTOCOL, 0, 100, 900
         raw[:, 1, 1] = range(12)
@@ -544,12 +586,14 @@ class TimerTest(unittest.TestCase):
         self.assertIn("kActivationSimd = 1u << 30", header)
         self.assertIn("kPackAssist = 1u << 30", header)
         self.assertIn(f"kBf16Weight = {timer.BF16_WEIGHT};", header)
+        self.assertIn("kDwGroup = 1u << 30", header)
+        self.assertIn("kDwRoute = 1u << 29", header)
         self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
             set(timer.NAMES.values())
-            | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight", "PackAssist"},
+            | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight", "DwGroup", "DwRoute", "PackAssist"},
         )
 
     def test_device_writer(self):

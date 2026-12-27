@@ -68,6 +68,9 @@ constexpr uint32_t kGrad8 = 1u << 29;  // Eight-row SIMD with a separate routed 
 constexpr uint32_t kSavedFull = 1u << 31;
 // PackW1/2 x values 0 and 1 retain SIMT and MXFP8 SIMD semantics.
 constexpr uint32_t kBf16Weight = 2;
+// PutDw y holds rows in bits 0..7 and the target rank in bits 8..13.
+constexpr uint32_t kDwRoute = 1u << 29;
+constexpr uint32_t kDwGroup = 1u << 30;
 constexpr int32_t kGlobal = -2, kSharedSlot = -1;
 
 // Each lane owns a header and a bounded append-only array. No atomics,
