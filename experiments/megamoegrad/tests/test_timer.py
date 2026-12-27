@@ -245,6 +245,29 @@ class TimerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "conflicting activation flags"):
                 timer.decode(invalid)
 
+    def test_grad_dot(self):
+        raw = np.zeros((3, 6, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 4
+        coord = (5 << 32) | 3
+        simd = coord | timer.ACTIVATION_SIMD
+        raw[2, 2] = 110, 210, 0x800, simd
+        raw[2, 3] = 220, 310, 0x800 - (1 << 32), simd | timer.GRAD8
+        raw[2, 4] = 320, 410, 0x800, simd | timer.GRAD8
+        raw[2, 5] = 420, 490, 0x1001C, coord
+        old, shared, grad, dot = [e for e in timer.decode(raw) if e.stage != "Kernel"]
+        self.assertEqual([timer._details(e)["tile_lines"] for e in (old, shared, grad)], [4, 8, 8])
+        self.assertEqual([timer._details(e)["dp_reduction"] for e in (old, shared, grad)], ["SIMT", "none", "GradDot"])
+        self.assertEqual(timer._details(dot)["lanes"], 32)
+        self.assertEqual(timer._family(dot), ("AIV_SWIGLU_GRAD_DOT", "completion"))
+        for e in (old, shared, grad, dot):
+            self.assertEqual((e.x, e.y, e.issue, timer._track(e)), (3, 5, False, 3))
+        raw[2, 4, 3] = coord | timer.GRAD8
+        with self.assertRaisesRegex(ValueError, "missing SIMD flag"):
+            timer.decode(raw)
+
     def test_rotating_stripes(self):
         for stage, phase in (("Activation", 0), ("ActivationGrad", 0)):
             counts = [0] * 32
@@ -455,7 +478,7 @@ class TimerTest(unittest.TestCase):
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
-            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd"},
+            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8"},
         )
 
     def test_device_writer(self):

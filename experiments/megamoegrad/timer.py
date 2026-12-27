@@ -15,6 +15,7 @@ PROTOCOL = 0x4D470002
 ISSUE = 1 << 31
 PANEL_SIMD = 1 << 31  # In the worker or block coordinate of MakePair and the input/U/Z packs.
 ACTIVATION_SIMD = 1 << 30  # Activation and ActivationGrad. Bit 31 denotes legacy unrolled SIMT.
+GRAD8 = 1 << 29  # Eight-row SIMD ActivationGrad with a separately timed GradDot.
 INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
@@ -72,6 +73,7 @@ NAMES = {
     0x10019: "SyncRetire",
     0x1001A: "InitMetadata",
     0x1001B: "Metadata",
+    0x1001C: "GradDot",
 }
 
 # Preserve the physical AIV assignment. In backward AIV0 transfers payloads
@@ -97,6 +99,7 @@ PROLOGUE = {
 SWIGLU = {
     "Activation": "SWIGLU_TILE",
     "ActivationGrad": "SWIGLU_GRAD_TILE",
+    "GradDot": "SWIGLU_GRAD_DOT",
     "PackUTokens": "SWIGLU_PACK_U_TOKENS",
     "PackZ": "SWIGLU_PACK_Z",
     "PackZTokens": "SWIGLU_PACK_Z_TOKENS",
@@ -159,6 +162,7 @@ class Event(NamedTuple):
     issue: bool = False
     panel_simd: bool = False
     saved_full: bool = False
+    grad8: bool = False
 
     @property
     def duration_us(self):
@@ -230,15 +234,20 @@ def decode(raw):
             x = coords & 0xFFFFFFFF
             panel_simd = (stage in PANEL_STAGES or stage == "MakePair") and bool(x & PANEL_SIMD)
             saved_full = stage in ACTIVATIONS and bool(x & SAVED_FULL)
+            grad8 = stage == "ActivationGrad" and bool(x & GRAD8)
+            if grad8 and not (x & ACTIVATION_SIMD):
+                raise ValueError(f"missing SIMD flag on rank {rank} lane {lane} index {index}")
             if stage in ACTIVATIONS and x & ACTIVATION_SIMD:
                 if saved_full:
                     raise ValueError(f"conflicting activation flags on rank {rank} lane {lane} index {index}")
                 panel_simd = True
                 x &= ~ACTIVATION_SIMD
+                if grad8:
+                    x &= ~GRAD8
             elif panel_simd or saved_full:
                 x &= 0x7FFFFFFF
             events.append(
-                Event(*prefix, index, stage, slot, x, coords >> 32, start, end, issue, panel_simd, saved_full)
+                Event(*prefix, index, stage, slot, x, coords >> 32, start, end, issue, panel_simd, saved_full, grad8)
             )
             previous = end
     return events
@@ -292,7 +301,10 @@ def _details(e):
         if e.stage in ACTIVATIONS:
             args.update(implementation="SIMD" if e.panel_simd else "SIMT_saved_full" if e.saved_full else "SIMT")
             if e.stage == "ActivationGrad" and e.panel_simd:
-                args.update(tile_lines=4, dp_reduction="none" if e.slot == -1 else "SIMT")
+                reduction = "GradDot" if e.grad8 else "SIMT"
+                args.update(tile_lines=8 if e.grad8 else 4, dp_reduction="none" if e.slot == -1 else reduction)
+        if e.stage == "GradDot":
+            args.update(implementation="SIMT", lanes=32)
         if e.stage in PANEL_STAGES:
             args.update(
                 implementation="SIMD" if e.panel_simd else "SIMT", tile_lines=128 if e.stage == "PackUTokens" else 256

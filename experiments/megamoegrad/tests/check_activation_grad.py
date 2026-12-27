@@ -19,12 +19,15 @@ def check_trace(trace, stripes, shared, limit):
     for simd in (False, True):
         for j in range(stripes):
             expected.append(("ActivationGrad", j, simd, not simd and math.isinf(limit)))
+            if simd and not shared:
+                expected.append(("GradDot", j, False, False))
             for h in range(2):
                 for stage in ("PackZ", "PackZTokens"):
                     expected.append((stage, j + h * stripes, True, False))
         if not shared:
             expected.append(("ReduceDp", 1, False, False))
     assert [(e.stage, e.y, e.panel_simd, e.saved_full) for e in events] == expected
+    assert all(e.grad8 == (e.stage == "ActivationGrad" and e.panel_simd) for e in events)
     assert all(e.lane == "AIV1" and e.slot == (-1 if shared else 0) and e.x == 0 and not e.issue for e in events)
 
 
@@ -58,7 +61,7 @@ def compare(run, width, limit, shared):
     z = torch.stack([torch.full((stripes, 2, 256, 256), v) for v in (-7.0, 7.0)]).npu()
     shape = (stripes, 2, 2, 2, 256 * 132)  # stripe, Gate/Up, row/token, K half, bytes
     packed = torch.stack([torch.full(shape, v, dtype=torch.uint8) for v in (85, 170)]).npu()
-    trace = torch.zeros((3, 2 * (5 * stripes + 1) + 2, 4), dtype=torch.int64, device="npu")
+    trace = torch.zeros((3, 11 * stripes + 4, 4), dtype=torch.int64, device="npu")
     rc = run(
         torch.npu.current_stream().npu_stream,
         g.data_ptr(),

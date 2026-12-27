@@ -519,13 +519,12 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
     auto prob = e.shared ? get_ptr<float>(0) : e.prob + b * B;
     const auto limit = a.config.activation_clamp;
     const bool use_simd = full && gate;
+    auto staging = get_ptr<float>(p.zh + j * mx_bytes(B * B));
     if (use_simd) {
         if constexpr (kBackward) {
             // Gate PackZ owns this whole tile until it publishes block[b].z.
             static_assert(B * 32 * sizeof(float) <= mx_bytes(B * B));
-            auto staging = get_ptr<float>(p.zh + j * mx_bytes(B * B));
-            simd::activation_grad(gate, prob, get_ptr<float>(p.du), get_ptr<float>(p.partial), tmp, staging, e.width, j,
-                                  limit);
+            simd::activation_grad(gate, prob, get_ptr<float>(p.du), tmp, staging, e.width, j, limit);
         } else {
             simd::activation(gate, prob, tmp, e.width, j, limit);
         }
@@ -534,8 +533,8 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
                                           get_ptr<float>(p.partial), tmp, n, e.width, j, limit);
     }
     flush();
-    timer.end(kBackward ? timing::kActivationGrad : timing::kActivation, e.trace_slot(),
-              use_simd ? b | timing::kActivationSimd : b, j);
+    constexpr uint32_t flag = timing::kActivationSimd | (kBackward ? timing::kGrad8 : 0);
+    timer.end(kBackward ? timing::kActivationGrad : timing::kActivation, e.trace_slot(), use_simd ? b | flag : b, j);
     if constexpr (!kBackward) {
         timer.begin();
         const auto dst = p.us + j * mx_bytes(B * B);
@@ -547,6 +546,12 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
         timer.end(timing::kPackUTokens, e.trace_slot(), full ? b | timing::kPanelSimd : b, j);
         if (last(&e.block[b].us, e.j)) asc_atomic_add(&e.state->us, 1u);
     } else {
+        if (use_simd && prob) {
+            timer.begin();
+            simd::grad_dot(staging, get_ptr<float>(p.partial), j);
+            flush();
+            timer.end(timing::kGradDot, e.trace_slot(), b, j);
+        }
         for (uint32_t h = 0; h < 2; ++h) {
             auto src = addr(tmp + h * B * B);
             auto offset = (j + h * e.j) * mx_bytes(B * B);

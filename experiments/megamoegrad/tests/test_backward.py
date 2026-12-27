@@ -290,6 +290,14 @@ def test_saved_activation_timer(clamp):
             work = [e for e in events if e.stage == stage and e.slot == slot]
             assert sorted((e.x, e.y) for e in work) == [(r, j) for r in range(2) for j in range(2)]
             assert all(not e.issue and not e.saved_full and e.panel_simd == (e.x == 0) for e in work)
+            assert all(e.grad8 == (stage == "ActivationGrad" and e.x == 0) for e in work)
+        grads = [e for e in events if e.stage == "ActivationGrad" and e.slot == slot]
+        dots = [e for e in events if e.stage == "GradDot" and e.slot == slot]
+        assert sorted((e.x, e.y) for e in dots) == ([] if slot == -1 else [(0, 0), (0, 1)])
+        for e in dots:
+            prev = next(g for g in grads if (g.x, g.y) == (e.x, e.y))
+            assert (e.core, e.lane, e.index, e.issue) == (prev.core, "AIV1", prev.index + 1, False)
+            assert prev.end_cycle <= e.start_cycle
         tokens = [e for e in events if e.stage == "PackDyTokens" and e.slot == slot]
         assert sorted((e.x, e.y) for e in tokens) == [(b, s) for b in range(2) for s in range(8)]
         assert all(not e.issue and e.panel_simd and e.lane == ("AIV1" if slot == -1 else "AIV0") for e in tokens)
@@ -331,6 +339,7 @@ def test_timer_preserves_pipeline_results(topk):
     assert {(e.core, e.lane) for e in combine} == {(i, lane) for i in range(b.cores) for lane in ("AIV0", "AIV1")}
     assert all(e.issue == (topk != 8) and e.x == int(topk == 8) for e in combine)
     assert not any(e.issue for e in events if e.stage in {"ActivationGrad", "PutDx", "GetPair"})
+    assert not any(e.stage == "GradDot" for e in events)  # Recompute performs dP inside SIMT.
     assert {"DownDgrad", "Recompute", "GateUpDgrad", "DownWgrad", "GateUpWgrad"} <= {
         e.stage for e in events if e.lane == "AIC"
     }

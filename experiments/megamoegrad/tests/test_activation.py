@@ -136,8 +136,31 @@ vector_float asc_fma(vector_float x, vector_float y, vector_float z, vector_bool
 namespace cce { using dim3 = unsigned; }
 bool drained, visible;
 float* staging;
+struct Copy { float *dst, *src; unsigned bytes; };
+std::vector<Copy> pending[2];
+unsigned current, z_writes, lane_writes;
+// Only read the UB source when the matching MTE3 credit is consumed.
+void wait_slot(unsigned event) {
+    assert(event == 4 || event == 5);
+    kUbEmpty.wait(event);
+    current = event - 4;
+    auto& q = pending[current];
+    for (auto t : q) memcpy(t.dst, t.src, t.bytes);
+    q.clear();
+}
+void queue_copy(float* dst, float* src, unsigned n) {
+    if (n == 4096) {
+        assert(dst == staging + lane_writes * 1024 && current == 1);
+        ++lane_writes;
+    } else {
+        assert(n == 8192);
+        ++z_writes;
+    }
+    pending[current].push_back({dst, src, n});
+}
 constexpr int DSB_DDR = 1;
 void asc_sync() {
+    assert(pending[0].empty() && pending[1].empty());
     for (auto e : {kUbEmpty, kInputFull, kOutputFull})
         for (unsigned i = 4; i < 8; ++i) assert(!e.set[i]);
     drained = true;
@@ -187,8 +210,12 @@ void check_grad(unsigned width, unsigned j, float limit, bool shared) {
     std::vector<float> zh(2 * (width / B) * tile + 2, -19.f);
     staging = zh.data() + 1 + j * tile;
     drained = visible = false;
-    simd::activation_grad(gate.data(), p, du.data(), out_dp.data() + 1, actual.data() + 1, staging, width, j, limit);
-    assert(drained == !shared && visible == !shared);
+    z_writes = lane_writes = 0;
+    simd::activation_grad(gate.data(), p, du.data(), actual.data() + 1, staging, width, j, limit);
+    asc_sync();
+    assert(z_writes == 64 && lane_writes == (shared ? 0u : 8u));
+    asc_sync_data_barrier(DSB_DDR);
+    if (!shared) simd::grad_dot(staging, out_dp.data() + 1, j);
     if (!shared) assert(!memcmp(reference, staging, sizeof(reference)));
     for (unsigned i = 0; i < zh.size(); ++i)
         if (shared || i <= j * tile || i > j * tile + B * 32) assert(zh[i] == -19.f);
@@ -197,7 +224,7 @@ void check_grad(unsigned width, unsigned j, float limit, bool shared) {
     if (!shared) assert(!memcmp(reference, lanes, sizeof(lanes)));
     assert(!memcmp(ref_dp.data(), out_dp.data(), out_dp.size() * sizeof(float)));
     for (unsigned i = 0; i < sizeof(ub); ++i)
-        if (i < (shared ? 49 : 16) * 1024 || i >= 81 * 1024) assert(ub[i] == 0x55);
+        if (i < (shared ? 25 : 16) * 1024 || i >= 89 * 1024) assert(ub[i] == 0x55);
     for (auto e : {kUbEmpty, kInputFull, kOutputFull})
         for (unsigned i = 0; i < 8; ++i) assert(e.set[i] == (i < 4));
 }
@@ -277,7 +304,8 @@ class ActivationTest(unittest.TestCase):
                 self.assertEqual(stripe.count(expr), 1)
                 stripe = stripe.replace(expr, fma)
             header = (ROOT / "csrc/simd/activation_grad.hpp").read_text()
-            body += header[header.index("template <bool Shared>") : header.rindex("}  // namespace")]
+            grad_body = header[header.index("template <bool Shared, uint16_t Rows>") : header.rindex("}  // namespace")]
+            body += grad_body.replace("asc_copy_ub2gm(", "queue_copy(").replace("kUbEmpty.wait(", "wait_slot(")
         body = body.replace("*>(base)", "*>(ub + base)").replace(
             "*>(slots + slot * bytes)", "*>(ub + slots + slot * bytes)"
         )

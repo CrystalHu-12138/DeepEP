@@ -38,7 +38,7 @@ python tests/check_make_pair.py /tmp/make_pair_probe.so --device 0 --cores 32
 
 共 8 组，前 6 组走 SIMD，包含 4096 × 3584、非均匀行数和 6656 列上界。后 2 组验证行数不足、6912 列时的 SIMT 回退。每组均应输出 `MX=0 SF=0 PAD=0`。
 
-在 `experiments/megamoegrad` 目录运行独立 `ActivationGrad` 精度探针。每组在同一 AIV1 上先执行基线 SIMT，再执行 SIMD。无截断时基线使用展开 SIMT，有限截断时使用通用 SIMT。两路都调用实际的 `PackZ`、`PackZTokens` 和所需的 `ReduceDp`，同时校验完成事件。探针读回设备结果，仅用于精度校验。
+在 `experiments/megamoegrad` 目录运行独立 `ActivationGrad` 精度探针。每组在同一 AIV1 上先执行基线 SIMT，再执行 8 行 SIMD。无截断时基线使用展开 SIMT，有限截断时使用通用 SIMT。两路都调用实际的 `PackZ`、`PackZTokens` 和所需的 `ReduceDp`，同时校验完成事件。路由 SIMD 每个条带还需紧接一条 `GradDot`，共享分支跳过这一步。探针读回设备结果，仅用于精度校验。
 
 ```sh
 source /usr/local/Ascend/cann/set_env.sh
