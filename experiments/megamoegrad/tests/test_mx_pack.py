@@ -25,8 +25,9 @@ namespace layout { constexpr unsigned BLOCK_M = 256; }
 struct { unsigned x; } threadIdx;
 uint32_t __float_as_uint(float x) { uint32_t v; memcpy(&v, &x, 4); return v; }
 float __uint_as_float(uint32_t x) { float v; memcpy(&v, &x, 4); return v; }
-// E4M3 finite saturation with round-to-nearest, ties-to-even.
+// 950 DT SIMT returns 0x7f for either infinity even with SATFINITE.
 uint8_t __asc_cvt_float_to_fp8(float x, int, int) {
+    if (!std::isfinite(x)) return 0x7f;
     unsigned sign = std::signbit(x) ? 128 : 0;
     x = fabsf(x);
     if (x >= 448) return sign | 126;
@@ -114,6 +115,26 @@ float reference(unsigned q, unsigned sf) {
     unsigned mag = q & 127;
     float x = mag < 8 ? float(mag) / 512 : __uint_as_float((mag + 960u) << 20);
     return std::ldexp(q & 128 ? -x : x, int(sf) - 127);
+}
+
+void check_mx_overflow() {
+    unsigned counts[2]{};
+    for (unsigned q = 0; q < 256; ++q) for (unsigned sf = 0; sf < 256; ++sf) {
+        // Independent E4M3 normal exponent (bias 7) plus E8M0 (bias 127).
+        const int exponent = int((q & 127) >> 3) - 7 + int(sf) - 127;
+        float x = decode_fp8(q, sf);
+        assert(std::isinf(x) == (exponent > 127));
+        if (exponent <= 127) continue;
+        assert(std::signbit(x) == (q >= 128));
+        assert(get_scale_exponent(fabsf(x)) == 247);
+        assert(encode_fp8(x, 247) == (q < 128 ? 0x7e : 0xfe));
+        ++counts[q >> 7];
+    }
+    assert(counts[0] == 360 && counts[1] == 360);
+    for (unsigned u : {0x7fc00001u, 0xffc00001u}) {
+        auto x = __uint_as_float(u);
+        assert(encode_fp8(x, 127) == __asc_cvt_float_to_fp8(x, __ASC_SATFINITE, __ASC_E4M3));
+    }
 }
 
 void check(unsigned lines, unsigned depth, unsigned tile, unsigned cores, bool sweeping = false) {
@@ -465,6 +486,7 @@ void check_pair(unsigned rows, unsigned h, unsigned workers, bool sweep = false)
 }
 
 int main() {
+    check_mx_overflow();
     assert(!deep_ep::mega_moe_grad::simd::pair_simd(64, 6912, 14272, 64));
     assert(!deep_ep::mega_moe_grad::simd::pair_simd(64, 128, 288, 64));
     check_pair(11, 256, 4);

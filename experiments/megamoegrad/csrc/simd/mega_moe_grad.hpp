@@ -41,6 +41,11 @@ __simt_callee__ __aicore__ inline uint32_t get_scale_exponent(float amax)
 
 __simt_callee__ __aicore__ inline uint8_t encode_fp8(float x, uint32_t e)
 {
+    // MX decoding can overflow FP32. On 950 DT the SIMT SATFINITE
+    // intrinsic maps either infinity to NaN. Saturate just those two bit
+    // patterns to signed E4M3 max, leaving NaNs to the original conversion.
+    const uint32_t bits = __float_as_uint(x);
+    if ((bits & 0x7fffffffu) == 0x7f800000u) return 0x7eu | ((bits >> 24) & 0x80u);
     return __asc_cvt_float_to_fp8(x * __uint_as_float((254u - e) << 23), __ASC_SATFINITE, __ASC_E4M3);
 }
 
