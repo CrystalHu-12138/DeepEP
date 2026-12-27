@@ -270,7 +270,9 @@ def _details(e):
     if e.path == "waves":
         return dict(args, wave=e.index + 1, offset=e.x, joined_cycles=e.y)
     args.update(x=e.x, y=e.y)
-    if e.stage == "CastDx":
+    if e.stage == "ReduceDp":
+        args.update(m_block=e.x, implementation="SIMD" if e.y else "SIMT")
+    elif e.stage == "CastDx":
         args.update(m_block=e.x, shard=e.y)
     elif e.stage in ("PackW1", "PackW2", "PackW1Transposed", "Combine"):
         args.update(implementation="SIMD" if e.x else "SIMT")

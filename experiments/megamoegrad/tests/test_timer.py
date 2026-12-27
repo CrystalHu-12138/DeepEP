@@ -24,6 +24,18 @@ else:
 
 
 class TimerTest(unittest.TestCase):
+    def test_dp_path(self):
+        raw = np.zeros((3, 4, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 2
+        for y in range(2):
+            raw[2, 2+y] = 120+y*100, 190+y*100, 0x1000D, (y << 32) | 3
+        dp = [e for e in timer.decode(raw) if e.stage == "ReduceDp"]
+        self.assertEqual([timer._details(e)["implementation"] for e in dp], ["SIMT", "SIMD"])
+        self.assertTrue(all(timer._family(e)[1] == "completion" for e in dp))
+
     def test_panel_paths(self):
         raw = np.zeros((3, 8, 4), dtype=np.int64)
         raw[:, 0] = timer.PROTOCOL, 0, 100, 900

@@ -441,6 +441,37 @@ __aicore__ inline void cast_dx(__gm__ float* dx, __gm__ uint16_t* wire, uint32_t
     kUbEmpty.wait(1);
 }
 
+// Read the completed stripes in a single MTE2 transfer. Retain the
+// scalar reduction order, vectorizing only independent token positions.
+__simd_vf__ inline void vf_dp_rows(__ubuf__ float* src, __ubuf__ float* out, uint32_t stripes)
+{
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    for (uint32_t i = 0; i < B; i += 64) {
+        vector_float sum = asc_duplicate_scalar(0.0f);
+        for (uint32_t j = 0; j < stripes; ++j) {
+            vector_float x;
+            asc_loadalign(x, src + j * B + i);
+            asc_add(sum, sum, x, all);
+        }
+        asc_storealign(out + i, sum, all);
+    }
+}
+
+__aicore__ inline void reduce_dp_rows(__gm__ float* src, __gm__ float* dst, uint32_t stripes)
+{
+    // Up to 64 KiB of partials and 1 KiB of results above the SIMT reservation.
+    auto in = reinterpret_cast<__ubuf__ float*>(16384);
+    auto out = in + 64 * B;
+    asc_copy_gm2ub(in, src, stripes * B * sizeof(float));
+    kInputFull.notify();
+    kInputFull.wait();
+    vf_dp_rows(in, out, stripes);
+    kOutputFull.notify();
+    kOutputFull.wait();
+    asc_copy_ub2gm(dst, out, B * sizeof(float));
+    // Caller drains MTE3 before the completion flag and Timer endpoint.
+}
+
 __simt_vf__ __aicore__ __launch_bounds__(256) void vf_reduce_dp(__gm__ float* partial, __gm__ float* dp, uint32_t rows,
                                                                 uint32_t stripes)
 {
@@ -641,6 +672,7 @@ struct VectorQueue {
                 jobs.pop(mask);
                 asc_sync_data_barrier(DSB_DDR);
                 auto p = e.panel(b);
+                const bool dp_rows = !op && e.count(b) == B && e.j <= 64;
                 timer.begin();
                 if (op) {
                     const uint32_t start = e.count(b) * shard / kDxShards;
@@ -650,11 +682,14 @@ struct VectorQueue {
                         cast_dx(get_ptr<float>(p.du) + offset, get_ptr<uint16_t>(p.pair) + offset,
                                 end - start, e.h);
                 } else {
-                    asc_vf_call<vf_reduce_dp>(cce::dim3(B), get_ptr<float>(p.partial), get_ptr<float>(p.dp), e.count(b),
+                    if (dp_rows)
+                        reduce_dp_rows(get_ptr<float>(p.partial), get_ptr<float>(p.dp), e.j);
+                    else
+                        asc_vf_call<vf_reduce_dp>(cce::dim3(B), get_ptr<float>(p.partial), get_ptr<float>(p.dp), e.count(b),
                                               e.j);
                 }
                 flush();
-                timer.end(op ? timing::kCastDx : timing::kReduceDp, e.slot, b, shard);
+                timer.end(op ? timing::kCastDx : timing::kReduceDp, e.slot, b, dp_rows ? 1u : shard);
                 if (op)
                     asc_atomic_add(&e.block[b].dx, 1u);
                 else
