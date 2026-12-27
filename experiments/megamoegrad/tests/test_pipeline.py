@@ -41,7 +41,7 @@ bool simd_path;
 template<bool Dw, class... T> void pack(T...) { busy = true; simd_path = false; }
 namespace simd {
     template<class... T> void pack_mx_dy(T...) { busy = simd_path = true; }
-    template<unsigned Tile, class... T> void pack_mx_tokens(T...) { busy = simd_path = true; }
+    template<unsigned Tile, bool Single = false, class... T> void pack_mx_tokens(T...) { busy = simd_path = true; }
 }
 struct PackTimer {
     std::vector<unsigned> stages;
@@ -50,7 +50,7 @@ struct PackTimer {
         assert(!busy && bool(x & timing::kPanelSimd) == simd_path);
         assert((x & ~timing::kPanelSimd) <= 1 && y < kPackShards);
         if (stage == timing::kPackDyTokens || stage == timing::kPackXTokens)
-            assert(simd_path == (slot != -1));
+            assert(simd_path == (slot != -1 || stage == timing::kPackDyTokens));
         stages.push_back(stage);
     }
 };

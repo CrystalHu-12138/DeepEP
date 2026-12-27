@@ -594,11 +594,12 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
     if (e.dw2) {
         timer.begin();
         if (e.shared)
-            pack<true>(d, p.ds, Format::kPair, e.h, n, B, idx, kPackShards, 0, pitch);
+            // The shared pair contains the same quantized dY. Limit AIV1 to a single 68.5 KiB slot.
+            simd::pack_mx_tokens<B, true>(get_ptr<uint8_t>(d), get_ptr<uint8_t>(p.ds), e.h, n, pitch, idx, kPackShards);
         else
             simd::pack_mx_tokens<B>(get_ptr<uint8_t>(d), get_ptr<uint8_t>(p.ds), e.h, n, pitch, idx, kPackShards);
         flush();
-        timer.end(timing::kPackDyTokens, e.trace_slot(), e.shared ? b : b | timing::kPanelSimd, idx);
+        timer.end(timing::kPackDyTokens, e.trace_slot(), b | timing::kPanelSimd, idx);
     }
     if (e.dw1) {
         timer.begin();

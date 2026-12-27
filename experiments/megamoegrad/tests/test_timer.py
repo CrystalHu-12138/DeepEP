@@ -79,7 +79,7 @@ class TimerTest(unittest.TestCase):
             # Full routed block and a partial shared block with recompute.
             flags = 0 if code == 0x200 else timer.PANEL_SIMD
             raw[1, i + 2] = 100 + 90 * i, 180 + 90 * i, (5 << 32) | code, coords | flags
-            raw[2, i + 2] = 110 + 90 * i, 170 + 90 * i, code - (1 << 32), coords
+            raw[2, i + 2] = 110 + 90 * i, 170 + 90 * i, code - (1 << 32), coords | (timer.PANEL_SIMD if code == 0x80 else 0)
         packs = [e for e in timer.decode(raw) if e.stage != "Kernel"]
         self.assertEqual([e.stage for e in packs], ["PackDy", "PackX", "PackDyTokens", "PackXTokens"] * 2)
         for e in packs:
@@ -92,7 +92,7 @@ class TimerTest(unittest.TestCase):
             timer.export_trace(raw, tmp)
             with (Path(tmp) / "rank0000_step01.csv").open() as stream:
                 rows = [r for r in csv.DictReader(stream) if r["stage"] != "Kernel"]
-            self.assertEqual([r["implementation"] for r in rows], ["SIMD", "SIMT", "SIMD", "SIMD"] + ["SIMT"] * 4)
+            self.assertEqual([r["implementation"] for r in rows], ["SIMD", "SIMT", "SIMD", "SIMD"] + ["SIMT", "SIMT", "SIMD", "SIMT"])
             self.assertTrue(all((r["x"], r["y"], r["category"]) == ("3", "7", "completion") for r in rows))
 
     def test_routed_pack_and_cast_shards(self):

@@ -296,6 +296,13 @@ void check_tokens(unsigned hidden, unsigned rows, unsigned shards) {
     memset(ub, 0xcd, sizeof(ub));
     for (unsigned s = shards; s--;) {
         deep_ep::mega_moe_grad::simd::pack_mx_tokens<Tile>(src, actual.data(), hidden, rows, pitch, s, shards);
+    }
+    assert(expected == actual);
+    memset(ub, 0xcd, sizeof(ub));
+    memset(actual.data(), 0xcd, actual.size());
+    for (unsigned s = shards; s--;) {
+        deep_ep::mega_moe_grad::simd::pack_mx_tokens<Tile, true>(src, actual.data(), hidden, rows, pitch, s, shards);
+        for (unsigned i = 96 * 1024; i < sizeof(ub); ++i) assert(ub[i] == 0xcd);
         for (unsigned i = 0; i < 16384; ++i) assert(ub[i] == 0xcd);
     }
     assert(expected == actual);

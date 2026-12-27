@@ -82,18 +82,18 @@ __simd_vf__ inline void vf_mx_tokens(__ubuf__ uint8_t* src, __ubuf__ uint16_t* s
 
 // A shard owns entire 128-column strips of one K=128 panel. A 256-column
 // dY tile is split into disjoint data and exponent halves. X uses 128 columns.
-template <uint32_t Tile>
+template <uint32_t Tile, bool Single = false>
 __aicore__ inline void pack_mx_tokens(__gm__ uint8_t* src, __gm__ uint8_t* dst, uint32_t hidden, uint32_t rows,
                                       uint32_t pitch, uint32_t shard, uint32_t shards)
 {
     static_assert(Tile == 128 || Tile == 256);
     constexpr uint32_t bytes = 128 * (128 + 32 + 256 + 132);
-    static_assert(16384 + 2 * bytes <= 248 * 1024);
+    static_assert(16384 + (Single ? 1 : 2) * bytes <= (Single ? 96 : 248) * 1024);
     constexpr auto cache = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     const uint32_t strips = hidden / 128;
     kUbEmpty.notify(0);
-    kUbEmpty.notify(1);
-    for (uint32_t task = shard, slot = 0; task < 2 * strips; task += shards, slot ^= 1) {
+    if constexpr (!Single) kUbEmpty.notify(1);
+    for (uint32_t task = shard, slot = 0; task < 2 * strips; task += shards, slot ^= Single ? 0 : 1) {
         const uint32_t part = task >= strips, col = (task - part * strips) * 128;
         const uint32_t start = part * 128;
         const uint32_t valid = rows <= start ? 0 : rows - start < 128 ? rows - start : 128;
@@ -122,7 +122,7 @@ __aicore__ inline void pack_mx_tokens(__gm__ uint8_t* src, __gm__ uint8_t* dst, 
         kUbEmpty.notify(slot);
     }
     kUbEmpty.wait(0);
-    kUbEmpty.wait(1);
+    if constexpr (!Single) kUbEmpty.wait(1);
 }
 
 }  // namespace deep_ep::mega_moe_grad::simd
