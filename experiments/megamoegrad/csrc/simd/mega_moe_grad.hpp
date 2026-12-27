@@ -593,6 +593,8 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
     uint64_t d = pair + mx_bytes(e.h);
     static_assert(B == 256);
     const bool full = n == B && !(e.h % 128);
+    const bool assist = !e.shared && asc_get_sub_block_id();
+    const uint32_t block = assist ? b | timing::kPackAssist : b;
     timer.begin();
     if (full)
         simd::pack_mx_dy(get_ptr<uint8_t>(d), get_ptr<uint8_t>(p.d), e.h, pitch, idx, kPackShards);
@@ -600,7 +602,7 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
         pack<false>(d, p.d, Format::kPair, n, e.h, B, idx, kPackShards, 0, pitch);
     // Input packers share UB. Retire DMA and SIMT before switching producers.
     flush();
-    timer.end(timing::kPackDy, e.trace_slot(), full ? b | timing::kPanelSimd : b, idx);
+    timer.end(timing::kPackDy, e.trace_slot(), full ? block | timing::kPanelSimd : block, idx);
     if (e.recompute) {
         timer.begin();
         pack<false>(pair, p.xh, Format::kPair, n, e.h, B, idx, kPackShards, 0, pitch);
@@ -609,13 +611,13 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
     }
     if (e.dw2) {
         timer.begin();
-        if (e.shared)
-            // The shared pair contains the same quantized dY. Limit AIV1 to a single 68.5 KiB slot.
+        if (e.shared || assist)
+            // Keep both shared and routed AIV1 token packs inside [16, 84.5) KiB.
             simd::pack_mx_tokens<B, true>(get_ptr<uint8_t>(d), get_ptr<uint8_t>(p.ds), e.h, n, pitch, idx, kPackShards);
         else
             simd::pack_mx_tokens<B>(get_ptr<uint8_t>(d), get_ptr<uint8_t>(p.ds), e.h, n, pitch, idx, kPackShards);
         flush();
-        timer.end(timing::kPackDyTokens, e.trace_slot(), b | timing::kPanelSimd, idx);
+        timer.end(timing::kPackDyTokens, e.trace_slot(), block | timing::kPanelSimd, idx);
     }
     if (e.dw1) {
         timer.begin();
@@ -624,12 +626,39 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
             simd::pack_bf16_tokens(get_ptr<uint16_t>(x), get_ptr<uint8_t>(p.xs), e.h, idx, kPackShards);
         else if (e.shared)
             pack<true>(x, p.xs, Format::kBfloat16, e.h, n, 128, idx, kPackShards);
+        else if (assist)
+            simd::pack_mx_tokens<128, true>(get_ptr<uint8_t>(pair), get_ptr<uint8_t>(p.xs), e.h, n, pitch, idx,
+                                            kPackShards);
         else
             simd::pack_mx_tokens<128>(get_ptr<uint8_t>(pair), get_ptr<uint8_t>(p.xs), e.h, n, pitch, idx, kPackShards);
         flush();
-        timer.end(timing::kPackXTokens, e.trace_slot(), !e.shared || full ? b | timing::kPanelSimd : b, idx);
+        timer.end(timing::kPackXTokens, e.trace_slot(), !e.shared || full ? block | timing::kPanelSimd : block, idx);
     }
     if (last(&e.block[b].packed, kPackShards)) asc_atomic_add(&e.state->input, 1u);
+}
+
+__aicore__ inline bool help_pack(const KernelArgs& a, const Expert& e)
+{
+    return !e.shared && !e.recompute && a.config.num_ranks > 1 && e.workers >= kPackShards && e.rows >= 2 * B &&
+           !(e.h % 128);
+}
+
+// Both queues use the same physical core mapping. The loser must not touch
+// pair, which CastDx may already have reused. Only pack_input publishes packed.
+template <typename Timer>
+__aicore__ inline bool issue_routed_input(Window& inputs, const KernelArgs& a, const Workspace& w, const Expert& e,
+                                          Timer& timer)
+{
+    for (uint32_t mask = inputs.bits; mask; mask &= mask - 1) {
+        const uint32_t i = inputs.at(mask, e.workers), b = i / kPackShards, shard = i % kPackShards;
+        if (load(&e.block[b].arrived) != e.workers) continue;
+        inputs.pop(mask);
+        if (help_pack(a, e) && b < e.rows / B && asc_atomic_add(&e.block[b].claimed[shard], 1u)) continue;
+        asc_sync_data_barrier(DSB_DDR);
+        pack_input(a, w, e, b, shard, timer);
+        return true;
+    }
+    return false;
 }
 
 template <bool kDown, typename Timer>
@@ -690,6 +719,7 @@ struct VectorQueue {
             grad.init((e.blocks * e.j + e.workers - 1 - grad_owner) / e.workers);
             if (e.shared) inputs.split(e.blocks * kPackShards, e.workers);
             if (!e.shared) {
+                if (help_pack(a, e)) inputs.split(e.rows / B * kPackShards, e.workers);
                 dp.split(e.blocks, e.workers);
                 dx.split(e.blocks * kDxShards, e.workers);
             }
@@ -752,9 +782,9 @@ struct VectorQueue {
                 return true;
             }
         }
-        for (uint32_t mask = inputs.bits; mask; mask &= mask - 1) {
+        if (e.shared && inputs.bits) {
+            const uint32_t mask = inputs.bits;
             uint32_t i = inputs.at(mask, e.workers), b = i / kPackShards;
-            if (!e.shared && load(&e.block[b].arrived) != e.workers) continue;
             inputs.pop(mask);
             asc_sync_data_barrier(DSB_DDR);
             pack_input(a, w, e, b, i % kPackShards, timer);

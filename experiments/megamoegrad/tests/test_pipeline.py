@@ -16,7 +16,8 @@ MOCK = """
 #define ASC_IS_AIV (false)
 constexpr unsigned DSB_DDR = 0;
 uint32_t block_idx;
-unsigned asc_get_sub_block_id() { return 0; }
+unsigned sub_block;
+unsigned asc_get_sub_block_id() { return sub_block; }
 uint64_t asc_get_system_cycle() { return 0; }
 bool busy;
 void asc_sync() { busy = false; }
@@ -39,6 +40,7 @@ using namespace deep_ep::mega_moe_grad::pipeline;
 // Keep each pack busy until the real pipeline flush retires it.
 enum class Format { kPair, kBfloat16, kWeight, kWeightTransposed, kBfloat16Transposed };
 bool simd_path;
+bool single_slot;
 uint64_t original_x;
 template<bool Dw, class... T> void pack(T...) { busy = true; simd_path = false; }
 namespace simd {
@@ -54,7 +56,10 @@ namespace simd {
         busy = simd_path = true;
     }
     template<class... T> void pack_mx_dy(T...) { busy = simd_path = true; }
-    template<unsigned Tile, bool Single = false, class... T> void pack_mx_tokens(T...) { busy = simd_path = true; }
+    template<unsigned Tile, bool Single = false, class... T> void pack_mx_tokens(T...) {
+        busy = simd_path = true;
+        single_slot = Single;
+    }
 }
 struct PackTimer {
     bool full;
@@ -119,8 +124,9 @@ struct CommTimer {
     unsigned returned[18]{};
     bool dp[18]{}, dx[18]{};
     void begin() { assert(!busy); }
-    void end(unsigned stage, unsigned slot, unsigned x, unsigned y) {
+    void end(unsigned stage, unsigned slot, unsigned x = 0, unsigned y = 0) {
         assert(!busy);
+        if (stage == timing::kPackDyTokens || stage == timing::kPackXTokens) assert(single_slot == bool(sub_block));
         events.emplace_back(stage, slot);
         coords.emplace_back(x, y);
         if (stage == timing::kPutDp) dp[slot] = true;
@@ -153,9 +159,130 @@ void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned par
     if (e.slot == e.local + 1 && part == kDw1 && i == 0)
         e.block[0].dx = kDxShards;
 }
-bool expired(const KernelArgs&, const Workspace&, uint64_t) { assert(false); return true; }
+unsigned idle_scans;
+bool expired(const KernelArgs&, const Workspace&, uint64_t) {
+    assert(idle_scans);
+    --idle_scans;
+    return false;
+}
 // RETURNS
 // COMMUNICATE
+namespace cce { unsigned dim3(unsigned n) { return n; } }
+constexpr int vf_reduce_dp = 0;
+template<int Fn, typename... T> void asc_vf_call(T...) { assert(false); }
+template<typename... T> void reduce_dp_rows(T...) { assert(false); }
+template<typename... T> void cast_dx(T...) { assert(false); }
+template<bool Grad, typename... T> void stripe(T...) { assert(false); }
+// VECTOR_QUEUE
+// COMPUTE
+}
+
+void check_pack_lanes(unsigned rows, unsigned workers, bool saved, bool replica, unsigned ranks) {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = H;
+    c.intermediate_hidden = B;
+    c.num_local_experts = 1;
+    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = rows;
+    c.num_aic = workers;
+    c.num_ranks = ranks;
+    a.gate = saved ? 512 : 0;
+    a.dw1 = a.dw2 = 512;
+    Workspace w(a);
+    std::vector<uint32_t> controls(w.arena.control_bytes / 4);
+    uint32_t starts[] = {0, replica ? 0u : rows, rows};
+    a.scratch = uint64_t(controls.data());
+    a.peers[0] = uint64_t(starts) - w.expert_start.offset;
+    Expert e(a, w, replica);
+    const bool enabled = saved && workers >= 8 && ranks > 1 && rows >= 2 * B;
+    assert(help_pack(a, e) == enabled);
+    for (unsigned round = 0; round < 3; ++round) {
+        std::fill(controls.begin(), controls.end(), 0u);
+        for (unsigned b = 0; b < e.blocks; ++b) e.block[b].arrived = workers - (b == 0);
+        std::set<std::pair<unsigned, unsigned>> seen;
+        for (block_idx = 0; block_idx < workers; ++block_idx) {
+            Returns q{};
+            assert(!q.complete(e));
+            Window other;
+            if (enabled) other.split(rows / B * kPackShards, workers);
+            CommTimer t[2];
+            auto issue = [&](unsigned lane) {
+                sub_block = lane;
+                return lane ? issue_routed_input(other, a, w, e, t[1]) : q.issue_input(a, w, e, t[0]);
+            };
+            unsigned order = round == 2 ? block_idx % 2 : round;
+            e.block[0].arrived = workers - 1;
+            issue(order);
+            issue(1 - order);
+            for (auto& log : t) for (auto [x, y] : log.coords)
+                assert((x & ~(timing::kPanelSimd | timing::kPackAssist)) != 0);
+            e.block[0].arrived = workers;
+            for (unsigned lane : {order, 1 - order}) {
+                while ((lane ? other : q.inputs).bits) issue(lane);
+                auto& log = t[lane];
+                const unsigned stride = saved ? 3 : 4;
+                assert(log.events.size() % stride == 0);
+                for (unsigned i = 0; i < log.events.size(); i += stride) {
+                    auto [x, shard] = log.coords[i];
+                    const unsigned b = x & ~(timing::kPanelSimd | timing::kPackAssist);
+                    assert(b < e.blocks && (b * kPackShards + shard) % workers == block_idx);
+                    assert(!lane || (enabled && b < rows / B));
+                    assert(seen.emplace(b, shard).second);
+                    assert(log.events[i].first == timing::kPackDy);
+                    for (unsigned k = i; k < i + stride; ++k) {
+                        assert(bool(log.coords[k].first & timing::kPackAssist) == bool(lane));
+                        assert(log.coords[k].second == shard);
+                    }
+                }
+            }
+            assert(!q.can_open_home());
+        }
+        assert(seen.size() == e.blocks * kPackShards && e.state->input == e.blocks);
+        for (unsigned b = 0; b < e.blocks; ++b) {
+            assert(e.block[b].packed == kPackShards);
+            for (auto n : e.block[b].claimed) assert(n == (enabled && b < rows / B ? 2u : 0u));
+        }
+    }
+    if (replica && enabled && rows == 8 * B && workers == 32) {
+        // AIV1 has claimed (0,0) but has not finished its writes. AIV0 must
+        // drop the duplicate without publishing the eighth completion.
+        std::fill(controls.begin(), controls.end(), 0u);
+        block_idx = sub_block = 0;
+        e.block[0].arrived = workers;
+        e.block[0].packed = kPackShards - 1;
+        e.block[0].claimed[0] = 1;
+        e.state->packed2 = workers;
+        Returns r{};
+        assert(!r.complete(e));
+        CommTimer t;
+        assert(!r.issue_input(a, w, e, t) && t.events.empty() && !r.can_open_home());
+        assert(e.block[0].packed == kPackShards - 1 && e.state->input == 0);
+        CubeQueue cube;
+        Tile tile{};
+        bool done = false;
+        assert(!cube.pick(e, tile, done) && !done);
+        sub_block = 1;
+        pack_input(a, w, e, 0, 0, t);
+        assert(e.block[0].packed == kPackShards && e.state->input == 1);
+        assert(cube.pick(e, tile, done) && tile.op == Op::C3 && tile.m == 0);
+    }
+    // On core 31 the four-block slot has no activation, dP or dX work.
+    // Exercise the real second pass after W2 and W1 have both issued.
+    if (!replica && enabled && rows == 4 * B && workers == 32) {
+        std::fill(controls.begin(), controls.end(), 0u);
+        for (unsigned b = 0; b < e.blocks; ++b) e.block[b].arrived = workers;
+        e.state->pairs = e.blocks;
+        CommTimer t;
+        block_idx = 31;
+        sub_block = 1;
+        idle_scans = 1;
+        compute<VectorQueue>(a, w, t);
+        assert(idle_scans == 0 && t.events.size() == 5);
+        assert(t.events[0].first == timing::kPackW2 && t.events[1].first == timing::kPackW1);
+        assert(t.events[2].first == timing::kPackDy && (t.coords[2].first & timing::kPackAssist));
+        assert(e.block[3].packed == 1);
+    }
+    sub_block = 0;
 }
 
 void check_peer_rotation(unsigned count, bool single_owner = false) {
@@ -517,6 +644,13 @@ void check_sparse_layout() {
 }
 
 int main() {
+    check_pack_lanes(8 * B, 32, true, true, 8);
+    check_pack_lanes(4 * B, 32, true, false, 8);
+    check_pack_lanes(35 * B + 1, 8, true, true, 2);
+    check_pack_lanes(8 * B + 1, 13, true, false, 5);
+    check_pack_lanes(8 * B, 32, false, true, 8);
+    check_pack_lanes(8 * B, 3, true, true, 8);
+    check_pack_lanes(8 * B, 32, true, false, 1);
     for (unsigned n = 1; n <= 33; ++n) {
         for (unsigned core = 0; core < 32; ++core) {
             std::set<unsigned> slots;
@@ -571,8 +705,9 @@ class PipelineTest(unittest.TestCase):
             (root / "c_api/asc_simd.h").write_text(MOCK)
             source = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
             start = source.index("template <typename Timer>\n__aicore__ inline void pack_input(")
-            pack_input = source[start : source.index("\n}", start) + 2]
-            start = source.index("template <bool kDown, typename Timer>\n__aicore__ inline bool pack_weight(")
+            end = source.index("template <bool kDown, typename Timer>\n__aicore__ inline bool pack_weight(")
+            pack_input = source[start:end]
+            start = end
             pack_weight = source[start : source.index("\n}", start) + 2]
             comm = (ROOT / "csrc/comm/mega_moe_grad.hpp").read_text()
             returns = comm[comm.index("struct Returns {") : comm.index("__aicore__ inline bool expired")]
@@ -580,6 +715,11 @@ class PipelineTest(unittest.TestCase):
             communicate = comm[start : comm.index("\n}", start) + 2]
             communicate = comm[comm.index("__aicore__ inline uint32_t weight_slot"):start] + communicate
             check = CHECK.replace("// RETURNS", returns).replace("// COMMUNICATE", communicate)
+            start = source.index("struct VectorQueue {")
+            check = check.replace("// VECTOR_QUEUE", source[start : source.index("\n};", start) + 3])
+            kernel = (ROOT / "csrc/mega_moe_grad.hpp").read_text()
+            start = kernel.index("template <typename Queue, typename Timer>")
+            check = check.replace("// COMPUTE", kernel[start : kernel.index("\n}", start) + 2])
             exe = root / "queue"
             subprocess.run(
                 ["c++", "-std=c++17", "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],

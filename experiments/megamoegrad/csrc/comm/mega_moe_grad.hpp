@@ -192,17 +192,7 @@ struct Returns {
     template <typename Timer>
     __aicore__ bool issue_input(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer)
     {
-        // Only AIV0 schedules routed input packs. Do not block individual
-        // workers on missing stripes: other return windows must make progress.
-        for (uint32_t mask = inputs.bits; mask; mask &= mask - 1) {
-            const uint32_t i = inputs.at(mask, e.workers), b = i / kPackShards;
-            if (load(&e.block[b].arrived) != e.workers) continue;
-            inputs.pop(mask);
-            asc_sync_data_barrier(DSB_DDR);
-            pack_input(a, w, e, b, i % kPackShards, timer);
-            return true;
-        }
-        return false;
+        return issue_routed_input(inputs, a, w, e, timer);
     }
 
     __aicore__ static bool dw_ready(const Expert& e, uint32_t part, uint32_t i)

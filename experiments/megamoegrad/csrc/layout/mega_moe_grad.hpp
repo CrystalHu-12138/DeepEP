@@ -186,6 +186,7 @@ struct Slot {
 };
 struct Block {
     uint32_t arrived, packed, us, z, dp, dx;
+    uint32_t claimed[kPackShards];  // AIV0 and its idle AIV1 each try a shard at most once.
 };
 
 // All panels in a slot share the same physical stride. Each Wgrad stripe

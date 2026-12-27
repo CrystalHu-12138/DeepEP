@@ -72,7 +72,7 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out, timer
 
 `MakePair` 使用两个 AIV，按 `worker = 2 * core + sub_block` 分配整行。每行依次写入 X 的 H 个 E4M3 字节和 H/32 个指数、dY 的同样两段，行尾补零至 32 字节对齐。每个 AIV 在 UB 的 [16, 96) KiB 区间使用双槽，按 256 列分块直接量化 BF16。H 为 256 的倍数且不超过 6656、行数至少等于 worker 总数时启用 SIMD，其余情况沿用 SIMT。计时结束于本 AIV 写回完成，早于核间等待。原始 x 的第 31 位标识 SIMD，解析后 `x`、`y` 分别保留 worker 编号和总数，详情显示 `implementation`。
 
-路由专家在 AIV0 打包输入，共享专家在 AIV1 打包输入。`PackDy` 按 128 行 × 128 列重排已量化的 256 行满块，尾块用 SIMT 补齐。`PackDy`、重算时的 `PackX` 和所需的 `PackDyTokens`、`PackXTokens` 分别计到写回完成，坐标为行块号和分片号。解析器保留旧版 `ISSUE` 记录的下发语义。
+路由专家的输入由 AIV0 打包，空闲 AIV1 可协助处理已就绪的满块分片。共享专家仍由 AIV1 打包。`PackDy` 按 128 行 × 128 列重排已量化的 256 行满块，尾块用 SIMT 补齐。`PackDy`、重算时的 `PackX` 和所需的 `PackDyTokens`、`PackXTokens` 分别计到写回完成，坐标为行块号和分片号。解析器保留旧版 `ISSUE` 记录的下发语义。
 
 共享专家的 `PackXTokens` 从原始 BF16 X 沿 token 轴每 32 行量化一次。满块用单槽 SIMD，每次搬入 128 行 × 128 列，尾块沿用 SIMT 补零。路由专家沿用 A12 的 MXFP8 输入。时间线详情的 `input_format` 区分两种输入，`implementation` 标识实际执行路径。
 
@@ -109,6 +109,8 @@ TopK 为 8 且 H 为 64 的倍数时，`AIV_COMBINE` 计时到两个 SIMD 槽全
 - 每个核一次跟踪最多 32 个同类任务，处理完后继续取下一批。单槽超过 8192 行时，Wgrad 仍按递增的 K 顺序在同一个 AIC 上完成整个输出 tile。L 大于 8 时，每次扫描最多 8 对副本与原始槽。
 - 未保存 GateUp 时，AIV1 打包 X 和转置的 W1，AIC 执行 Recompute。每列的 Gate 与 Up 均就绪后，AIV1 才使用这两列进行激活和反向。共享分支可独立重算，也可冻结任意一层共享梯度。
 - AIV0 依次发起 W2、首个 A12 块、W1 和其余 A12 块。回传优先检查 dW2、dP、dX、dW1。A7 传 BF16，A5 和 A68 传 FP32。源端先取共享 dX，再按 TopK 顺序累加各路贡献。
+- 多卡已保存 Gate/Up、核组数至少 8、H 为 128 的倍数且槽内至少有两个满块时，AIV1 扫完当前窗口且没有常规任务可发，才尝试打包已收齐的路由满块。AIV0 保留原队列。两个 AIV 只竞争同一物理核的同一分片，每块新增 8 个内部调度计数。首先认领的一方完成该分片全部打包，另一方跳过。AIV1 使用单槽进行 token 方向量化。
+- 认领不发布数据。8 个分片写回完成后才允许 C3 读取，随后经反向激活、C5 和 CastDx 才能复用 pair。副本 dP、dX 仍按原条件回传后才允许原始槽复用打包权重。单卡、重算、小槽及尾块保留 AIV0 路径。
 - [工作区](csrc/layout/mega_moe_grad.hpp)随行数、槽数、特征维度和激活保存策略变化。每个块都要保留中间结果，长序列的临时显存需求随块数增加。Host 只查询容量。设备端解析正向表、分配副本回传槽和调度任务。
 - 更新后重新构建动态库，按当前 `Layout.size` 分配对称窗口。成功执行时 `buf.used_pipeline` 为 1，`buf.used_token256` 是同一状态的兼容别名。
 

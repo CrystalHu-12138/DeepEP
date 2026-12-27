@@ -17,6 +17,7 @@ PANEL_SIMD = 1 << 31  # In the worker or block coordinate of MakePair and the in
 ACTIVATION_SIMD = 1 << 30  # Activation and ActivationGrad. Bit 31 denotes legacy unrolled SIMT.
 GRAD8 = 1 << 29  # Eight-row SIMD ActivationGrad with a separately timed GradDot.
 INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
+PACK_ASSIST = 1 << 30  # Routed input shard won by idle AIV1.
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
 ACTIVATIONS = ("Activation", "ActivationGrad")
@@ -164,6 +165,7 @@ class Event(NamedTuple):
     panel_simd: bool = False
     saved_full: bool = False
     grad8: bool = False
+    assisted: bool = False
 
     @property
     def duration_us(self):
@@ -233,6 +235,14 @@ def decode(raw):
             if not stage or slot < -2 or not valid or (version != PROTOCOL and (metadata_seen or issue)):
                 raise ValueError(f"bad timer event on rank {rank} lane {lane} index {index}")
             x = coords & 0xFFFFFFFF
+            assisted = stage in INPUT_PACKS and bool(x & PACK_ASSIST)
+            if assisted:
+                if lane % 3 != 2 or slot < 0 or stage == "PackX" or issue or not (x & PANEL_SIMD):
+                    raise ValueError(f"invalid AIV1 input pack on rank {rank} lane {lane} index {index}")
+                x &= ~PACK_ASSIST
+                shard = coords >> 32
+                if shard >= 8 or ((x & ~PANEL_SIMD) * 8 + shard) % (lanes // 3) != lane // 3:
+                    raise ValueError(f"invalid AIV1 input shard on rank {rank} lane {lane} index {index}")
             panel_simd = (stage in PANEL_STAGES or stage == "MakePair") and bool(x & PANEL_SIMD)
             saved_full = stage in ACTIVATIONS and bool(x & SAVED_FULL)
             grad8 = stage == "ActivationGrad" and bool(x & GRAD8)
@@ -248,7 +258,9 @@ def decode(raw):
             elif panel_simd or saved_full:
                 x &= 0x7FFFFFFF
             events.append(
-                Event(*prefix, index, stage, slot, x, coords >> 32, start, end, issue, panel_simd, saved_full, grad8)
+                Event(
+                    *prefix, index, stage, slot, x, coords >> 32, start, end, issue, panel_simd, saved_full, grad8, assisted
+                )
             )
             previous = end
     return events
@@ -314,6 +326,10 @@ def _details(e):
             )
     elif e.stage in INPUT_PACKS:
         args.update(m_block=e.x, shard=e.y)
+        if e.assisted:
+            args.update(assisted=True)
+            if e.stage in ("PackXTokens", "PackDyTokens"):
+                args.update(ub_slots=1)
         # Legacy issue records do not distinguish routed SIMD token packs.
         if not e.issue:
             args.update(implementation="SIMD" if e.panel_simd else "SIMT")
@@ -403,9 +419,10 @@ def export_trace(raw, directory, step=1):
     with stem.with_suffix(".csv").open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
         fields = Event._fields.index("issue")
-        writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", "implementation"))
+        writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", "implementation", "assisted"))
         for e in events:
-            writer.writerow((*e[:fields], e.duration_us, *_family(e), _details(e).get("implementation", "")))
+            implementation = _details(e).get("implementation", "")
+            writer.writerow((*e[:fields], e.duration_us, *_family(e), implementation, int(e.assisted)))
             durations[e.lane, e.stage].append(e.duration_us)
             # One logical pipeline GEMM spans many independently scheduled tiles.
             # Keep the individual coordinates in the raw CSV and Perfetto trace.

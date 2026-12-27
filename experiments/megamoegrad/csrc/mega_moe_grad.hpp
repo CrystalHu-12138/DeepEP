@@ -39,6 +39,16 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
                 if (finished) done |= 1u << i;
                 if (progress) break;
             }
+            // AIV0 keeps all original jobs. Help only when no regular vector
+            // task can issue, and never wait for a particular block.
+            if constexpr (__is_same(Queue, VectorQueue)) {
+                for (uint32_t i = 1; !progress && i <= 2 * count; ++i) {
+                    auto& inputs = queues[i].inputs;
+                    if (!inputs.bits) continue;
+                    Expert e(a, w, first + (i <= count ? local + i - 1 : i - count - 1));
+                    progress = issue_routed_input(inputs, a, w, e, timer);
+                }
+            }
             if (progress)
                 start = asc_get_system_cycle();
             else if (expired(a, w, start))

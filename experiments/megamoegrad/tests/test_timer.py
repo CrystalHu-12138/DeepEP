@@ -210,6 +210,39 @@ class TimerTest(unittest.TestCase):
             self.assertEqual(timer._details(e)["input_format"], "BF16")
             self.assertEqual(timer._details(e._replace(slot=1))["input_format"], "MXFP8")
 
+    def test_assisted_input(self):
+        raw = np.zeros((3 * 32, 5, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3 * 32)
+        raw[:, 1, 2] = 1
+        tags = {name: code | (8 << 32) for code, name in timer.NAMES.items()}
+        for shard in range(8):
+            assist = shard % 2
+            lane = (24 + shard) * 3 + 1 + assist
+            raw[lane, 0, 1] = 3
+            x = 3 | timer.PANEL_SIMD | (timer.PACK_ASSIST if assist else 0)
+            for i, stage in enumerate(("PackDy", "PackDyTokens", "PackXTokens")):
+                raw[lane, i + 2] = 100 + 100 * i, 180 + 100 * i, tags[stage], (shard << 32) | x
+        events = [e for e in timer.decode(raw) if e.stage != "Kernel"]
+        self.assertEqual(len(events), 24)
+        for e in events:
+            self.assertEqual((e.slot, e.x, e.core), (8, 3, 24 + e.y))
+            self.assertEqual((e.lane, e.assisted), ("AIV1", True) if e.y % 2 else ("AIV0", False))
+            self.assertEqual(timer._track(e), 2 if e.assisted else 1)
+            self.assertEqual(timer._family(e)[1], "completion")
+            self.assertTrue(e.panel_simd)
+            if e.assisted and e.stage != "PackDy":
+                self.assertEqual(timer._details(e)["ub_slots"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = [r for r in csv.DictReader(stream) if r["stage"] != "Kernel"]
+            self.assertEqual(sum(int(r["assisted"]) for r in rows), 12)
+            self.assertTrue(all((r["lane"] == "AIV1") == (r["assisted"] == "1") for r in rows))
+        raw[3 * 24 + 1, 2, 3] |= timer.PACK_ASSIST
+        with self.assertRaisesRegex(ValueError, "invalid AIV1 input pack"):
+            timer.decode(raw)
+
     def test_routed_pack_and_cast_shards(self):
         for lane in ("AIV0", "AIV1"):
             for stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
@@ -509,12 +542,14 @@ class TimerTest(unittest.TestCase):
         self.assertEqual({int(value, 16): name for name, value in entries}, timer.NAMES)
         self.assertIn("kSavedFull = 1u << 31", header)  # Legacy traces and the SIMT probe.
         self.assertIn("kActivationSimd = 1u << 30", header)
+        self.assertIn("kPackAssist = 1u << 30", header)
         self.assertIn(f"kBf16Weight = {timer.BF16_WEIGHT};", header)
         self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
-            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight"},
+            set(timer.NAMES.values())
+            | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight", "PackAssist"},
         )
 
     def test_device_writer(self):

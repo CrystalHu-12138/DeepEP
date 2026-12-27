@@ -6,6 +6,8 @@
 
 可先运行 `python experiments/megamoegrad/tests/test_pipeline.py`。它用 C++17 编译实际调度器，模拟就绪信号，在 1、3、32、64 个核组下检查任务的坐标、覆盖和唯一性，包括单槽 8193 行、共享分支 16385 行、GateUp 重算和冻结共享梯度。该项不依赖 CANN 或 PyTorch。
 
+调度测试还覆盖 AIV0 和 AIV1 先后认领同一输入分片、首块晚到、跨 32 项窗口、尾块、重算和单卡回退。实际计算队列必须先发可执行的常规任务，只有空闲 AIV1 能协助路由输入打包。
+
 运行 `python experiments/megamoegrad/tests/test_combine.py` 可用 C++17 在 CPU 上逐位对比八路 SIMD Combine 和原 SIMT 路径，覆盖共享分支、跨面板、尾列、舍入中点、低 16 KiB 保留区和 dW 事件隔离。
 
 运行 `python experiments/megamoegrad/tests/test_mx_pack.py` 可逐字节对照 dY 横向重排、FP32 U/Z 的 token 方向量化和 Z 的横向量化，比较 SIMD 和 SIMT 的 NZ 数据与配对指数，并检查舍入中点、全零组、UB 上下界和事件回收。dY 用例覆盖 H 为 256、768、3584，逐分片检查写入区域和 256 种指数值。
@@ -208,6 +210,7 @@ python tests/test_timer.py -v
 - 单次快照导出第 1 次，连续采集只导出第 6～30 次。每轮的 `.csv` 保存逐核任务、原始 cycle、微秒、事件族和计时类别，`.summary.csv` 按核类型和任务汇总。每个 rank 的时间原点独立，不能直接对齐不同卡的绝对时间。
 - `.json` 可用 MindStudio Insight 或 Perfetto 打开。按 [DeepGEMM 的顺序](https://github.com/baimangmang3/DeepGEMM-Ascend-public/blob/5b92e1354ea343784a65ec564bdd7ff173cd4ca8/deep_gemm/mega/timer.py) 为每个 `group_XX` 排列 `AIC_0`、`AIV_0`、`AIV_1_Dispatch`、`AIV_1_SwiGLU`、`AIV_1_Combine`。反向的跨卡传输在 AIV0，AIV1 三轨分别展示输入准备、激活及梯度、结果归并。没有独立 CQE 任务时不建 CQE 轨。
 - 动态事件在各物理核内按事件族从 0 编号，共享专家单独编号。点击事件可查 `stage`、`slot`、`x`、`y` 和原始序号 `index`。整核区间和 AIV0 元数据子任务用同轨标记表示，时长在 `args.duration_us`。
+- 路由 `PackDy`、`PackDyTokens` 和 `PackXTokens` 以 `lane` 记录执行通道。AIV1 协助时原始 x 的第 30 位为 1，解析后保留块号，时间线显示 `assisted=true`，逐核 CSV 显示 `assisted=1`。共享和旧记录不计入协助量。按每个 `(stage, slot, x, y)` 跨通道检查唯一性，同一分片的各阶段应落在同一核与通道。实际协助量随就绪顺序变化。
 - `.tasks.csv` 给出每项任务最早起点到最晚终点的跨度，包含中间的等待或其他工作。带 `ISSUE` 的任务终点只代表下发结束。同一专家同一 GEMM 合并全部 tile，其他任务按专家槽和坐标分组。并行或嵌套任务的耗时不可相加作为算子延迟。
 - 历史波次数据可用 `python timer.py worker-0.npz reports/timer --worker-step 19` 单独转换第 19 轮。仅展示当时采集的专家任务活跃区间，`joined_cycles` 保存从波次开始到汇合的周期数。该格式没有完整的元数据、收尾和指令下发时间戳。
 - `--kernel-details` 使用外部 profiler 导出的文件，按 rank 顺序传入。每份文件应包含单一入口的 30 次调用。脚本按开始时间排序，剔除前 5 次，报告各 rank 的最小值、中位数、最大值和变异系数，并用 1.5 倍四分位距标记异常轮次。检查各轮最快与最慢 rank 的差距和最大差距所在轮次。样本不完整或混用普通与计时入口时应重新采集。
