@@ -63,6 +63,7 @@ constexpr uint32_t kIssue = 1u << 31;
 constexpr uint32_t kPanelSimd = 1u << 31;
 constexpr uint32_t kPackAssist = 1u << 30;  // Routed input shard won by AIV1, in x.
 constexpr uint32_t kDxAssist = 1u << 30;    // Routed PutDx stripe won by AIV1, in x.
+constexpr uint32_t kCastOpen = 1u << 30;    // GetPair after all replica casts, before queue retirement.
 // Activation and ActivationGrad use bit 30 for SIMD. Bit 31 identifies legacy unrolled SIMT.
 constexpr uint32_t kActivationSimd = 1u << 30;
 constexpr uint32_t kGrad8 = 1u << 29;  // Eight-row SIMD with a separate routed GradDot.

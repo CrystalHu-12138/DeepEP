@@ -19,6 +19,7 @@ GRAD8 = 1 << 29  # Eight-row SIMD ActivationGrad with a separately timed GradDot
 INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
 PACK_ASSIST = 1 << 30  # Routed input shard won by idle AIV1.
 DX_ASSIST = 1 << 30  # Routed PutDx won by idle AIV1.
+CAST_OPEN = 1 << 30  # GetPair admitted by completed replica casts and reductions.
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
 ACTIVATIONS = ("Activation", "ActivationGrad")
@@ -175,6 +176,7 @@ class Event(NamedTuple):
     dw_groups: int = 0
     dw_workers: int = 0
     dw_continued: bool = False
+    cast_open: bool = False
 
     @property
     def duration_us(self):
@@ -275,6 +277,10 @@ def decode(raw):
                 x &= 0x7FFFFFFF
             y = coords >> 32
             event = Event(*prefix, index, stage, slot, x, y, start, end, issue, panel_simd, saved_full, grad8, assisted)
+            if stage == "GetPair" and x & CAST_OPEN:
+                if issue or lane % 3 != 1 or slot < 0 or not 0 < y <= 256:
+                    raise ValueError("invalid cast-open GetPair")
+                event = event._replace(x=x & ~CAST_OPEN, cast_open=True)
             if stage in DW_PUTS and y & (DW_ROUTE | DW_CONTINUE):
                 groups = 4 if y & DW_GROUP else 1
                 continued = bool(y & DW_CONTINUE)
@@ -336,8 +342,13 @@ def validate_dx_returns(events, *, rows, workers, assist=True):
     local = len(rows) // 2
     if not local or len(rows) != 2 * local or workers < 1 or min(rows) < 0:
         raise ValueError("invalid routed layout")
-    tasks = {}
+    tasks, reductions = {}, {}
     for e in events:
+        if e.stage == "ReduceDp":
+            if (e.slot, e.x) in reductions or e.issue or e.lane != "AIV1" or e.core != e.x % workers:
+                raise ValueError("invalid ReduceDp")
+            reductions[e.slot, e.x] = e.end_cycle
+            continue
         if e.stage not in ("CastDx", "PutDx", "PutDp", "GetPair"):
             continue
         if not 0 <= e.slot < len(rows) or not 0 <= e.core < workers or e.issue:
@@ -359,7 +370,8 @@ def validate_dx_returns(events, *, rows, workers, assist=True):
             raise ValueError(f"invalid row count {key}")
         tasks[key] = e
     # Use logical coordinates, since the sibling may finish out of order.
-    released = defaultdict(int)
+    released, produced = defaultdict(int), defaultdict(int)
+    modes = {}
     try:
         for s in reversed(range(len(rows))):
             for b in range((rows[s] + 255) // 256):
@@ -371,8 +383,20 @@ def validate_dx_returns(events, *, rows, workers, assist=True):
                     if dx.start_cycle < ready:
                         raise ValueError(f"premature PutDx {s, b, c}")
                     if s >= local:
+                        if get.cast_open:
+                            raise ValueError("cast-open flag on replica")
                         key = s - local, c
                         released[key] = max(released[key], dx.end_cycle, dp.end_cycle)
+                        produced[s-local] = max(produced[s-local], ready)
+                    elif modes.setdefault((s, c), get.cast_open) != get.cast_open:
+                        raise ValueError("mixed home gates")
+                    elif get.cast_open:
+                        n = rows[s + local]
+                        if not 512 <= n <= 8192 or n % 256:
+                            raise ValueError("unsupported cast-open geometry")
+                        reduced = max(reductions[s+local, j] for j in range(n//256))
+                        if get.start_cycle < max(produced[s], reduced):
+                            raise ValueError("premature cast-open home")
                     elif get.start_cycle < released[s, c]:
                         raise ValueError(f"premature home GetPair {s, b, c}")
     except KeyError as exc:
@@ -412,6 +436,8 @@ def _details(e):
     if e.path == "waves":
         return dict(args, wave=e.index + 1, offset=e.x, joined_cycles=e.y)
     args.update(x=e.x, y=e.y)
+    if e.stage == "GetPair":
+        args.update(cast_open=int(e.cast_open))
     if e.stage == "MakePair" and not e.issue and e.y:
         args.update(worker=e.x, workers=e.y, implementation="SIMD" if e.panel_simd else "SIMT")
     elif e.stage == "ReduceDp":
@@ -543,7 +569,7 @@ def export_trace(raw, directory, step=1):
     with stem.with_suffix(".csv").open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
         fields = Event._fields.index("issue")
-        details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued")
+        details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued", "cast_open")
         writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", *details))
         for e in events:
             args = _details(e)

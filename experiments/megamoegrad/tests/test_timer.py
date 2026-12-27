@@ -338,6 +338,21 @@ class TimerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "PutDx"):
                 timer.decode(bad)
 
+    def test_cast_open_flag(self):
+        raw = np.zeros((3, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[1, 0, 1] = 1
+        tag = next(i for i, name in timer.NAMES.items() if name == "GetPair")
+        raw[1, 2] = 120, 150, tag, (256 << 32) | timer.CAST_OPEN | 5
+        evt = next(e for e in timer.decode(raw) if e.stage == "GetPair")
+        self.assertEqual((evt.x, evt.y, timer._details(evt)["cast_open"]), (5, 256, 1))
+        raw[2, 2] = raw[1, 2]
+        raw[2, 0, 1] = 1
+        with self.assertRaisesRegex(ValueError, "cast-open"):
+            timer.decode(raw)
+
     def test_replica_dx_gate(self):
         events = []
         for slot in (1, 0):
@@ -356,6 +371,13 @@ class TimerTest(unittest.TestCase):
         def check(items, assist=True):
             timer.validate_dx_returns(items, rows=[512,512], workers=8, assist=assist)
         check(events)
+        early = [e._replace(cast_open=True, start_cycle=160, end_cycle=165)
+                 if e.slot == 0 and e.stage == "GetPair" else e for e in events]
+        early.extend(timer.Event(0, "pipeline", b, "AIV1", 0, "ReduceDp", 1, b, 1, 120, 155) for b in (0, 1))
+        check(early)
+        early[-1] = early[-1]._replace(end_cycle=161)
+        with self.assertRaisesRegex(ValueError, "premature cast-open"):
+            check(early)
         with self.assertRaisesRegex(ValueError, "invalid assistance"):
             check(events, False)
         i = next(i for i,e in enumerate(events) if e.stage=="PutDx" and e.assisted)
@@ -715,7 +737,7 @@ class TimerTest(unittest.TestCase):
             set(re.findall(r"timing::k(\w+)", source)),
             set(timer.NAMES.values())
             | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight"}
-            | {"DwGroup", "DwRoute", "DwContinue", "PackAssist", "DxAssist"},
+            | {"DwGroup", "DwRoute", "DwContinue", "PackAssist", "DxAssist", "CastOpen"},
         )
 
     def test_device_writer(self):

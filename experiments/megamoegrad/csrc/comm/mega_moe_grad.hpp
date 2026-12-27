@@ -133,13 +133,14 @@ __aicore__ inline void send_weight(const KernelArgs& a, const Workspace& w, uint
 }
 
 template <typename Timer>
-__aicore__ inline void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t b, Timer& timer)
+__aicore__ inline void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t b, Timer& timer,
+                                bool cast_open = false)
 {
     timer.begin();
     transfer<Transfer::kGetPair>(a, w, 0, e.panel(b).pair, w.pair.stride_bytes, e.first + b * B, e.count(b));
     flush();
     if (last(&e.block[b].arrived, e.workers)) asc_atomic_add(&e.state->pairs, 1u);
-    timer.end(timing::kGetPair, e.slot, b, e.count(b));
+    timer.end(timing::kGetPair, e.slot, b | (cast_open ? timing::kCastOpen : 0), e.count(b));
 }
 
 // Only grouped dW uses these persistent credits. Its GM sources and remote
@@ -224,6 +225,20 @@ struct Returns {
     __aicore__ bool can_open_home() const
     {
         return !(inputs.bits | jobs[kDp].bits | jobs[kDx].bits);
+    }
+
+    // Only packed weights alias the home. Each cast is published after the
+    // last C5 reader retires. Replica dX and dP keep their private panels
+    // and their own pending jobs until the normal send/ack paths finish.
+    __aicore__ bool casts_ready(const KernelArgs& a, const Expert& e) const
+    {
+        if (!initialized || !dw_shift || inputs.bits || !e.replica || !help_dx(a, e) ||
+            e.blocks > 32 || e.rows % B || can_open_home()) return false;
+        for (uint32_t b = e.blocks; b > 0; --b) {
+            if (load(&e.block[b-1].dx) != kDxShards || !load(&e.block[b-1].dp)) return false;
+        }
+        asc_sync_data_barrier(DSB_DDR);
+        return true;
     }
 
     __aicore__ bool complete(const KernelArgs& a, const Workspace& w, const Expert& e)
@@ -396,6 +411,21 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                 if (progress) break;
             }
             burst = progress ? burst + 1 : 0;
+            const uint32_t waiting = all(count) & ~opened;
+            if (!progress && waiting) {
+                const uint32_t i = __builtin_ctz(waiting);
+                if (queue[i].dw_shift && !queue[i].inputs.bits) {
+                    Expert replica(a, w, local + first + i);
+                    if (queue[i].casts_ready(a, replica)) {
+                        Expert home(a, w, first + i);
+                        if (home.blocks) pipe.drain();
+                        for (uint32_t b = 0; b < home.blocks; ++b) dispatch(a, w, home, b, timer, true);
+                        opened |= 1u << i;
+                        pending |= 1u << (count + i);
+                        progress = true;
+                    }
+                }
+            }
             for (uint32_t i = 0; !progress && i < 2 * count; ++i) {
                 if ((done & (1u << i)) || (i >= count && !(opened & (1u << (i - count))))) continue;
                 Expert e(a, w, first + (i < count ? local + i : i - count));

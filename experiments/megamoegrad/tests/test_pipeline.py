@@ -159,7 +159,8 @@ std::vector<unsigned> weights;
 void send_weight(const KernelArgs&, const Workspace&, unsigned j, unsigned part, CommTimer&) {
     weights.push_back(2 * j + part);
 }
-void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned b, CommTimer& timer) {
+void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned b, CommTimer& timer, bool early=false) {
+    assert(!early); // The communication fixtures below use one-block replicas.
     assert(!pipe_live);
     assert(b == 0 && !e.block[b].arrived);
     if (!e.replica) {
@@ -395,6 +396,28 @@ void check_dx_lanes(unsigned rows, unsigned workers, bool saved, bool replica, u
     Expert e(a,w,replica);
     bool enabled = saved && ranks > 1 && workers >= 8 && workers <= 32 && rows >= 2*B;
     assert(help_dx(a,e) == enabled);
+    if (enabled && replica && rows % B == 0 && e.blocks <= 32) {
+        Returns probe{};
+        probe.initialized = true;
+        probe.dw_shift = 2;
+        probe.jobs[kDx].init(e.blocks);
+        probe.jobs[kDp].init(e.blocks);
+        for (unsigned b = 0; b < e.blocks; ++b) {
+            e.block[b].dx = kDxShards;
+            e.block[b].dp = 1;
+        }
+        assert(probe.casts_ready(a,e) && !probe.can_open_home() && !probe.complete(a,w,e));
+        for (unsigned b = 0; b < e.blocks; ++b) {
+            e.block[b].dx--;
+            assert(!probe.casts_ready(a,e));
+            e.block[b].dx++;
+            e.block[b].dp = 0;
+            assert(!probe.casts_ready(a,e));
+            e.block[b].dp = 1;
+        }
+        probe.inputs.init(1);
+        assert(!probe.casts_ready(a,e));
+    }
     unsigned seed = 17;
     for (unsigned trial = 0; trial < 12; ++trial) {
         std::fill(controls.begin(), controls.end(), 0u);
