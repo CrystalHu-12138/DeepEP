@@ -272,6 +272,53 @@ void check_dy(unsigned hidden, unsigned shards, unsigned padding = 0) {
     }
 }
 
+void check_bf16_tokens(unsigned hidden, unsigned shards, bool sweep = false) {
+    std::mt19937 rng(hidden + shards);
+    std::vector<uint16_t> src(256 * hidden);
+    const uint16_t ties[] = {0x43e0, 0x3f88, 0x3f98, 0x3a80, 0x3b40, 0x0000, 0x0080, 0x3c70};
+    for (unsigned r = 0; r < 256; ++r) {
+        for (unsigned c = 0; c < hidden; ++c) {
+            unsigned sign = (r & 1) << 15;
+            unsigned code = (r / 32) * hidden + c;
+            auto& x = src[r * hidden + c];
+            if (sweep) {
+                // Every finite BF16 magnitude occurs as a group peak of both signs.
+                unsigned peak = std::min(code, 0x7f80u);
+                x = sign | ((r % 32 < 2) ? peak : rng() % (peak + 1));
+            } else if (c % 32 == 0) {
+                x = sign;
+            } else if (c % 32 == 1) {
+                x = sign | ties[(r / 2) % 8];
+            } else {
+                x = round_bf16(int(rng()) * 0x1p-28f);
+            }
+        }
+    }
+    std::vector<uint8_t> expected(hidden * 264), out(expected.size() + 64, 0xa5);
+    for (unsigned s = 0; s < shards; ++s)
+        for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x)
+            vf_pack<true>(reinterpret_cast<uint8_t*>(src.data()), nullptr, expected.data(),
+                          Format::kBfloat16, hidden, 256, 0, 128, s, shards);
+
+    for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull})
+        for (unsigned i = 0; i < 8; ++i) if (i != 4) e->notify(i);
+    memset(ub, 0x5a, sizeof(ub));
+    for (unsigned s = shards; s--;) {
+        deep_ep::mega_moe_grad::simd::pack_bf16_tokens(src.data(), out.data() + 32, hidden, s, shards);
+        for (auto e : {kUbEmpty, kInputFull, kOutputFull})
+            for (unsigned i = 0; i < 8; ++i) assert(e.set[i] == (i != 4));
+        for (unsigned i = 0; i < sizeof(ub); ++i)
+            if (i < 16384 || i >= 16384 + 128 * 388) assert(ub[i] == 0x5a);
+        for (unsigned i = 0; i < expected.size(); ++i) {
+            unsigned tile = i / (128 * 132), owner = (tile / 2 + (tile % 2) * (hidden / 128)) % shards;
+            assert(out[32 + i] == (owner >= s ? expected[i] : 0xa5));
+        }
+    }
+    for (unsigned i = 0; i < 32; ++i) assert(out[i] == 0xa5 && out[32 + expected.size() + i] == 0xa5);
+    for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull})
+        for (unsigned i = 0; i < 8; ++i) if (i != 4) e->wait(i);
+}
+
 template<unsigned Tile>
 void check_tokens(unsigned hidden, unsigned rows, unsigned shards) {
     unsigned width = hidden + hidden / 32;
@@ -309,6 +356,10 @@ void check_tokens(unsigned hidden, unsigned rows, unsigned shards) {
 }
 
 int main() {
+    check_bf16_tokens(256, 8);
+    check_bf16_tokens(768, 3);
+    check_bf16_tokens(3584, 8);
+    check_bf16_tokens(4096, 1, true);
     check_dy(256, 8);
     check_dy(768, 3, 64);
     check_dy(3584, 8);
@@ -354,10 +405,12 @@ class MxPackTest(unittest.TestCase):
             "reinterpret_cast<__ubuf__ uint8_t*>(16384 + slot * bytes)", "ub + 16384 + slot * bytes"
         )
         mock_simd = (ROOT / "tests/mx_weight_mock.hpp").read_text()
-        for header in ("mx_panel.hpp", "mx_dy.hpp"):
+        for header in ("mx_panel.hpp", "mx_dy.hpp", "mx_bf16.hpp"):
             panel = (ROOT / "csrc/simd" / header).read_text()
-            mx += panel[panel.index("namespace deep_ep") :].replace(
-                "reinterpret_cast<__ubuf__ uint8_t*>(base + slot * bytes)", "ub + base + slot * bytes"
+            mx += (
+                panel[panel.index("namespace deep_ep") :]
+                .replace("reinterpret_cast<__ubuf__ uint8_t*>(base + slot * bytes)", "ub + base + slot * bytes")
+                .replace("reinterpret_cast<__ubuf__ uint8_t*>(base)", "ub + base")
             )
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "pack"

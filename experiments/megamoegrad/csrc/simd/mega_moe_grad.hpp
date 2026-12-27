@@ -3,6 +3,7 @@
 #include <ascend/sync.hpp>
 #include <scheduler/mega_moe_grad.hpp>
 #include <simd/activation.hpp>
+#include <simd/mx_bf16.hpp>
 #include <simd/mx_dy.hpp>
 #include <simd/mx_panel.hpp>
 #include <simd/mx_tokens.hpp>
@@ -607,12 +608,15 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
     }
     if (e.dw1) {
         timer.begin();
-        if (e.shared)
-            pack<true>(a.x + uint64_t(b) * B * e.h * 2, p.xs, Format::kBfloat16, e.h, n, 128, idx, kPackShards);
+        const uint64_t x = a.x + uint64_t(b) * B * e.h * 2;
+        if (e.shared && full)
+            simd::pack_bf16_tokens(get_ptr<uint16_t>(x), get_ptr<uint8_t>(p.xs), e.h, idx, kPackShards);
+        else if (e.shared)
+            pack<true>(x, p.xs, Format::kBfloat16, e.h, n, 128, idx, kPackShards);
         else
             simd::pack_mx_tokens<128>(get_ptr<uint8_t>(pair), get_ptr<uint8_t>(p.xs), e.h, n, pitch, idx, kPackShards);
         flush();
-        timer.end(timing::kPackXTokens, e.trace_slot(), e.shared ? b : b | timing::kPanelSimd, idx);
+        timer.end(timing::kPackXTokens, e.trace_slot(), !e.shared || full ? b | timing::kPanelSimd : b, idx);
     }
     if (last(&e.block[b].packed, kPackShards)) asc_atomic_add(&e.state->input, 1u);
 }

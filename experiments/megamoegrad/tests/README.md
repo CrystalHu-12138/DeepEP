@@ -24,6 +24,16 @@ CPU 测试用自动求导核对激活截断、边界点和零概率下的 dP，�
 
 ## 单卡
 
+在 `experiments/megamoegrad` 目录运行以下命令可逐字节核对共享专家 `PackXTokens`。八个 AIV1 分片分别执行原 SIMT 和 BF16 SIMD，检查随机值、舍入中点、正负零、所有有限 BF16 峰值及大范围指数。每组应输出 `MX=0 SF=0`。探针仅用于精度校验，CPU 对照在 `tests/test_mx_pack.py`。
+
+```sh
+source /usr/local/Ascend/cann/set_env.sh
+bisheng -DMEGAMOEGRAD_L1_SLOTS=4 -x asc --npu-arch=dav-3510 -std=c++17 -O3 -fPIC -shared \
+    -Icsrc -I"$ASCEND_HOME_PATH/include" tests/bf16_tokens_probe.asc \
+    -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime -o /tmp/bf16_tokens_probe.so
+python tests/check_bf16_tokens.py /tmp/bf16_tokens_probe.so --device 0
+```
+
 在 `experiments/megamoegrad` 目录可单独验证前向 Activation。精度探针在同一 AIV1 依次执行 SIMT、SIMD，两次都做相同的 U 量化。输出 `FP32`、`MX`、`SF` 分别为 U 的 FP32 位模式、MXFP8 数据和指数的差异数量。探针会读回结果，仅用于精度验证。整核路径与尾块覆盖见 `test_backward.py::test_saved_activation_timer`。
 
 ```sh

@@ -300,6 +300,8 @@ def _details(e):
             args.update(implementation="SIMD" if e.panel_simd else "SIMT")
         if not e.issue or e.stage in ("PackXTokens", "PackDyTokens"):
             args.update(tile_lines=128 if e.stage == "PackXTokens" else 256)
+        if e.stage == "PackXTokens":
+            args.update(input_format="BF16" if e.slot == -1 else "MXFP8")
     elif e.stage in ("SendW1", "SendW2"):
         args.update(target_rank=e.x, replica=e.y)
     elif e.stage in TRANSFERS:

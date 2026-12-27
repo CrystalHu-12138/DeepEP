@@ -70,6 +70,8 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out, timer
 
 路由专家在 AIV0 打包输入，共享专家在 AIV1 打包输入。`PackDy` 按 128 行 × 128 列重排已量化的 256 行满块，尾块用 SIMT 补齐。`PackDy`、重算时的 `PackX` 和所需的 `PackDyTokens`、`PackXTokens` 分别计到写回完成，坐标为行块号和分片号。解析器保留旧版 `ISSUE` 记录的下发语义。
 
+共享专家的 `PackXTokens` 从原始 BF16 X 沿 token 轴每 32 行量化一次。满块用单槽 SIMD，每次搬入 128 行 × 128 列，尾块沿用 SIMT 补零。路由专家沿用 A12 的 MXFP8 输入。时间线详情的 `input_format` 区分两种输入，`implementation` 标识实际执行路径。
+
 TopK 为 8 且 H 为 64 的倍数时，`AIV_COMBINE` 计时到两个 SIMD 槽全部写回完成。GatherDp 在进入 Combine 前完成，dW 在 Combine 写回后复用 UB。其他配置的 `AIV_COMBINE_ISSUE` 记录 SIMT 下发区间。
 
 `ISSUE` 记录标量侧下发区间。Cube 从输入就绪屏障后计到 GEMM 调用返回，后续 `retire` 的写回同步和发布不计入该区间。已有完成点的 Vector 和通信任务计至原有完成点。AIV0 的 `AIV_METADATA` 覆盖整个元数据构建，包含内部等待。AIC 的 `AIC_END_SYNC` 对应计算结束后的 `SyncReturns`，多卡回收阶段另记 `AIC_RETIRE_SYNC`。

@@ -95,6 +95,23 @@ class TimerTest(unittest.TestCase):
             self.assertEqual([r["implementation"] for r in rows], ["SIMD", "SIMT", "SIMD", "SIMD"] + ["SIMT", "SIMT", "SIMD", "SIMT"])
             self.assertTrue(all((r["x"], r["y"], r["category"]) == ("3", "7", "completion") for r in rows))
 
+    def test_shared_x_tokens(self):
+        raw = np.zeros((3, 4, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 2
+        for b in range(2):
+            coords = (7 << 32) | b | (0 if b else timer.PANEL_SIMD)
+            raw[2, 2 + b] = 100 + 200 * b, 250 + 200 * b, 0x100 - (1 << 32), coords
+        events = [e for e in timer.decode(raw) if e.stage == "PackXTokens"]
+        self.assertEqual([timer._details(e)["implementation"] for e in events], ["SIMD", "SIMT"])
+        for b, e in enumerate(events):
+            self.assertEqual((e.lane, e.slot, e.x, e.y, e.issue), ("AIV1", -1, b, 7, False))
+            self.assertEqual(timer._family(e), ("AIV_SHARED_GMM1_PROLOGUE_X_TOKENS", "completion"))
+            self.assertEqual(timer._details(e)["input_format"], "BF16")
+            self.assertEqual(timer._details(e._replace(slot=1))["input_format"], "MXFP8")
+
     def test_routed_pack_and_cast_shards(self):
         for lane in ("AIV0", "AIV1"):
             for stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):

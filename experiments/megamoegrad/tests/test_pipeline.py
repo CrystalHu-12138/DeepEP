@@ -38,19 +38,25 @@ using namespace deep_ep::mega_moe_grad::pipeline;
 // Keep each pack busy until the real pipeline flush retires it.
 enum class Format { kPair, kBfloat16 };
 bool simd_path;
+uint64_t original_x;
 template<bool Dw, class... T> void pack(T...) { busy = true; simd_path = false; }
 namespace simd {
+    void pack_bf16_tokens(uint16_t* x, uint8_t*, unsigned, unsigned, unsigned) {
+        assert(uint64_t(x) == original_x);
+        busy = simd_path = true;
+    }
     template<class... T> void pack_mx_dy(T...) { busy = simd_path = true; }
     template<unsigned Tile, bool Single = false, class... T> void pack_mx_tokens(T...) { busy = simd_path = true; }
 }
 struct PackTimer {
+    bool full;
     std::vector<unsigned> stages;
     void begin() { assert(!busy); }
     void end(unsigned stage, int slot, unsigned x, unsigned y) {
         assert(!busy && bool(x & timing::kPanelSimd) == simd_path);
         assert((x & ~timing::kPanelSimd) <= 1 && y < kPackShards);
         if (stage == timing::kPackDyTokens || stage == timing::kPackXTokens)
-            assert(simd_path == (slot != -1 || stage == timing::kPackDyTokens));
+            assert(simd_path == (slot != -1 || stage == timing::kPackDyTokens || full));
         stages.push_back(stage);
     }
 };
@@ -90,7 +96,8 @@ void check(unsigned h, unsigned i, unsigned local, unsigned rows, unsigned worke
         if (input.dw1) stages.push_back(timing::kPackXTokens);
         for (unsigned b = 0; b < std::min(blocks, 2u); ++b) {
             for (unsigned s = 0; s < kPackShards; ++s) {
-                PackTimer timer;
+                original_x = a.x + uint64_t(b) * B * h * 2;
+                PackTimer timer{e.count(b) == B};
                 pack_input(a, w, input, b, s, timer);
                 assert(timer.stages == stages && !busy);
                 assert(e.block[b].packed == s + 1 && e.state->input == (s + 1 == kPackShards));
@@ -192,6 +199,7 @@ int main() {
         check(768, 512, 9, 8193, workers, false, false);
         check(256, 768, 3, 16385, workers, false, true);
         check(512, 256, 5, 257, workers, true, false);
+        check(512, 256, 5, 257, workers, true, true);
     }
 }
 """

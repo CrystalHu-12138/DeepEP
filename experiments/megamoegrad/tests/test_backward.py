@@ -292,9 +292,11 @@ def test_saved_activation_timer(clamp):
             assert sorted((e.x, e.y) for e in work) == [(r, j) for r in range(2) for j in range(2)]
             assert all(not e.issue and e.panel_simd == (stage == "Activation" and e.x == 0) for e in work)
             assert all(e.saved_full == (stage == "ActivationGrad" and not clamp and e.x == 0) for e in work)
-        tokens = [e for e in events if e.stage == "PackDyTokens" and e.slot == slot]
-        assert sorted((e.x, e.y) for e in tokens) == [(b, s) for b in range(2) for s in range(8)]
-        assert all(not e.issue and e.panel_simd and e.lane == ("AIV1" if slot == -1 else "AIV0") for e in tokens)
+        for stage in ("PackDyTokens", "PackXTokens"):
+            tokens = [e for e in events if e.stage == stage and e.slot == slot]
+            assert sorted((e.x, e.y) for e in tokens) == [(b, s) for b in range(2) for s in range(8)]
+            assert all(not e.issue and e.lane == ("AIV1" if slot == -1 else "AIV0") for e in tokens)
+            assert all(e.panel_simd == (slot != -1 or stage == "PackDyTokens" or e.x == 0) for e in tokens)
 
 
 @pytest.mark.parametrize("topk", [2, 8])
