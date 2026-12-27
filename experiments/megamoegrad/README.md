@@ -62,9 +62,11 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out, timer
 
 每组按 AIC、AIV0、AIV1 顺序记录。每个任务保存起止 cycle、任务 ID、专家槽和两个坐标。专家槽 −1 为共享专家，−2 为全局任务。协议 `0x4d470002` 用任务 ID 的第 31 位标记 `ISSUE`。离线工具兼容旧协议 `0x4d470001`，保留旧记录的计时边界。
 
-保存 BF16 Gate/Up 的 256 行满块使用 SIMD 计算前向 `Activation`，包含共享专家和路由专家、有截断和无截断的情况。每次处理 16 行 × 256 列，FP32 结果写回完成后才开始 `PackUTokens`。反向 `ActivationGrad` 在满块、保存 BF16 且无截断时使用 `SIMT_saved_full`，保持每个线程的八项 dP 累加顺序。其余情况使用通用 `SIMT`。
+保存 BF16 Gate/Up 的 256 行满块使用 SIMD 计算 `Activation` 和 `ActivationGrad`，包含共享专家和路由专家、有截断和无截断的情况。前向每次处理 16 行 × 256 列，反向每次处理 8 行 × 256 列。尾块和重算使用通用 `SIMT`。
 
-两个激活阶段都计到写回完成。原始 x 的第 30 位表示前向 SIMD，第 31 位表示展开的 SIMT，两者互斥。解析器保留旧版前向 `SIMT_saved_full` 事件，导出 x 为行块号，y 为条带号。
+反向在 UB 的 [16, 89) KiB 区间存放 1 KiB 概率、两组各 4 KiB 的累加值和两个各 32 KiB 的输入输出槽。每个 lane 按原有列顺序执行 8 次 FP32 融合乘加。路由专家每 32 行写回一组累加值，暂存在当前条带的 Gate MX 输出区，共 32 KiB。待 MTE3 写回后，SIMT 从 GM 读取并执行原有 warp 归约。归约完成后 `PackZ` 覆盖该区域，所有条带就绪后 Cube 才读取 Z。共享专家跳过 dP 及暂存步骤。
+
+两个激活阶段都计到写回完成。原始 x 的第 30 位表示 SIMD，第 31 位表示旧版展开 SIMT，两者互斥。`ActivationGrad` 第 29 位标记 8 行 SIMD，解析后 x 为行块号，y 为条带号。路由专家的 `GradDot` 单独记录每个条带的 warp 归约，`ReduceDp` 记录跨条带求和。与旧版 4 行 SIMD 或展开 SIMT 对比时，需合计同一条带的 `ActivationGrad` 和 `GradDot`，旧版本已在 `ActivationGrad` 中计入归约。
 
 完整 256 行块使用 SIMD 双缓冲，`PackUTokens`、`PackZTokens` 每次处理 128 行 × 64 列，横向 `PackZ` 每次处理 64 行 × 128 列。三者都计到写回完成。尾块走 SIMT 补零，`PackUTokens` 计到写回完成，两个 Z 量化任务记录下发区间。原始 x 的第 31 位标记 SIMD，离线解析后 x 仍为行块号。时间线和逐核 CSV 的 `implementation` 标记实际路径。
 

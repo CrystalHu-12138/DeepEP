@@ -239,9 +239,11 @@ class TimerTest(unittest.TestCase):
         raw[2, 0, 1] = 4
         for i, flag in enumerate((1 << 30, 0, 1 << 31)):
             raw[2, 2 + i] = 100 + 100 * i, 180 + 100 * i, 0x1000C - (1 << 32), (6 << 32) | flag | 3
-        raw[2, 5] = 500, 600, 0x800, (6 << 32) | 3
+        raw[2, 5] = 500, 600, 0x800, (6 << 32) | timer.ACTIVATION_SIMD | 3
         events = [e for e in timer.decode(raw) if e.stage != "Kernel"]
-        self.assertEqual([e.panel_simd for e in events], [True, False, False, False])
+        self.assertEqual([e.panel_simd for e in events], [True, False, False, True])
+        self.assertEqual(timer._details(events[-1])["dp_reduction"], "SIMT")
+        self.assertEqual(timer._details(events[-1]._replace(slot=-1))["dp_reduction"], "none")
         self.assertEqual([e.saved_full for e in events], [False, False, True, False])
         for e in events:
             self.assertEqual((e.x, e.y, e.issue, timer._track(e)), (3, 6, False, 3))
@@ -250,10 +252,35 @@ class TimerTest(unittest.TestCase):
             timer.export_trace(raw, tmp)
             with (Path(tmp) / "rank0000_step01.csv").open() as stream:
                 rows = [r for r in csv.DictReader(stream) if r["stage"] != "Kernel"]
-            self.assertEqual([r["implementation"] for r in rows], ["SIMD", "SIMT", "SIMT_saved_full", "SIMT"])
+            self.assertEqual([r["implementation"] for r in rows], ["SIMD", "SIMT", "SIMT_saved_full", "SIMD"])
             self.assertTrue(all(r["x"] == "3" and r["y"] == "6" for r in rows))
-        raw[2, 2, 3] |= timer.SAVED_FULL
-        with self.assertRaisesRegex(ValueError, "conflicting activation flags"):
+        for index in (2, 5):
+            invalid = raw.copy()
+            invalid[2, index, 3] |= timer.SAVED_FULL
+            with self.assertRaisesRegex(ValueError, "conflicting activation flags"):
+                timer.decode(invalid)
+
+    def test_grad_dot(self):
+        raw = np.zeros((3, 6, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 4
+        coord = (5 << 32) | 3
+        simd = coord | timer.ACTIVATION_SIMD
+        raw[2, 2] = 110, 210, 0x800, simd
+        raw[2, 3] = 220, 310, 0x800 - (1 << 32), simd | timer.GRAD8
+        raw[2, 4] = 320, 410, 0x800, simd | timer.GRAD8
+        raw[2, 5] = 420, 490, 0x1001C, coord
+        old, shared, grad, dot = [e for e in timer.decode(raw) if e.stage != "Kernel"]
+        self.assertEqual([timer._details(e)["tile_lines"] for e in (old, shared, grad)], [4, 8, 8])
+        self.assertEqual([timer._details(e)["dp_reduction"] for e in (old, shared, grad)], ["SIMT", "none", "GradDot"])
+        self.assertEqual(timer._details(dot)["lanes"], 32)
+        self.assertEqual(timer._family(dot), ("AIV_SWIGLU_GRAD_DOT", "completion"))
+        for e in (old, shared, grad, dot):
+            self.assertEqual((e.x, e.y, e.issue, timer._track(e)), (3, 5, False, 3))
+        raw[2, 4, 3] = coord | timer.GRAD8
+        with self.assertRaisesRegex(ValueError, "missing SIMD flag"):
             timer.decode(raw)
 
     def test_rotating_stripes(self):
@@ -460,11 +487,13 @@ class TimerTest(unittest.TestCase):
         entries = re.findall(r"k(\w+) = (0x[\da-fA-F]+)", stages)
         self.assertEqual(len(entries), len(timer.NAMES))
         self.assertEqual({int(value, 16): name for name, value in entries}, timer.NAMES)
+        self.assertIn("kSavedFull = 1u << 31", header)  # Legacy traces and the SIMT probe.
+        self.assertIn("kActivationSimd = 1u << 30", header)
         self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
-            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd", "SavedFull", "ActivationSimd"},
+            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8"},
         )
 
     def test_device_writer(self):

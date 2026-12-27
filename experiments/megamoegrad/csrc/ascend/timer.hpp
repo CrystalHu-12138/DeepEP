@@ -54,14 +54,16 @@ enum Stage : uint32_t {
     kSyncRetire = 0x10019,
     kInitMetadata = 0x1001a,
     kMetadata = 0x1001b,
+    kGradDot = 0x1001c,
 };
 
 constexpr uint64_t kProtocol = 0x4d470002;
 constexpr uint32_t kIssue = 1u << 31;
 // Input and U/Z packs store the block index in x. MakePair stores its worker. Bit 31 flags SIMD.
 constexpr uint32_t kPanelSimd = 1u << 31;
-// Activation uses bit 30 for SIMD. Bit 31 identifies the unrolled saved BF16 SIMT path.
+// Activation and ActivationGrad use bit 30 for SIMD. Bit 31 identifies legacy unrolled SIMT.
 constexpr uint32_t kActivationSimd = 1u << 30;
+constexpr uint32_t kGrad8 = 1u << 29;  // Eight-row SIMD with a separate routed GradDot.
 constexpr uint32_t kSavedFull = 1u << 31;
 constexpr int32_t kGlobal = -2, kSharedSlot = -1;
 

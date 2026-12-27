@@ -110,9 +110,133 @@ vector_float asc_div(vector_float a, vector_float b, vector_bool) {
 vector_float asc_mul(vector_float a, vector_float b, vector_bool) {
     return map_lanes<vector_float>([&](unsigned i) { return a[i] * b[i]; });
 }
-void asc_storealign(float* p, vector_float x, vector_bool) { memcpy(p, x.data(), 256); }
+void asc_storealign(float* p, vector_float x, vector_bool mask) {
+    for (unsigned i = 0; i < 64; ++i) if (mask[i]) p[i] = x[i];
+}
 void asc_copy_gm2ub(float* dst, float* src, unsigned n) { memcpy(dst, src, n); }
 void asc_copy_ub2gm(float* dst, float* src, unsigned n) { memcpy(dst, src, n); }
+"""
+
+GRAD_MOCK = r"""
+constexpr int PAT_VL32 = 32;
+vector_float asc_loadalign(float* p) {
+    vector_float v;
+    memcpy(v.data(), p, 256);
+    return v;
+}
+vector_float asc_gather(vector_float x, vector_uint32_t k) {
+    return map_lanes<vector_float>([&](unsigned i) { return x.at(k[i]); });
+}
+vector_float asc_abs(vector_float x, vector_bool) {
+    return map_lanes<vector_float>([&](unsigned i) { return fabsf(x[i]); });
+}
+vector_float asc_fma(vector_float x, vector_float y, vector_float z, vector_bool m) {
+    return map_lanes<vector_float>([&](unsigned i) { return m[i] ? std::fma(x[i], y[i], z[i]) : 0.f; });
+}
+namespace cce { using dim3 = unsigned; }
+bool drained, visible;
+float* staging;
+struct Copy { float *dst, *src; unsigned bytes; };
+std::vector<Copy> pending[2];
+unsigned current, z_writes, lane_writes;
+// Only read the UB source when the matching MTE3 credit is consumed.
+void wait_slot(unsigned event) {
+    assert(event == 4 || event == 5);
+    kUbEmpty.wait(event);
+    current = event - 4;
+    auto& q = pending[current];
+    for (auto t : q) memcpy(t.dst, t.src, t.bytes);
+    q.clear();
+}
+void queue_copy(float* dst, float* src, unsigned n) {
+    if (n == 4096) {
+        assert(dst == staging + lane_writes * 1024 && current == 1);
+        ++lane_writes;
+    } else {
+        assert(n == 8192);
+        ++z_writes;
+    }
+    pending[current].push_back({dst, src, n});
+}
+constexpr int DSB_DDR = 1;
+void asc_sync() {
+    assert(pending[0].empty() && pending[1].empty());
+    for (auto e : {kUbEmpty, kInputFull, kOutputFull})
+        for (unsigned i = 4; i < 8; ++i) assert(!e.set[i]);
+    drained = true;
+}
+void asc_sync_data_barrier(int kind) {
+    assert(drained && kind == DSB_DDR);
+    visible = true;
+}
+template<auto F>
+void asc_vf_call(unsigned threads, float* sums, float* partial) {
+    assert(visible && sums == staging && threads == B);
+    for (unsigned tid = B; tid--;) {
+        threadIdx.x = tid;
+        row = tid / 32;
+        F(sums, partial);
+    }
+}
+"""
+
+CHECK_GRAD = r"""
+void check_grad(unsigned width, unsigned j, float limit, bool shared) {
+    std::mt19937 rng(125 + width + j);
+    std::vector<uint16_t> gate(B * 2 * width);
+    std::vector<float> du(B * width), prob(B), expected(2 * B * B), actual(2 * B * B + 2, -43.f);
+    std::vector<float> ref_dp(width + 2, -17.f), out_dp(width + 2, -17.f);
+    for (auto& d : du) d = int(rng()) * 0x1p-30f;
+    for (auto& g : gate) g = simd::round_bf16(int(rng()) * 0x1p-28f);
+    for (unsigned r = 0; r < B; ++r) {
+        prob[r] = r % 17 ? int(rng()) * 0x1p-31f : 0.f;
+        auto g = gate.data() + r * 2 * width + j * B;
+        for (unsigned c = 0; c < 4; ++c) {
+            g[c] = g[c + width] = (c & 1 ? 0x8000 : 0) | (c & 2 ? 0x3f80 : 0);
+        }
+    }
+    auto p = shared ? nullptr : prob.data();
+    auto vf = std::isinf(limit) ? vf_stripe<true, true> : vf_stripe<true>;
+    for (unsigned tid = B; tid--;) {
+        threadIdx.x = tid;
+        row = tid / 32;
+        vf(gate.data(), nullptr, p, du.data(), ref_dp.data() + 1, expected.data(), B, width, j, limit);
+    }
+    float reference[B][32];
+    memcpy(reference, lanes, sizeof(lanes));
+    memset(lanes, 0xa5, sizeof(lanes));
+    memset(ub, 0x55, sizeof(ub));
+    constexpr unsigned tile = B * 264 / sizeof(float);
+    std::vector<float> zh(2 * (width / B) * tile + 2, -19.f);
+    staging = zh.data() + 1 + j * tile;
+    drained = visible = false;
+    z_writes = lane_writes = 0;
+    simd::activation_grad(gate.data(), p, du.data(), actual.data() + 1, staging, width, j, limit);
+    asc_sync();
+    assert(z_writes == 64 && lane_writes == (shared ? 0u : 8u));
+    asc_sync_data_barrier(DSB_DDR);
+    if (!shared) simd::grad_dot(staging, out_dp.data() + 1, j);
+    if (!shared) assert(!memcmp(reference, staging, sizeof(reference)));
+    for (unsigned i = 0; i < zh.size(); ++i)
+        if (shared || i <= j * tile || i > j * tile + B * 32) assert(zh[i] == -19.f);
+    assert(!memcmp(expected.data(), actual.data() + 1, expected.size() * sizeof(float)));
+    assert(actual.front() == -43.f && actual.back() == -43.f);
+    if (!shared) assert(!memcmp(reference, lanes, sizeof(lanes)));
+    assert(!memcmp(ref_dp.data(), out_dp.data(), out_dp.size() * sizeof(float)));
+    for (unsigned i = 0; i < sizeof(ub); ++i)
+        if (i < (shared ? 25 : 16) * 1024 || i >= 89 * 1024) assert(ub[i] == 0x55);
+    for (auto e : {kUbEmpty, kInputFull, kOutputFull})
+        for (unsigned i = 0; i < 8; ++i) assert(e.set[i] == (i < 4));
+}
+int main() {
+    for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull})
+        for (unsigned i = 0; i < 4; ++i) e->notify(i);
+    for (float limit : {INFINITY, 1.f, 2.71828f})
+        for (bool shared : {false, true}) {
+            check_grad(256, 0, limit, shared);
+            for (unsigned j : {0u, 3u, 6u}) check_grad(1792, j, limit, shared);
+        }
+}
 """
 
 CHECK_SIMD = r"""
@@ -160,13 +284,28 @@ class ActivationTest(unittest.TestCase):
     def test_saved_simd_bitwise(self):
         self.run_check(CHECK_SIMD, SIMD)
 
-    def run_check(self, check, mock=""):
+    def test_saved_grad_simd_bitwise(self):
+        self.run_check(CHECK_GRAD, SIMD + GRAD_MOCK, grad=True)
+
+    def run_check(self, check, mock="", grad=False):
         src = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
         helpers = src[src.index("__simt_callee__") : src.index("// Smallest power")]
         stripe = src[src.index("// U1 has no dU") : src.index("void vf_cast_dx")]
         stripe = stripe[: stripe.rindex("__simt_vf__")]
         header = (ROOT / "csrc/simd/activation.hpp").read_text()
         body = header[header.index("__simd_callee__") : header.rindex("}  // namespace")]
+        if grad:
+            # Bisheng -O3 emits FFMA for these two expressions. Contract only
+            # these sites on the CPU, independently of the host compiler/ISA.
+            for expr, fma in (
+                ("sum += d * (silu * b)", "sum = std::fma(d, silu * b, sum)"),
+                ("1.0f + a * (1.0f - sig)", "std::fma(a, 1.0f - sig, 1.0f)"),
+            ):
+                self.assertEqual(stripe.count(expr), 1)
+                stripe = stripe.replace(expr, fma)
+            header = (ROOT / "csrc/simd/activation_grad.hpp").read_text()
+            grad_body = header[header.index("template <bool Shared, uint16_t Rows>") : header.rindex("}  // namespace")]
+            body += grad_body.replace("asc_copy_ub2gm(", "queue_copy(").replace("kUbEmpty.wait(", "wait_slot(")
         body = body.replace("*>(base)", "*>(ub + base)").replace(
             "*>(slots + slot * bytes)", "*>(ub + slots + slot * bytes)"
         )
