@@ -65,6 +65,8 @@ constexpr uint32_t kPanelSimd = 1u << 31;
 constexpr uint32_t kActivationSimd = 1u << 30;
 constexpr uint32_t kGrad8 = 1u << 29;  // Eight-row SIMD with a separate routed GradDot.
 constexpr uint32_t kSavedFull = 1u << 31;
+// PackW1/2 x values 0 and 1 retain SIMT and MXFP8 SIMD semantics.
+constexpr uint32_t kBf16Weight = 2;
 constexpr int32_t kGlobal = -2, kSharedSlot = -1;
 
 // Each lane owns a header and a bounded append-only array. No atomics,

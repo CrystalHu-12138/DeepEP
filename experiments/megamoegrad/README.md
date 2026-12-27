@@ -74,6 +74,12 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out, timer
 
 路由专家在 AIV0 打包输入，共享专家在 AIV1 打包输入。`PackDy` 按 128 行 × 128 列重排已量化的 256 行满块，尾块用 SIMT 补齐。`PackDy`、重算时的 `PackX` 和所需的 `PackDyTokens`、`PackXTokens` 分别计到写回完成，坐标为行块号和分片号。解析器保留旧版 `ISSUE` 记录的下发语义。
 
+共享专家的 `PackXTokens` 从原始 BF16 X 沿 token 轴每 32 行量化一次。满块用单槽 SIMD，每次搬入 128 行 × 128 列，尾块沿用 SIMT 补零。路由专家沿用 A12 的 MXFP8 输入。时间线详情的 `input_format` 区分两种输入，`implementation` 标识实际执行路径。
+
+共享专家的 `PackW1` 和 `PackW2` 将每个 256 × 128 的 BF16 权重块分为四个 64 行分片。AIV1 在 UB 的 [16, 64.5) KiB 区间交替使用两个槽，按行每 32 列计算指数，用 FP32 缩放并按 RNE 转为 E4M3，直接写回 NZ 数据和配对指数。时间线的 `SIMD_BF16` 事件覆盖两个槽的写回。非完整块或分片数少于核组数时沿用 SIMT。
+
+32 个核组下，`MakePair` 由 64 个 AIV 分工。SIMD 分支在元数据阶段收回事件 2、3，并在 `asc_sync()` 完成后记录结束时间。组间同步后 AIV1 可复用这两个事件和 UB 打包共享权重。共享 X 使用事件 4，八行反向使用事件 4、5。每个阶段都先收回本阶段的事件并完成写回，再由同一 AIV1 复用 UB。
+
 TopK 为 8 且 H 为 64 的倍数时，`AIV_COMBINE` 计时到两个 SIMD 槽全部写回完成。GatherDp 在进入 Combine 前完成，dW 在 Combine 写回后复用 UB。其他配置的 `AIV_COMBINE_ISSUE` 记录 SIMT 下发区间。
 
 `ISSUE` 记录标量侧下发区间。Cube 从输入就绪屏障后计到 GEMM 调用返回，后续 `retire` 的写回同步和发布不计入该区间。已有完成点的 Vector 和通信任务计至原有完成点。AIV0 的 `AIV_METADATA` 覆盖整个元数据构建，包含内部等待。AIC 的 `AIC_END_SYNC` 对应计算结束后的 `SyncReturns`，多卡回收阶段另记 `AIC_RETIRE_SYNC`。
@@ -81,7 +87,7 @@ TopK 为 8 且 H 为 64 的倍数时，`AIV_COMBINE` 计时到两个 SIMD 槽全
 | 范围 | 任务与坐标 |
 | --- | --- |
 | Cube | C3 DownDgrad、C4 DownWgrad、C5 GateUpDgrad、C6 GateUpWgrad 和 Recompute。每个输出 tile 记录 `(m, n)` |
-| Vector | 元数据、MakePair、打包、激活与反向、dP 归约、dX 转换、Combine、权重梯度累加。就绪队列使用 `(行块号, 条带号或分片号)`，归并远端权重梯度时 x 为贡献槽。PackW1、PackW2 和 Combine 的 x 为 1 表示 SIMD，0 表示 SIMT，时间线详情显示 `implementation` |
+| Vector | 元数据、MakePair、打包、激活与反向、dP 归约、dX 转换、Combine、权重梯度累加。就绪队列使用 `(行块号, 条带号或分片号)`，归并远端权重梯度时 x 为贡献槽。PackW1、PackW2 的 x 为 0、1、2 时分别表示 SIMT、MXFP8 SIMD 和 BF16 SIMD。Combine 的 x 为 0、1 时分别表示 SIMT、SIMD。时间线详情显示 `implementation` |
 | 通信 | 每次权重发送记录 `(目标 rank, 副本编号)`，GetPair、PutDp、PutDx、PutDw1、PutDw2 记录 `(块号, 行数)`。Sync 事件包含组内汇合和跨 rank 等待 |
 
 [采集与导出指南](tests/README.md#核内-timer-采集与离线分析)给出连续 30 次采集及离线波动检查方法。

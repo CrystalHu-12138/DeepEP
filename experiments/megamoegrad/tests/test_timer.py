@@ -190,6 +190,23 @@ class TimerTest(unittest.TestCase):
         for e in decoded:
             self.assertEqual((e.lane, timer._track(e), timer._family(e)[1]), ("AIV0", 1, "completion"))
 
+    def test_shared_x_tokens(self):
+        raw = np.zeros((3, 4, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 2
+        for b in range(2):
+            coords = (7 << 32) | b | (0 if b else timer.PANEL_SIMD)
+            raw[2, 2 + b] = 100 + 200 * b, 250 + 200 * b, 0x100 - (1 << 32), coords
+        events = [e for e in timer.decode(raw) if e.stage == "PackXTokens"]
+        self.assertEqual([timer._details(e)["implementation"] for e in events], ["SIMD", "SIMT"])
+        for b, e in enumerate(events):
+            self.assertEqual((e.lane, e.slot, e.x, e.y, e.issue), ("AIV1", -1, b, 7, False))
+            self.assertEqual(timer._family(e), ("AIV_SHARED_GMM1_PROLOGUE_X_TOKENS", "completion"))
+            self.assertEqual(timer._details(e)["input_format"], "BF16")
+            self.assertEqual(timer._details(e._replace(slot=1))["input_format"], "MXFP8")
+
     def test_routed_pack_and_cast_shards(self):
         for lane in ("AIV0", "AIV1"):
             for stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
@@ -489,11 +506,12 @@ class TimerTest(unittest.TestCase):
         self.assertEqual({int(value, 16): name for name, value in entries}, timer.NAMES)
         self.assertIn("kSavedFull = 1u << 31", header)  # Legacy traces and the SIMT probe.
         self.assertIn("kActivationSimd = 1u << 30", header)
+        self.assertIn(f"kBf16Weight = {timer.BF16_WEIGHT};", header)
         self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
-            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8"},
+            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight"},
         )
 
     def test_device_writer(self):
@@ -671,6 +689,29 @@ int main() {
             timer.decode(raw)
         raw[:, 2, 2] &= ~timer.ISSUE
         self.assertFalse(any(e.issue for e in timer.decode(raw)))
+
+    def test_shared_bf16_weight_paths(self):
+        raw = np.zeros((3, 8, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 6
+        for i, code in enumerate((0x2000, 0x20)):
+            for x in range(3):
+                t = 100 + (i * 3 + x) * 100
+                raw[2, 2 + i * 3 + x] = t, t + 80, code - (1 << 32), x
+        packs = [e for e in timer.decode(raw) if e.stage != "Kernel"]
+        for e in packs:
+            self.assertEqual(timer._family(e)[1], "completion")
+            self.assertEqual((e.lane, e.slot, e.y), ("AIV1", -1, 0))
+            if e.x == timer.BF16_WEIGHT:
+                self.assertEqual(timer._details(e)["input_format"], "BF16")
+                self.assertEqual(timer._details(e)["tile_lines"], 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = [r for r in csv.DictReader(stream) if r["stage"] != "Kernel"]
+            self.assertEqual([r["implementation"] for r in rows], ["SIMT", "SIMD", "SIMD_BF16"] * 2)
 
     def test_weight_pack_tracks(self):
         for stage, name in (
