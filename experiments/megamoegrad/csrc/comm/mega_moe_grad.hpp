@@ -14,15 +14,19 @@ enum class Transfer : uint32_t { kWindow, kGetPair, kPutDx };
 // A7 each group owns entire rows and resolves the forward route on device.
 template <Transfer kOp>
 __aicore__ inline void transfer(const KernelArgs& args, const Workspace& workspace, uint64_t src, uint64_t dst,
-                                uint64_t num_bytes, uint32_t row_begin = 0, uint32_t num_rows = 1, uint32_t shift = 0)
+                                uint64_t num_bytes, uint32_t row_begin = 0, uint32_t num_rows = 1, uint32_t shift = 0,
+                                uint32_t* next = nullptr)
 {
     constexpr bool kWindow = kOp == Transfer::kWindow;
     const auto& config = workspace.config;
     const uint32_t core_idx = kWindow ? uint32_t(block_idx) >> shift : block_idx;
     const uint32_t step = kWindow ? (config.num_aic >> shift) * kCopyStageBytes : kCopyStageBytes;
-    uint32_t stage_idx = 0;
-    kUbEmpty.notify(0);
-    kUbEmpty.notify(1);
+    uint32_t stage_idx = next ? *next : 2;
+    if (stage_idx == 2) {
+        kUbEmpty.notify(0);
+        kUbEmpty.notify(1);
+        stage_idx = 0;
+    }
     for (uint32_t row_idx = kWindow ? 0 : core_idx; row_idx < num_rows; row_idx += config.num_aic) {
         uint64_t from = src, to = dst;
         if constexpr (!kWindow) {
@@ -50,8 +54,12 @@ __aicore__ inline void transfer(const KernelArgs& args, const Workspace& workspa
             stage_idx ^= 1;
         }
     }
-    kUbEmpty.wait(0);
-    kUbEmpty.wait(1);
+    if (next) {
+        *next = stage_idx;
+    } else {
+        kUbEmpty.wait(0);
+        kUbEmpty.wait(1);
+    }
 }
 
 // Each peer is the only writer of its generation. A faster rank may
@@ -134,8 +142,23 @@ __aicore__ inline void dispatch(const KernelArgs& a, const Workspace& w, const E
     timer.end(timing::kGetPair, e.slot, b, e.count(b));
 }
 
+// Only grouped dW uses these persistent credits. Its GM sources and remote
+// slots stay live until SyncReturns, independently of home slot admission.
+struct DwPipe {
+    uint32_t next = 2;
+
+    __aicore__ void drain()
+    {
+        if (next == 2) return;
+        kUbEmpty.wait(0);
+        kUbEmpty.wait(1);
+        flush();
+        next = 2;
+    }
+};
+
 __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t part, uint32_t i,
-                            uint32_t owner, uint32_t shift)
+                            uint32_t owner, uint32_t shift, uint32_t* next)
 {
     const auto base = a.local_base();
     if (part == kDp) {
@@ -153,9 +176,9 @@ __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Exper
         uint64_t dst = w.dw.address(a.peers[owner], w.return_slot.load(base, e.slot - e.local));
         const uint64_t bytes = 128ull * (part == kDw2 ? e.h : 2 * e.width) * sizeof(float);
         uint64_t offset = (part == kDw2 ? 2 * w.weight_elements * sizeof(float) : 0) + i * bytes;
-        transfer<Transfer::kWindow>(a, w, addr(e.dw1) + offset, dst + offset, bytes, 0, 1, shift);
+        transfer<Transfer::kWindow>(a, w, addr(e.dw1) + offset, dst + offset, bytes, 0, 1, shift, next);
     }
-    flush();
+    if (!next) flush();
 }
 
 // Sibling lanes compete only for rows core + k * workers. AIV0 retains
@@ -177,7 +200,7 @@ __aicore__ inline bool assist_dx(Window& jobs, const KernelArgs& a, const Worksp
         asc_sync_data_barrier(DSB_DDR);
         timer.begin();
         // dX keeps the physical row owner, independent of dW grouping.
-        send(a, w, e, kDx, b, 0, 0);
+        send(a, w, e, kDx, b, 0, 0, nullptr);
         timer.end(timing::kPutDx, e.slot, b | timing::kDxAssist, e.count(b));
         asc_atomic_or(&e.block[b].dx_sent, 1u << block_idx);
         return true;
@@ -230,9 +253,10 @@ struct Returns {
     }
 
     template <typename Timer>
-    __aicore__ bool issue_input(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer)
+    __aicore__ bool issue_input(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer,
+                                DwPipe* pipe = nullptr)
     {
-        return issue_routed_input(inputs, a, w, e, timer);
+        return issue_routed_input(inputs, a, w, e, timer, pipe);
     }
 
     __aicore__ static bool dw_ready(const Expert& e, uint32_t part, uint32_t i)
@@ -249,23 +273,36 @@ struct Returns {
 
     template <typename Timer>
     __aicore__ void submit(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer, uint32_t part,
-                           uint32_t mask)
+                           uint32_t mask, DwPipe* pipe)
     {
         auto& job = jobs[part];
         const bool weight = part == kDw2 || part == kDw1;
         const uint32_t i = weight ? dw_index(part, mask) : job.index(mask);
+        auto next = weight && dw_shift && pipe ? &pipe->next : nullptr;
+        if (pipe && !next) pipe->drain();
+        const bool continued = next && *next != 2;
         asc_sync_data_barrier(DSB_DDR);
         timer.begin();
-        send(a, w, e, part, i, dw_peer, dw_shift);
+        send(a, w, e, part, i, dw_peer, dw_shift, next);
+        if constexpr (Timer::kEnabled) {
+            // Keep the per-window completion timestamp. Only the timed
+            // entry waits on MTE3 here, without consuming either UB credit.
+            if (next) {
+                constexpr PipeEvent<PIPE_MTE3, PIPE_S> done{0};
+                done.notify();
+                done.wait();
+            }
+        }
         constexpr uint32_t stages[] = {timing::kPutDw2, timing::kPutDp, timing::kPutDx, timing::kPutDw1};
-        const uint32_t route = timing::kDwRoute | (dw_shift ? timing::kDwGroup : 0) | (dw_peer << 8) | 128;
+        const uint32_t route = timing::kDwRoute | (dw_shift ? timing::kDwGroup : 0) |
+                               (continued ? timing::kDwContinue : 0) | (dw_peer << 8) | 128;
         timer.end(stages[part], e.slot, i, weight ? route : e.count(i));
         job.pop(mask);
     }
 
     template <typename Timer>
     __aicore__ bool issue_return(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer,
-                                 uint32_t replicas_ahead, uint32_t& diverted)
+                                 uint32_t replicas_ahead, uint32_t& diverted, DwPipe* pipe = nullptr)
     {
         for (uint32_t part = 0; part < 4; ++part) {
             auto& job = jobs[part];
@@ -284,7 +321,7 @@ struct Returns {
                         Expert other(a, w, e.slot + delta);
                         const uint32_t bits = next->jobs[part].bits;
                         if (dw_ready(other, part, next->dw_index(part, bits))) {
-                            next->submit(a, w, other, timer, part, bits);
+                            next->submit(a, w, other, timer, part, bits, pipe);
                             ++diverted;
                             return true;
                         }
@@ -300,7 +337,7 @@ struct Returns {
                         return true;
                     }
                 }
-                submit(a, w, e, timer, part, mask);
+                submit(a, w, e, timer, part, mask, pipe);
                 return true;
             }
         }
@@ -339,6 +376,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
     for (uint32_t first = 0; first < local; first += kSlotsPerWindow) {
         const uint32_t count = local - first < kSlotsPerWindow ? local - first : kSlotsPerWindow;
         Returns queue[2 * kSlotsPerWindow]{};
+        DwPipe pipe;
         uint32_t done = 0, opened = 0;
         uint32_t diverted = 0;
         // Only replicas are unlocked initially. Drop exhausted inputs from the
@@ -353,7 +391,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                 const uint32_t i = __builtin_ctz(mask);
                 Expert e(a, w, first + (i < count ? local + i : i - count));
                 auto& q = queue[i];
-                if (!q.complete(a, w, e)) progress = q.issue_input(a, w, e, timer);
+                if (!q.complete(a, w, e)) progress = q.issue_input(a, w, e, timer, &pipe);
                 if (!q.inputs.bits) pending &= ~(1u << i);
                 if (progress) break;
             }
@@ -364,6 +402,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                 const bool complete = queue[i].complete(a, w, e);
                 if (i < count && !(opened & (1u << i)) && queue[i].can_open_home()) {
                     Expert home(a, w, first + i);
+                    if (home.blocks) pipe.drain();
                     for (uint32_t b = 0; b < home.blocks; ++b) dispatch(a, w, home, b, timer);
                     opened |= 1u << i;
                     pending |= 1u << (count + i);
@@ -374,16 +413,19 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                     progress = true;
                 } else if (!progress) {
                     const uint32_t ahead = i < count ? count - 1 - i : 0;
-                    progress = queue[i].issue_input(a, w, e, timer) ||
-                               queue[i].issue_return(a, w, e, timer, ahead, diverted);
+                    progress = queue[i].issue_input(a, w, e, timer, &pipe) ||
+                               queue[i].issue_return(a, w, e, timer, ahead, diverted, &pipe);
                 }
                 if (!queue[i].inputs.bits) pending &= ~(1u << i);
             }
             if (progress)
                 start = asc_get_system_cycle();
-            else if (expired(a, w, start))
+            else if (expired(a, w, start)) {
+                pipe.drain();
                 return;
+            }
         }
+        pipe.drain();
     }
 }
 

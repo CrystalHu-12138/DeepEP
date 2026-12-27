@@ -115,6 +115,7 @@ TopK 为 8 且 H 为 64 的倍数时，`AIV_COMBINE` 计时到两个 SIMD 槽全
 - 满足输入打包协助条件、核组数不超过 32 时，空闲 AIV1 在输入打包后可协助满块 PutDx，先查副本再查原始槽。四个 CastDx 分片完成后，两个通道用每块的认领位图竞争同一核的行条带。每核只发一次，行号仍为核号加核组数的整数倍，独立于 dW 分组。AIV1 发完并 flush 后才置完成位，AIV0 观察到该位才能移除被协助的任务。AIV1 无需等待未就绪的任务。AIV0 仍须清空同核副本输入、dP、dX 才能打开对应原始槽，dW 全部完成方能退出。接收端仍在 SyncReturns 后合并。
 - PutDx 的 x 坐标第 30 位标识 AIV1 协助，解析后恢复原块号并在 CSV 中记录 assisted。AIV1 的记录在 Combine 轨道，AIV0 的记录在原轨道。按 (槽、块、物理核) 跨两通道合计检查唯一性，只有实际发送方记录完成事件。
 - 对单卡单轮完整记录运行 `timer.validate_dx_returns(timer.decode(raw), rows=rows, workers=workers)`。rows 依次为原始槽和副本槽的实际行数，空槽填 0。校验每块四个 CastDx 的完成、两通道合计每核一次 PutDx、同核副本所有 PutDp 与 PutDx 的结束早于对应原始槽首次 GetPair。禁用协助的配置传入 `assist=False`。
+- 四组路径中，每个 AIV0 将两个 32 KiB UB 槽连续用于相邻的就绪 dW 任务，包括切换副本、目标 rank 和梯度层的情况。每次复用均等待对应槽的 MTE3 完成。探测到输入未到齐、分片已被 AIV1 认领或仅确认 AIV1 的 dX 写回时，保留两个槽。AIV0 实际开始输入打包、GetPair、dP、dX 之前，以及退出调度窗口或超时时，收回两个槽并完成写回。所有副本 dW 的源和目标在 SyncReturns 前保持独立，跨卡同步和最终累加次序不变。
 - [工作区](csrc/layout/mega_moe_grad.hpp)随行数、槽数、特征维度和激活保存策略变化。每个块都要保留中间结果，长序列的临时显存需求随块数增加。Host 只查询容量。设备端解析正向表、分配副本回传槽和调度任务。
 - 更新后重新构建动态库，按当前 `Layout.size` 分配对称窗口。成功执行时 `buf.used_pipeline` 为 1，`buf.used_token256` 是同一状态的兼容别名。
 

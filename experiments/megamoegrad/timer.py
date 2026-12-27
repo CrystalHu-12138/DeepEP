@@ -25,6 +25,7 @@ ACTIVATIONS = ("Activation", "ActivationGrad")
 BF16_WEIGHT = 2  # PackW1/2 x. Legacy traces use 0 for SIMT and 1 for MXFP8 SIMD.
 DW_ROUTE = 1 << 29  # PutDw y contains a target rank and a row count.
 DW_GROUP = 1 << 30  # Four physical groups instead of full-grid striping.
+DW_CONTINUE = 1 << 28  # Reuse DMA credits from the previous grouped transfer.
 DW_PUTS = ("PutDw1", "PutDw2")
 CAPTURE_STEPS = 30
 DISCARD_STEPS = 5
@@ -173,6 +174,7 @@ class Event(NamedTuple):
     dw_peer: int = -1
     dw_groups: int = 0
     dw_workers: int = 0
+    dw_continued: bool = False
 
     @property
     def duration_us(self):
@@ -273,20 +275,25 @@ def decode(raw):
                 x &= 0x7FFFFFFF
             y = coords >> 32
             event = Event(*prefix, index, stage, slot, x, y, start, end, issue, panel_simd, saved_full, grad8, assisted)
-            if stage in DW_PUTS and y & DW_ROUTE:
+            if stage in DW_PUTS and y & (DW_ROUTE | DW_CONTINUE):
                 groups = 4 if y & DW_GROUP else 1
-                peer = (y & ~(DW_ROUTE | DW_GROUP)) >> 8
+                continued = bool(y & DW_CONTINUE)
+                peer = (y & ~(DW_ROUTE | DW_GROUP | DW_CONTINUE)) >> 8
                 if (
-                    lane % 3 != 1
+                    not y & DW_ROUTE
+                    or lane % 3 != 1
                     or slot < 0
                     or issue
+                    or (continued and (groups != 4 or events[-1].dw_groups != 4))
                     or y & 255 != 128
                     or not 0 <= peer < 64
                     or (lanes // 3) % groups
                     or event.core % groups != (peer + 2 * slot + x) % groups
                 ):
                     raise ValueError(f"invalid dW ownership on rank {rank} lane {lane} index {index}")
-                event = event._replace(y=128, dw_peer=peer, dw_groups=groups, dw_workers=lanes // 3 // groups)
+                event = event._replace(
+                    y=128, dw_peer=peer, dw_groups=groups, dw_workers=lanes // 3 // groups, dw_continued=continued
+                )
             events.append(event)
             previous = end
     return events
@@ -454,6 +461,7 @@ def _details(e):
                 dw_group=e.core % e.dw_groups,
                 dw_worker=e.core // e.dw_groups,
                 dw_workers=e.dw_workers,
+                dw_continued=int(e.dw_continued),
             )
         elif e.stage == "PutDx":
             args.update(assisted=e.assisted, stripe_owner=e.core)
@@ -535,7 +543,7 @@ def export_trace(raw, directory, step=1):
     with stem.with_suffix(".csv").open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
         fields = Event._fields.index("issue")
-        details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers")
+        details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued")
         writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", *details))
         for e in events:
             args = _details(e)

@@ -645,15 +645,20 @@ __aicore__ inline bool help_pack(const KernelArgs& a, const Expert& e)
 
 // Both queues use the same physical core mapping. The loser must not touch
 // pair, which CastDx may already have reused. Only pack_input publishes packed.
-template <typename Timer>
+template <typename Timer, typename Pipe = void>
 __aicore__ inline bool issue_routed_input(Window& inputs, const KernelArgs& a, const Workspace& w, const Expert& e,
-                                          Timer& timer)
+                                          Timer& timer, Pipe* pipe = nullptr)
 {
     for (uint32_t mask = inputs.bits; mask; mask &= mask - 1) {
         const uint32_t i = inputs.at(mask, e.workers), b = i / kPackShards, shard = i % kPackShards;
         if (load(&e.block[b].arrived) != e.workers) continue;
         inputs.pop(mask);
         if (help_pack(a, e) && b < e.rows / B && asc_atomic_add(&e.block[b].claimed[shard], 1u)) continue;
+        // Readiness probes and lost claims use no UB. Only the winning AIV0
+        // needs both dW credits back before reusing the banks for packing.
+        if constexpr (!__is_same(Pipe, void)) {
+            if (pipe) pipe->drain();
+        }
         asc_sync_data_barrier(DSB_DDR);
         pack_input(a, w, e, b, shard, timer);
         return true;

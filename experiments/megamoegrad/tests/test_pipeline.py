@@ -19,7 +19,8 @@ thread_local uint32_t block_idx;
 unsigned sub_block;
 unsigned asc_get_sub_block_id() { return sub_block; }
 uint64_t asc_get_system_cycle() { return 0; }
-bool busy;
+bool lane_busy[2];
+#define busy lane_busy[sub_block]
 void asc_sync() { busy = false; }
 void asc_sync_data_barrier(unsigned) {}
 template <class T> T asc_load_dev(T* p) { return *p; }
@@ -121,7 +122,23 @@ void check_shared_weights(unsigned workers, unsigned sf, bool recompute, bool fu
 
 // Real private return queues, dispatch and DMA replaced by completion words.
 namespace deep_ep::mega_moe_grad::pipeline {
+constexpr unsigned PIPE_MTE3 = 0, PIPE_S = 1;
+template<unsigned Src, unsigned Dst> struct PipeEvent {
+    unsigned id;
+    void notify() const { assert(false); }
+    void wait() const { assert(false); }
+};
+bool pipe_live;
+struct DwPipe {
+    unsigned next = 2;
+    void drain() {
+        assert((next != 2) == pipe_live);
+        pipe_live = false;
+        next = 2;
+    }
+};
 struct CommTimer {
+    static constexpr bool kEnabled = false;
     std::vector<std::pair<unsigned, unsigned>> events;
     std::vector<std::pair<unsigned, unsigned>> coords;
     unsigned returned[18]{};
@@ -129,6 +146,7 @@ struct CommTimer {
     void begin() { assert(!busy); }
     void end(unsigned stage, unsigned slot, unsigned x = 0, unsigned y = 0) {
         assert(!busy);
+        if (stage != timing::kPutDw1 && stage != timing::kPutDw2) assert(!pipe_live);
         if (stage == timing::kPackDyTokens || stage == timing::kPackXTokens) assert(single_slot == bool(sub_block));
         events.emplace_back(stage, slot);
         coords.emplace_back(x, y);
@@ -142,6 +160,7 @@ void send_weight(const KernelArgs&, const Workspace&, unsigned j, unsigned part,
     weights.push_back(2 * j + part);
 }
 void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned b, CommTimer& timer) {
+    assert(!pipe_live);
     assert(b == 0 && !e.block[b].arrived);
     if (!e.replica) {
         const auto rep = e.slot + e.local;
@@ -157,7 +176,13 @@ void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned
     e.block[b].dp = 1;
     if (e.replica) std::fill_n(e.dw_done, 6 * e.q * e.j, 1u);
 }
-void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i, unsigned, unsigned shift) {
+void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i,
+          unsigned, unsigned shift, unsigned* next) {
+    if (next) {
+        assert((part == kDw1 || part == kDw2) && shift == 2 && e.replica && (*next != 2) == pipe_live);
+        *next = 1;
+        pipe_live = true;
+    } else assert(!pipe_live);
     if (shift) {
         assert(shift == 2 && e.replica);
         return;
@@ -543,6 +568,54 @@ void check_peer_rotation(unsigned count, bool single_owner = false) {
     }
 }
 
+void check_pipe_probes() {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = H;
+    c.intermediate_hidden = I;
+    c.num_aic = 32;
+    c.num_local_experts = 1;
+    c.num_ranks = 8;
+    c.num_rows = 8 * B;
+    a.gate = 512;
+    Workspace w(a);
+    std::vector<unsigned> controls(w.arena.control_bytes / 4);
+    std::vector<unsigned> meta((w.return_slot.offset - w.expert_start.offset) / 4);
+    a.scratch = uint64_t(controls.data());
+    a.peers[0] = uint64_t(meta.data()) - w.expert_start.offset;
+    meta[2] = c.num_rows;
+    w.replica_request.store(a.local_base(), 2u, 0);
+    Expert e(a,w,1);
+    std::fill_n(e.dw_done,6*e.j*e.q,1u);
+    block_idx = sub_block = 0;
+    Returns q{};
+    assert(!q.complete(a,w,e) && q.inputs.bits == 3);
+    CommTimer t;
+    DwPipe pipe;
+    unsigned budget = 0;
+    auto send_dw = [&](bool continued) {
+        assert(q.issue_return(a,w,e,t,0,budget,&pipe) && pipe_live);
+        assert(t.events.back().first == timing::kPutDw2);
+        assert(bool(t.coords.back().second & timing::kDwContinue) == continued);
+    };
+    send_dw(false);
+    // Core 0 has two candidate packs, neither arrived.
+    assert(!q.issue_input(a,w,e,t,&pipe) && pipe_live && q.inputs.bits == 3);
+    send_dw(true);
+    // AIV1 won the first one. Skipping it must not consume a DMA credit.
+    e.block[0].arrived = e.workers;
+    e.block[0].claimed[0] = 1;
+    assert(!q.issue_input(a,w,e,t,&pipe) && pipe_live && q.inputs.bits == 2);
+    assert(t.events.size() == 2 && !e.block[0].packed);
+    send_dw(true);
+    // AIV0 actually packs block four, then starts a fresh dW chain.
+    e.block[4].arrived = e.workers;
+    assert(q.issue_input(a,w,e,t,&pipe) && !pipe_live && !q.inputs.bits);
+    assert(t.events.size() == 6 && t.events[3].first == timing::kPackDy && e.block[4].packed == 1);
+    send_dw(false);
+    pipe.drain();
+}
+
 // The budget follows the worker, even if dP/dX intervene and the next
 // eligible weight part changes. Use monotonically arriving done flags.
 void check_mixed_returns() {
@@ -611,6 +684,7 @@ void check_peer_progress(bool grouped) {
         CommTimer timer;
         weights.clear();
         communicate(a, w, timer);
+        assert(!pipe_live);
         assert(weights.size() == 18);
         for (unsigned i = 0; i < 18; ++i)
             assert(weights[i] == 2 * weight_slot(i / 2, block_idx, 9) + i % 2);
@@ -626,7 +700,12 @@ void check_peer_progress(bool grouped) {
             auto [x, rows] = timer.coords[i];
             const unsigned peer = 7 - (slot - 9) % 7;
             assert(slot >= 9 && slot < 18);
-            assert(rows == (timing::kDwRoute | 128 | (peer << 8) | (grouped ? timing::kDwGroup : 0)));
+            assert((rows & ~timing::kDwContinue) == (timing::kDwRoute | 128 | (peer << 8) | (grouped ? timing::kDwGroup : 0)));
+            if (rows & timing::kDwContinue) {
+                assert(grouped && i);
+                const auto prev = timer.events[i-1].first;
+                assert(prev == timing::kPutDw1 || prev == timing::kPutDw2);
+            }
             assert(sent.emplace(stage, slot, x).second);
         }
         for (unsigned slot = 9; slot < 18; ++slot)
@@ -862,6 +941,7 @@ int main() {
     }
     check_peer_progress(false);
     check_peer_progress(true);
+    check_pipe_probes();
     check_mixed_returns();
     check_peer_rotation(8, true);
     for (unsigned count = 2; count <= 8; ++count) check_peer_rotation(count);

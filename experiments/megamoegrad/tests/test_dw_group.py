@@ -23,15 +23,26 @@ struct Credits {
     void notify(unsigned i) { assert(i < 2 && !ready[i]); ready[i] = true; }
     void wait(unsigned i) { assert(i < 2 && ready[i]); ready[i] = false; }
     bool empty() const { return !ready[0] && !ready[1]; }
-} kUbEmpty, kCopyFull;
+} ub_empty[2], copy_full[2];
+#define kUbEmpty ub_empty[sub_block]
+#define kCopyFull copy_full[sub_block]
 struct Copy { uint64_t src, dst; };
 std::vector<Copy> copies;
 uint64_t bank[2];
 bool active;
+unsigned fences, next_slot[2];
+constexpr unsigned PIPE_MTE3 = 0, PIPE_S = 1;
+template<unsigned Src, unsigned Dst> struct PipeEvent {
+    unsigned id;
+    void notify() const { assert(active && busy && !id && kCopyFull.empty()); }
+    void wait() const { ++fences; busy = false; }
+};
 constexpr unsigned chunk = 32768;
 unsigned expected_bytes = chunk;
 void asc_copy_gm2ub(uint8_t* ub, uint8_t* from, unsigned bytes) {
     assert(active && bytes == expected_bytes && (uint64_t(ub) == 16384 || uint64_t(ub) == 16384 + chunk));
+    assert(uint64_t(ub) == 16384 + next_slot[sub_block] * chunk);
+    next_slot[sub_block] ^= 1;
     busy = true;
     bank[(uint64_t(ub) - 16384) / chunk] = uint64_t(from);
 }
@@ -43,20 +54,25 @@ void asc_copy_ub2gm(uint8_t* to, uint8_t* ub, unsigned bytes) {
 using namespace deep_ep::mega_moe_grad;
 using namespace deep_ep::mega_moe_grad::pipeline;
 
-struct Trace {
+template<bool Timed> struct Trace {
+    static constexpr bool kEnabled = Timed;
     const KernelArgs& a;
     const Workspace& w;
     unsigned groups;
     std::vector<bool> seen;
-    unsigned total = 0;
     bool dx[4*B]{};
+    unsigned total = 0, continued = 0;
+    bool live = false;
     void begin() {
-        assert(!busy && !active && copies.empty());
+        const bool reuse = !sub_block && !kUbEmpty.empty();
+        assert(busy == (reuse && !Timed) && !active && copies.empty());
+        if (!reuse) next_slot[sub_block] = 0;
         active = true;
     }
     void end(unsigned stage, unsigned slot, unsigned row, unsigned route) {
-        assert(active && !busy && kUbEmpty.empty() && kCopyFull.empty());
         if (stage == timing::kPutDx) {
+            assert(active && !busy && kUbEmpty.empty() && kCopyFull.empty());
+            if (!sub_block) live = false;
             Expert e(a, w, slot);
             const unsigned b = row & ~timing::kDxAssist;
             assert((slot == 0 || slot == 8) && b < 2 && route == B && bool(row & timing::kDxAssist) == bool(sub_block));
@@ -75,6 +91,12 @@ struct Trace {
             return;
         }
         assert(!sub_block && expected_bytes == chunk);
+        assert(active && kCopyFull.empty() && busy == (groups == 4 && !Timed));
+        assert(bool(route & timing::kDwContinue) == live);
+        continued += live;
+        route &= ~timing::kDwContinue;
+        live = groups == 4;
+        assert(kUbEmpty.ready[0] == live && kUbEmpty.ready[1] == live);
         const bool down = stage == timing::kPutDw2;
         assert(down || stage == timing::kPutDw1);
         Expert e(a, w, slot);
@@ -104,6 +126,7 @@ struct Trace {
     }
 };
 
+template<bool Timed = true>
 void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigned groups) {
     KernelArgs a{};
     auto& c = a.config;
@@ -133,8 +156,15 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
         w.replica_request.store(a.local_base(), (ranks - 1 - j % (ranks - 1)) * 8 + j + 1, j);
         w.return_slot.store(a.local_base(), 7 - j, j);
     }
-    Trace t{a, w, groups, std::vector<bool>(8 * 12 * w.weight_elements / chunk)};
+    Trace<Timed> t{a, w, groups, std::vector<bool>(8 * 12 * w.weight_elements / chunk)};
+    fences = 0;
     for (block_idx = 0; block_idx < workers; ++block_idx) {
+        DwPipe pipe;
+        auto drain = [&] {
+            pipe.drain();
+            assert(!busy && pipe.next == 2 && kUbEmpty.empty() && kCopyFull.empty());
+            t.live = false;
+        };
         Returns q[8]{};
         uint32_t diverted = 0;
         for (unsigned j = 0; j < 8; ++j) {
@@ -152,12 +182,12 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
             }
         }
         for (unsigned j = 0; j < 8; ++j)
-            assert(!q[j].issue_return(a, w, Expert(a, w, 8 + j), t, 7 - j, diverted));
+            assert(!q[j].issue_return(a, w, Expert(a, w, 8 + j), t, 7 - j, diverted, &pipe));
         for (unsigned j = 0; j < 8; ++j) {
             Expert e(a, w, 8 + j);
             std::fill_n(e.dw_done, 6 * e.j * e.q, 1u);
             // No alternate can take an unready window from another slot.
-            assert(q[j].issue_return(a, w, e, t, 7 - j, diverted) && !diverted);
+            assert(q[j].issue_return(a, w, e, t, 7 - j, diverted, &pipe) && !diverted);
         }
         // Interleave one stripe on each lane between real replica dW sends.
         // Neither a send nor a sibling acknowledgement can spend the dW budget.
@@ -166,7 +196,7 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
             // still owns original physical rows, including on the fallback.
             Expert replica(a, w, 8);
             auto& rep = q[0];
-            while (rep.jobs[kDw2].bits) assert(rep.issue_return(a,w,replica,t,0,diverted));
+            while (rep.jobs[kDw2].bits) assert(rep.issue_return(a,w,replica,t,0,diverted,&pipe));
             rep.jobs[kDp].init(0);
             Window extra{};
             extra.init(2);
@@ -178,7 +208,11 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
                 if ((block_idx+b)%2) assert(assist_dx(extra,a,w,replica,t));
                 assert(!rep.can_open_home());
                 sub_block = 0;
-                assert(rep.issue_return(a,w,replica,t,0,diverted) && diverted == 1);
+                assert(rep.issue_return(a,w,replica,t,0,diverted,&pipe) && diverted == 1);
+                // AIV1 can assist without consuming either of AIV0's credits.
+                const bool held = groups == 4 && !b && (block_idx % 2);
+                assert((pipe.next != 2) == held && t.live == held);
+                assert(kUbEmpty.ready[0] == held && kUbEmpty.ready[1] == held);
                 sub_block = 1;
                 if (!((block_idx+b)%2)) assert(!assist_dx(extra,a,w,replica,t));
                 sub_block = 0;
@@ -190,6 +224,10 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
             assert(!r.complete(a, w, home));
             r.inputs.init(0);
             r.jobs[kDp].init(0);
+            // The home is open. Start the next replica dW1 stripe before
+            // interleaving the home dX, keeping both AIV credit pools separate.
+            expected_bytes = chunk;
+            assert(rep.issue_return(a,w,replica,t,0,diverted,&pipe));
             Window helper{};
             helper.init(2);
             diverted = 1;
@@ -199,7 +237,10 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
                 sub_block = 1;
                 if ((block_idx + b) % 2) assert(assist_dx(helper, a, w, home, t));
                 sub_block = 0;
-                assert(r.issue_return(a, w, home, t, 0, diverted) && diverted == 1);
+                assert(r.issue_return(a, w, home, t, 0, diverted, &pipe) && diverted == 1);
+                const bool held = groups == 4 && !b && (block_idx % 2);
+                assert((pipe.next != 2) == held && t.live == held);
+                assert(kUbEmpty.ready[0] == held && kUbEmpty.ready[1] == held);
                 sub_block = 1;
                 if (!((block_idx + b) % 2)) assert(!assist_dx(helper, a, w, home, t));
                 sub_block = 0;
@@ -207,11 +248,11 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
             assert(r.complete(a, w, home) && !helper.bits);
             expected_bytes = chunk;
             diverted = 0;
-        }
+        } else drain();
         for (unsigned j = 0; j < 8; ++j) {
             Expert e(a, w, 8 + j);
             while (q[j].jobs[kDw1].bits || q[j].jobs[kDw2].bits)
-                assert(q[j].issue_return(a, w, e, t, 7 - j, diverted));
+                assert(q[j].issue_return(a, w, e, t, 7 - j, diverted, &pipe));
             if (mixed && !j) {
                 assert(q[j].complete(a, w, e));
                 continue;
@@ -222,7 +263,10 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
             q[j].jobs[kDx].pop(1);
             assert(q[j].can_open_home() && q[j].complete(a, w, e));
         }
+        drain();
     }
+    assert(fences == (groups == 4 && Timed ? t.total : 0));
+    assert(t.continued == (groups == 4 ? t.total - workers * (mixed ? 3 : 2) : 0));
     assert(t.total == (width + h) / 128 * 8 * (workers / groups));
     for (bool sent : t.dx) assert(sent == mixed);
     assert(std::all_of(t.seen.begin(), t.seen.end(), [](bool bit){return bit;}));
@@ -230,6 +274,9 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
 
 int main() {
     check(3584, 1792, 32, 8, 4);
+    check<false>(3584, 1792, 32, 8, 4);
+    check<false>(3584, 1792, 31, 8, 1);
+    check<false>(3328, 1792, 32, 8, 4);
     check(3584, 1792, 32, 2, 1);
     check(3584, 1792, 31, 8, 1);
     check(16640, 1280, 16, 5, 4);  // A compacted window exceeds 32 private jobs.
