@@ -14,12 +14,12 @@ enum class Transfer : uint32_t { kWindow, kGetPair, kPutDx };
 // A7 each group owns entire rows and resolves the forward route on device.
 template <Transfer kOp>
 __aicore__ inline void transfer(const KernelArgs& args, const Workspace& workspace, uint64_t src, uint64_t dst,
-                                uint64_t num_bytes, uint32_t row_begin = 0, uint32_t num_rows = 1)
+                                uint64_t num_bytes, uint32_t row_begin = 0, uint32_t num_rows = 1, uint32_t shift = 0)
 {
     constexpr bool kWindow = kOp == Transfer::kWindow;
     const auto& config = workspace.config;
-    const uint32_t core_idx = block_idx;
-    const uint32_t step = kWindow ? config.num_aic * kCopyStageBytes : kCopyStageBytes;
+    const uint32_t core_idx = kWindow ? uint32_t(block_idx) >> shift : block_idx;
+    const uint32_t step = kWindow ? (config.num_aic >> shift) * kCopyStageBytes : kCopyStageBytes;
     uint32_t stage_idx = 0;
     kUbEmpty.notify(0);
     kUbEmpty.notify(1);
@@ -134,7 +134,8 @@ __aicore__ inline void dispatch(const KernelArgs& a, const Workspace& w, const E
     timer.end(timing::kGetPair, e.slot, b, e.count(b));
 }
 
-__aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t part, uint32_t i)
+__aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t part, uint32_t i,
+                            uint32_t owner, uint32_t shift)
 {
     const auto base = a.local_base();
     if (part == kDp) {
@@ -149,11 +150,10 @@ __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Exper
     } else if (part == kDx) {
         transfer<Transfer::kPutDx>(a, w, e.panel(i).pair, 0, e.h * 2, e.first + i * B, e.count(i));
     } else {
-        uint32_t j = e.slot - e.local, owner = (w.replica_request.load(base, j) - 1) / e.local;
-        uint64_t dst = w.dw.address(a.peers[owner], w.return_slot.load(base, j));
+        uint64_t dst = w.dw.address(a.peers[owner], w.return_slot.load(base, e.slot - e.local));
         const uint64_t bytes = 128ull * (part == kDw2 ? e.h : 2 * e.width) * sizeof(float);
         uint64_t offset = (part == kDw2 ? 2 * w.weight_elements * sizeof(float) : 0) + i * bytes;
-        transfer<Transfer::kWindow>(a, w, addr(e.dw1) + offset, dst + offset, bytes);
+        transfer<Transfer::kWindow>(a, w, addr(e.dw1) + offset, dst + offset, bytes, 0, 1, shift);
     }
     flush();
 }
@@ -163,6 +163,7 @@ __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Exper
 struct Returns {
     Window inputs;
     Window jobs[4];
+    uint32_t dw_peer = 0, dw_first = 0, dw_shift = 0;
     bool initialized = false;
 
     // Call after complete() initializes the sliding windows. PutDx for
@@ -173,7 +174,7 @@ struct Returns {
         return !(inputs.bits | jobs[kDp].bits | jobs[kDx].bits);
     }
 
-    __aicore__ bool complete(const Expert& e)
+    __aicore__ bool complete(const KernelArgs& a, const Workspace& w, const Expert& e)
     {
         if (!e.blocks) return true;
         if (!initialized) {
@@ -181,8 +182,18 @@ struct Returns {
             jobs[kDp].init(e.blocks);
             jobs[kDx].init(e.blocks);
             if (e.replica) {
-                jobs[kDw2].init(e.width / 128);
-                jobs[kDw1].init(e.h / 128);
+                dw_peer = (w.replica_request.load(a.local_base(), e.slot - e.local) - 1) / e.local;
+                // A whole 128-row window belongs to (peer + 2*slot + row) % 4.
+                // Compact only this group's jobs. Keep the full-width path for
+                // small grids and windows shorter than one full-grid DMA round.
+                if (a.config.num_ranks >= 4 && e.workers >= 16 && !(e.workers & 3) && e.h >= 64 * e.workers &&
+                    2 * e.width >= 64 * e.workers) {
+                    dw_shift = 2;
+                    dw_first = (uint32_t(block_idx) - dw_peer - 2 * e.slot) & 3;
+                }
+                const uint32_t bias = (1u << dw_shift) - 1 - dw_first;
+                jobs[kDw2].init((e.width / 128 + bias) >> dw_shift);
+                jobs[kDw1].init((e.h / 128 + bias) >> dw_shift);
             }
             initialized = true;
         }
@@ -212,17 +223,24 @@ struct Returns {
         return pipeline::complete(e.dw_done + first + i * cols, cols);
     }
 
+    __aicore__ uint32_t dw_index(uint32_t part, uint32_t mask) const
+    {
+        return dw_first + (jobs[part].index(mask) << dw_shift);
+    }
+
     template <typename Timer>
-    __aicore__ void submit(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer,
-                           uint32_t part, uint32_t mask)
+    __aicore__ void submit(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer, uint32_t part,
+                           uint32_t mask)
     {
         auto& job = jobs[part];
-        const uint32_t i = job.index(mask);
+        const bool weight = part == kDw2 || part == kDw1;
+        const uint32_t i = weight ? dw_index(part, mask) : job.index(mask);
         asc_sync_data_barrier(DSB_DDR);
         timer.begin();
-        send(a, w, e, part, i);
+        send(a, w, e, part, i, dw_peer, dw_shift);
         constexpr uint32_t stages[] = {timing::kPutDw2, timing::kPutDp, timing::kPutDx, timing::kPutDw1};
-        timer.end(stages[part], e.slot, i, part == kDw2 || part == kDw1 ? 128 : e.count(i));
+        const uint32_t route = timing::kDwRoute | (dw_shift ? timing::kDwGroup : 0) | (dw_peer << 8) | 128;
+        timer.end(stages[part], e.slot, i, weight ? route : e.count(i));
         job.pop(mask);
     }
 
@@ -233,35 +251,30 @@ struct Returns {
         for (uint32_t part = 0; part < 4; ++part) {
             auto& job = jobs[part];
             for (uint32_t mask = job.bits; mask; mask &= mask - 1) {
-                uint32_t i = job.index(mask);
                 const bool weight = part == kDw2 || part == kDw1;
                 if (weight) {
-                    if (!dw_ready(e, part, i)) continue;
+                    if (!dw_ready(e, part, dw_index(part, mask))) continue;
                     // Interleave four physical core groups, identical on every
                     // rank. Probe one forward slot only, falling back to parity
                     // near the window end. Never wrap into a home or next window.
                     const uint32_t group = block_idx & 3u;
                     const uint32_t delta = group <= replicas_ahead ? group : (group & 1u);
                     Returns* next = delta && replicas_ahead ? this + delta : nullptr;
-                    if (!diverted && next && a.config.num_ranks > 2 &&
-                        next->initialized && !next->inputs.bits && next->jobs[part].bits) {
-                        const auto base = a.local_base();
-                        const uint32_t j = e.slot - e.local;
-                        const uint32_t src = w.replica_request.load(base, j);
-                        const uint32_t dst = w.replica_request.load(base, j + delta);
-                        if (src && dst && (src - 1) / e.local != (dst - 1) / e.local) {
-                            Expert other(a, w, e.slot + delta);
-                            const uint32_t bits = next->jobs[part].bits;
-                            if (dw_ready(other, part, next->jobs[part].index(bits))) {
-                                next->submit(a, w, other, timer, part, bits);
-                                diverted = true;
-                                return true;
-                            }
+                    if (!diverted && next && a.config.num_ranks > 2 && next->initialized && !next->inputs.bits &&
+                        next->jobs[part].bits && next->dw_peer != dw_peer) {
+                        Expert other(a, w, e.slot + delta);
+                        const uint32_t bits = next->jobs[part].bits;
+                        if (dw_ready(other, part, next->dw_index(part, bits))) {
+                            next->submit(a, w, other, timer, part, bits);
+                            diverted = true;
+                            return true;
                         }
                     }
                     diverted = false;
-                } else if (part == kDp ? !load(&e.block[i].dp) : load(&e.block[i].dx) != kDxShards)
-                    continue;
+                } else {
+                    const uint32_t i = job.index(mask);
+                    if (part == kDp ? !load(&e.block[i].dp) : load(&e.block[i].dx) != kDxShards) continue;
+                }
                 submit(a, w, e, timer, part, mask);
                 return true;
             }
@@ -315,7 +328,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                 const uint32_t i = __builtin_ctz(mask);
                 Expert e(a, w, first + (i < count ? local + i : i - count));
                 auto& q = queue[i];
-                if (!q.complete(e)) progress = q.issue_input(a, w, e, timer);
+                if (!q.complete(a, w, e)) progress = q.issue_input(a, w, e, timer);
                 if (!q.inputs.bits) pending &= ~(1u << i);
                 if (progress) break;
             }
@@ -323,7 +336,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
             for (uint32_t i = 0; !progress && i < 2 * count; ++i) {
                 if ((done & (1u << i)) || (i >= count && !(opened & (1u << (i - count))))) continue;
                 Expert e(a, w, first + (i < count ? local + i : i - count));
-                const bool complete = queue[i].complete(e);
+                const bool complete = queue[i].complete(a, w, e);
                 if (i < count && !(opened & (1u << i)) && queue[i].can_open_home()) {
                     Expert home(a, w, first + i);
                     for (uint32_t b = 0; b < home.blocks; ++b) dispatch(a, w, home, b, timer);
