@@ -10,7 +10,7 @@
 
 运行 `python experiments/megamoegrad/tests/test_mx_pack.py` 可逐字节对照 dY 横向重排、FP32 U/Z 的 token 方向量化和 Z 的横向量化，比较 SIMD 和 SIMT 的 NZ 数据与配对指数，并检查舍入中点、全零组、UB 上下界和事件回收。dY 用例覆盖 H 为 256、768、3584，逐分片检查写入区域和 256 种指数值。
 
-运行 `python experiments/megamoegrad/tests/test_activation.py` 可在 CPU 上逐位核对 SIMD 前向、展开 SIMT 和通用 SIMT，覆盖 U、两路 Z、dP 各线程的累加值、共享与路由专家、全部 BF16 编码、不同截断值和 1792 列的不同条带。CPU 共用数学库，设备端的指数和除法需要另行对照。`test_backward.py::test_saved_activation_matches_generic` 在设备上核对无截断的展开反向与设置 FP32 最大截断值的通用反向。
+运行 `python experiments/megamoegrad/tests/test_activation.py` 可在 CPU 上逐位核对 SIMD 前反向与 SIMT。反向对照按 Bisheng 生成的两个 FFMA 位置显式使用融合乘加，逐位比较两路 Z 和每行 32 个 lane 在归约前的累加值，同时检查 UB 边界和事件回收。CPU 共用数学库，设备端的指数、除法和 warp 归约需要另行对照。`test_backward.py::test_saved_activation_unbounded_clamp` 在设备上比较无限截断与 FP32 最大截断值两种配置。
 
 后续参考测试需要支持 `torch.float8_e4m3fn` 的 PyTorch、pytest 和 NumPy。CPU 用例不依赖 torch_npu，也不加载设备动态库。
 
@@ -23,6 +23,18 @@ python -m pytest -q experiments/megamoegrad/tests/test_reference.py
 CPU 测试用自动求导核对激活截断、边界点和零概率下的 dP，并检查 MX 尾组、逆映射唯一性、四个物理槽归并到一个专家、EP32 行数、回放文件和计时统计。测试生成的 `rows`、`row_prob`、`planned_input` 和可选激活模拟正向输出。它不调用真实的正向算子或 FlexBal 规划器。反向算子的元数据解析和任务调度仍全部在设备端执行。
 
 ## 单卡
+
+在 `experiments/megamoegrad` 目录运行独立 `ActivationGrad` 精度探针。每组在同一 AIV1 上先执行基线 SIMT，再执行 SIMD。无截断时基线使用展开 SIMT，有限截断时使用通用 SIMT。两路都调用实际的 `PackZ`、`PackZTokens` 和所需的 `ReduceDp`，同时校验完成事件。探针读回设备结果，仅用于精度校验。
+
+```sh
+source /usr/local/Ascend/cann/set_env.sh
+bisheng -DMEGAMOEGRAD_L1_SLOTS=4 -x asc --npu-arch=dav-3510 -std=c++17 -O3 -fPIC -shared \
+    -Icsrc -I"$ASCEND_HOME_PATH/include" tests/activation_grad_probe.asc \
+    -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime -o /tmp/activation_grad_probe.so
+python tests/check_activation_grad.py /tmp/activation_grad_probe.so --device 0 --seed 47
+```
+
+探针使用随机 BF16 Gate/Up、FP32 dU 和概率，并插入正负零、截断边界、零概率和单位概率。宽度 256 和 1792、共享和路由两种模式、无限和 1、2.71828 三种截断共 12 组。每组的差异数均应为 0。`Gate`、`Up` 比较两条 Z 的 FP32 位模式，`row`、`token` 比较两种方向的 MX 数据与配对指数。路由模式还比较逐条带的 `partial` 和最终 `dP`，共享模式检查 `dP_writes` 为 0。
 
 在 `experiments/megamoegrad` 目录可单独验证前向 Activation。精度探针在同一 AIV1 依次执行 SIMT、SIMD，两次都做相同的 U 量化。输出 `FP32`、`MX`、`SF` 分别为 U 的 FP32 位模式、MXFP8 数据和指数的差异数量。探针会读回结果，仅用于精度验证。整核路径与尾块覆盖见 `test_backward.py::test_saved_activation_timer`。
 

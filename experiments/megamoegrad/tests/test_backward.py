@@ -221,8 +221,8 @@ def test_reject_overwritten_context_policy_and_aliasing():
         launch(out["dx"], **case.inputs)
 
 
-def test_saved_activation_matches_generic():
-    # A finite FP32 maximum selects generic ActivationGrad without clipping any finite BF16.
+def test_saved_activation_unbounded_clamp():
+    # A finite FP32 maximum and infinity leave all finite BF16 inputs unchanged.
     args, cfg = parse_args(["--seq", "257", "--ffn", "512", "--shared-expert", "fused", "--save-shared-gate-up"], 1)
     storage = torch.zeros(cfg.size, dtype=torch.uint8, device="npu")
     case = prepare_random(cfg, 0, storage, (storage.data_ptr(),), args)
@@ -248,7 +248,7 @@ def test_saved_activation_matches_generic():
     for name in outputs[0]:
         assert torch.equal(outputs[0][name].view(torch.uint8), outputs[1][name].view(torch.uint8)), name
     case.check(outputs[1], False)
-    for fast, trace in enumerate(traces.cpu()):
+    for trace in traces.cpu():
         events = decode(trace)
         for stage in ("Activation", "ActivationGrad"):
             activations = [e for e in events if e.stage == stage]
@@ -256,8 +256,7 @@ def test_saved_activation_matches_generic():
             assert {e.x for e in activations} == {0, 1}
             for e in activations:
                 assert not e.issue
-                assert e.panel_simd == (stage == "Activation" and e.x == 0)
-                assert e.saved_full == (stage == "ActivationGrad" and fast == 1 and e.x == 0)
+                assert e.panel_simd == (e.x == 0) and not e.saved_full
 
 
 @pytest.mark.parametrize("clamp", [[], ["--swiglu-limit", "1"]])
@@ -290,8 +289,7 @@ def test_saved_activation_timer(clamp):
         for stage in ("Activation", "ActivationGrad"):
             work = [e for e in events if e.stage == stage and e.slot == slot]
             assert sorted((e.x, e.y) for e in work) == [(r, j) for r in range(2) for j in range(2)]
-            assert all(not e.issue and e.panel_simd == (stage == "Activation" and e.x == 0) for e in work)
-            assert all(e.saved_full == (stage == "ActivationGrad" and not clamp and e.x == 0) for e in work)
+            assert all(not e.issue and not e.saved_full and e.panel_simd == (e.x == 0) for e in work)
         tokens = [e for e in events if e.stage == "PackDyTokens" and e.slot == slot]
         assert sorted((e.x, e.y) for e in tokens) == [(b, s) for b in range(2) for s in range(8)]
         assert all(not e.issue and e.panel_simd and e.lane == ("AIV1" if slot == -1 else "AIV0") for e in tokens)

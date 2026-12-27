@@ -3,6 +3,7 @@
 #include <ascend/sync.hpp>
 #include <scheduler/mega_moe_grad.hpp>
 #include <simd/activation.hpp>
+#include <simd/activation_grad.hpp>
 #include <simd/mx_dy.hpp>
 #include <simd/mx_panel.hpp>
 #include <simd/mx_tokens.hpp>
@@ -517,19 +518,19 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
     auto gate = e.gate ? e.gate + uint64_t(b) * B * 2 * e.width : get_ptr<uint16_t>(0);
     auto prob = e.shared ? get_ptr<float>(0) : e.prob + b * B;
     const auto limit = a.config.activation_clamp;
-    const bool use_simd = !kBackward && full && gate;
-    const bool saved_full = kBackward && full && gate && limit == __builtin_inff();
-    if (use_simd)
-        simd::activation(gate, prob, tmp, e.width, j, limit);
-    else if (saved_full)
-        asc_vf_call<vf_stripe<kBackward, true>>(cce::dim3(B), gate, get_ptr<float>(0), prob, get_ptr<float>(p.du),
-                                                get_ptr<float>(p.partial), tmp, n, e.width, j, limit);
-    else
+    const bool use_simd = full && gate;
+    if (use_simd) {
+        if constexpr (kBackward)
+            simd::activation_grad(gate, prob, get_ptr<float>(p.du), get_ptr<float>(p.partial), tmp, e.width, j, limit);
+        else
+            simd::activation(gate, prob, tmp, e.width, j, limit);
+    } else {
         asc_vf_call<vf_stripe<kBackward>>(cce::dim3(B), gate, get_ptr<float>(p.gate), prob, get_ptr<float>(p.du),
                                           get_ptr<float>(p.partial), tmp, n, e.width, j, limit);
+    }
     flush();
     timer.end(kBackward ? timing::kActivationGrad : timing::kActivation, e.trace_slot(),
-              b | (use_simd ? timing::kActivationSimd : saved_full ? timing::kSavedFull : 0u), j);
+              use_simd ? b | timing::kActivationSimd : b, j);
     if constexpr (!kBackward) {
         timer.begin();
         const auto dst = p.us + j * mx_bytes(B * B);
