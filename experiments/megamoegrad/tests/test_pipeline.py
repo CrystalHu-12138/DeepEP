@@ -28,6 +28,7 @@ unsigned asc_atomic_add(unsigned* p, unsigned n) { auto v = *p; *p += n; return 
 
 CHECK = """
 #include <scheduler/mega_moe_grad.hpp>
+#include <algorithm>
 #include <cassert>
 #include <set>
 #include <tuple>
@@ -55,6 +56,94 @@ struct PackTimer {
     }
 };
 // PACK_INPUT
+
+// Real private return queues, dispatch and DMA replaced by completion words.
+namespace deep_ep::mega_moe_grad::pipeline {
+struct CommTimer {
+    std::vector<std::pair<unsigned, unsigned>> events;
+    unsigned returned[18]{};
+    bool dp[18]{}, dx[18]{};
+    void begin() { assert(!busy); }
+    void end(unsigned stage, unsigned slot, unsigned x, unsigned y) {
+        assert(!busy);
+        events.emplace_back(stage, slot);
+        if (stage == timing::kPutDp) dp[slot] = true;
+        if (stage == timing::kPutDx) dx[slot] = true;
+        if (stage == timing::kPutDw1) ++returned[slot];
+    }
+};
+void send_weight(const KernelArgs&, const Workspace&, unsigned, unsigned, CommTimer&) {}
+void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned b, CommTimer& timer) {
+    assert(b == 0 && !e.block[b].arrived);
+    if (!e.replica) {
+        const auto rep = e.slot + e.local;
+        assert(timer.dp[rep] && timer.dx[rep]);
+        assert(Expert(a, w, rep).block[0].packed == 1);
+        // Replica 1 receives its final dX shard during the first dW1 return.
+        // All other homes can open with both dW1 windows still outstanding.
+        assert(timer.returned[rep] == (e.slot == 1 ? 1u : 0u));
+    }
+    e.block[b].arrived = e.workers - (e.slot == e.local + 1);
+    e.block[b].dx = kDxShards - (e.slot == e.local + 1);
+    e.block[b].dp = 1;
+    if (e.replica) std::fill_n(e.dw_done, 6, 1u);
+}
+void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i) {
+    if (e.slot == e.local && part == kDw2 && i == 0)
+        Expert(a, w, e.local + 1).block[0].arrived = e.workers;
+    if (e.slot == e.local + 1 && part == kDw1 && i == 0)
+        e.block[0].dx = kDxShards;
+}
+bool expired(const KernelArgs&, const Workspace&, uint64_t) { assert(false); return true; }
+// RETURNS
+// COMMUNICATE
+}
+
+void check_pack_first(unsigned local) {
+    block_idx = 0;
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = c.intermediate_hidden = B;
+    c.num_local_experts = local;
+    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = 2 * local * B;
+    c.num_aic = kPackShards;
+    c.num_ranks = 2;
+    a.gate = a.dw1 = a.dw2 = 512;
+    Workspace w(a);
+    std::vector<uint32_t> controls(w.arena.control_bytes / 4);
+    std::vector<uint32_t> starts(2 * local + 1);
+    for (unsigned i = 0; i <= 2 * local; ++i) starts[i] = i * B;
+    a.scratch = uint64_t(controls.data());
+    a.peers[0] = uint64_t(starts.data()) - w.expert_start.offset;
+    CommTimer timer;
+    communicate(a, w, timer);
+    const auto& log = timer.events;
+    // Skip the missing stripe in replica 1, then yield to a ready return
+    // before replica 3. The first return releases the missing stripe.
+    assert(log.at(0) == std::make_pair(unsigned(timing::kPackDy), local));
+    assert(log.at(3) == std::make_pair(unsigned(timing::kPackDy), local + 2));
+    assert(log.at(6) == std::make_pair(unsigned(timing::kPutDw2), local));
+    assert(log.at(7) == std::make_pair(unsigned(timing::kPackDy), local + 1));
+    // Home 0's input overtakes the independent dW1 returns of replica 0.
+    auto find_event = [&](unsigned stage, unsigned slot) {
+        return std::find(log.begin(), log.end(), std::make_pair(stage, slot));
+    };
+    assert(find_event(timing::kPutDx, local) < find_event(timing::kPackDy, 0));
+    assert(find_event(timing::kPackXTokens, 0) < find_event(timing::kPutDw1, local));
+    for (unsigned s = 0; s < 2 * local; ++s) {
+        Expert e(a, w, s);
+        assert(e.block[0].packed == 1);
+        assert(timer.returned[s] == (e.replica ? 2u : 0u));
+        std::vector<unsigned> stages;
+        for (auto [stage, slot] : log) if (slot == s) stages.push_back(stage);
+        std::vector<unsigned> expected{timing::kPackDy, timing::kPackDyTokens, timing::kPackXTokens};
+        if (e.replica) expected.insert(expected.end(), {timing::kPutDw2, timing::kPutDw2});
+        expected.insert(expected.end(), {timing::kPutDp, timing::kPutDx});
+        if (e.replica) expected.insert(expected.end(), {timing::kPutDw1, timing::kPutDw1});
+        if (s == local + 1) std::swap(expected[6], expected[7]);
+        assert(stages == expected);
+    }
+}
 
 void check(unsigned h, unsigned i, unsigned local, unsigned rows, unsigned workers, bool saved, bool shared) {
     KernelArgs a{};
@@ -184,6 +273,7 @@ void check_sparse_layout() {
 }
 
 int main() {
+    for (unsigned local : {4u, 8u, 9u}) check_pack_first(local);
     Returns r{};
     assert(r.can_open_home());
     r.jobs[kDw1].init(28);
@@ -220,12 +310,14 @@ class PipelineTest(unittest.TestCase):
             start = source.index("template <typename Timer>\n__aicore__ inline void pack_input(")
             pack_input = source[start : source.index("\n}", start) + 2]
             comm = (ROOT / "csrc/comm/mega_moe_grad.hpp").read_text()
-            release = comm[comm.index("struct Returns {"):comm.index("    __aicore__ bool complete(const Expert& e)")]
-            pack_input += release + "};"
+            returns = comm[comm.index("struct Returns {") : comm.index("__aicore__ inline bool expired")]
+            start = comm.index("template <typename Timer>\n__aicore__ inline void communicate(")
+            communicate = comm[start : comm.index("\n}", start) + 2]
+            check = CHECK.replace("// RETURNS", returns).replace("// COMMUNICATE", communicate)
             exe = root / "queue"
             subprocess.run(
                 ["c++", "-std=c++17", "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
-                input=CHECK.replace("// PACK_INPUT", pack_input),
+                input=check.replace("// PACK_INPUT", pack_input),
                 text=True,
                 check=True,
             )

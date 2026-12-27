@@ -190,7 +190,7 @@ struct Returns {
     }
 
     template <typename Timer>
-    __aicore__ bool issue(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer)
+    __aicore__ bool issue_input(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer)
     {
         // Only AIV0 schedules routed input packs. Do not block individual
         // workers on missing stripes: other return windows must make progress.
@@ -202,6 +202,12 @@ struct Returns {
             pack_input(a, w, e, b, i % kPackShards, timer);
             return true;
         }
+        return false;
+    }
+
+    template <typename Timer>
+    __aicore__ bool issue_return(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer)
+    {
         for (uint32_t part = 0; part < 4; ++part) {
             auto& job = jobs[part];
             for (uint32_t mask = job.bits; mask; mask &= mask - 1) {
@@ -248,10 +254,24 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
         const uint32_t count = local - first < kSlotsPerWindow ? local - first : kSlotsPerWindow;
         Returns queue[2 * kSlotsPerWindow]{};
         uint32_t done = 0, opened = 0;
+        // Only replicas are unlocked initially. Drop exhausted inputs from the
+        // priority scan so long dW tails do not repeatedly probe every slot.
+        uint32_t pending = all(count), burst = 0;
         uint64_t start = asc_get_system_cycle();
         while (done != all(2 * count)) {
             bool progress = false;
-            for (uint32_t i = 0; i < 2 * count; ++i) {
+            // After two preferred packs allow one pass in original slot order.
+            // A missing stripe never prevents another slot from returning data.
+            for (uint32_t mask = burst < 2 ? pending : 0; mask; mask &= mask - 1) {
+                const uint32_t i = __builtin_ctz(mask);
+                Expert e(a, w, first + (i < count ? local + i : i - count));
+                auto& q = queue[i];
+                if (!q.complete(e)) progress = q.issue_input(a, w, e, timer);
+                if (!q.inputs.bits) pending &= ~(1u << i);
+                if (progress) break;
+            }
+            burst = progress ? burst + 1 : 0;
+            for (uint32_t i = 0; !progress && i < 2 * count; ++i) {
                 if ((done & (1u << i)) || (i >= count && !(opened & (1u << (i - count))))) continue;
                 Expert e(a, w, first + (i < count ? local + i : i - count));
                 const bool complete = queue[i].complete(e);
@@ -259,15 +279,16 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                     Expert home(a, w, first + i);
                     for (uint32_t b = 0; b < home.blocks; ++b) dispatch(a, w, home, b, timer);
                     opened |= 1u << i;
+                    pending |= 1u << (count + i);
                     progress = true;
                 }
                 if (complete) {
                     done |= 1u << i;
                     progress = true;
                 } else if (!progress) {
-                    progress = queue[i].issue(a, w, e, timer);
+                    progress = queue[i].issue_input(a, w, e, timer) || queue[i].issue_return(a, w, e, timer);
                 }
-                if (progress) break;
+                if (!queue[i].inputs.bits) pending &= ~(1u << i);
             }
             if (progress)
                 start = asc_get_system_cycle();

@@ -101,6 +101,32 @@ class TimerTest(unittest.TestCase):
             self.assertEqual([r["implementation"] for r in rows], ["SIMD", "SIMT", "SIMD", "SIMD"] + ["SIMT", "SIMT", "SIMD", "SIMT"])
             self.assertTrue(all((r["x"], r["y"], r["category"]) == ("3", "7", "completion") for r in rows))
 
+    def test_pack_first_interleaved_returns(self):
+        # Home 0 packs after replica 8's dX but before its dW1 finishes.
+        events = [
+            ("PutDw2", 8, 2, 128),
+            ("PutDp", 8, 3, 256),
+            ("PutDx", 8, 3, 256),
+            ("GetPair", 0, 3, 256),
+            ("PackDy", 0, 3 | timer.PANEL_SIMD, 5),
+            ("PackDyTokens", 0, 3 | timer.PANEL_SIMD, 5),
+            ("PackXTokens", 0, 3 | timer.PANEL_SIMD, 5),
+            ("PutDw1", 8, 6, 128),
+        ]
+        raw = np.zeros((3, 2 + len(events), 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[1, 0, 1] = len(events)
+        ids = {stage: code for code, stage in timer.NAMES.items()}
+        for n, (stage, slot, x, y) in enumerate(events):
+            raw[1, n + 2] = 120 + 90 * n, 180 + 90 * n, (slot << 32) | ids[stage], (y << 32) | x
+        decoded = [e for e in timer.decode(raw) if e.stage != "Kernel"]
+        self.assertEqual([(e.stage, e.slot, e.x, e.y) for e in decoded],
+                         [(stage, slot, x & ~timer.PANEL_SIMD, y) for stage, slot, x, y in events])
+        for e in decoded:
+            self.assertEqual((e.lane, timer._track(e), timer._family(e)[1]), ("AIV0", 1, "completion"))
+
     def test_routed_pack_and_cast_shards(self):
         for lane in ("AIV0", "AIV1"):
             for stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
