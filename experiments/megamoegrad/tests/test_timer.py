@@ -24,6 +24,12 @@ else:
 
 
 class TimerTest(unittest.TestCase):
+    def test_interleaved_home(self):
+        for stage, slot in (("PutDx", 8), ("GetPair", 0), ("PutDw1", 8)):
+            e = timer.Event(0, "pipeline", 31, "AIV0", 1, stage, slot, 3, 128, 100, 150, False)
+            self.assertEqual(timer._family(e)[1], "completion")
+            self.assertEqual((timer._details(e)["m_block"], timer._details(e)["rows"]), (3, 128))
+
     def test_dp_path(self):
         raw = np.zeros((3, 4, 4), dtype=np.int64)
         raw[:, 0] = timer.PROTOCOL, 0, 100, 900

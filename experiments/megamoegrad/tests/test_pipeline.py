@@ -184,6 +184,19 @@ void check_sparse_layout() {
 }
 
 int main() {
+    Returns r{};
+    assert(r.can_open_home());
+    r.jobs[kDw1].init(28);
+    r.jobs[kDw2].init(14);
+    assert(r.can_open_home());
+    for (auto pending : {&r.inputs, &r.jobs[kDp], &r.jobs[kDx]}) {
+        pending->init(65);
+        for (unsigned n = 0; n < 65; ++n) {
+            assert(!r.can_open_home());
+            pending->pop(pending->bits);
+        }
+        assert(r.can_open_home());
+    }
     check_sparse_layout();
     check(3584, 1792, 8, 2048, 32, true, false);
     check(3584, 1792, 8, 4096, 32, true, true);
@@ -206,6 +219,9 @@ class PipelineTest(unittest.TestCase):
             source = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
             start = source.index("template <typename Timer>\n__aicore__ inline void pack_input(")
             pack_input = source[start : source.index("\n}", start) + 2]
+            comm = (ROOT / "csrc/comm/mega_moe_grad.hpp").read_text()
+            release = comm[comm.index("struct Returns {"):comm.index("    __aicore__ bool complete(const Expert& e)")]
+            pack_input += release + "};"
             exe = root / "queue"
             subprocess.run(
                 ["c++", "-std=c++17", "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],

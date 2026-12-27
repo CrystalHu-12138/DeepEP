@@ -165,6 +165,14 @@ struct Returns {
     Window jobs[4];
     bool initialized = false;
 
+    // Call after complete() initializes the sliding windows. PutDx for
+    // every block implies C5 retirement, hence all readers of the packed
+    // W1/W2 alias are done. C4/C6 and PutDw use separate panel/dW storage.
+    __aicore__ bool can_open_home() const
+    {
+        return !(inputs.bits | jobs[kDp].bits | jobs[kDx].bits);
+    }
+
     __aicore__ bool complete(const Expert& e)
     {
         if (!e.blocks) return true;
@@ -239,21 +247,24 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
     for (uint32_t first = 0; first < local; first += kSlotsPerWindow) {
         const uint32_t count = local - first < kSlotsPerWindow ? local - first : kSlotsPerWindow;
         Returns queue[2 * kSlotsPerWindow]{};
-        uint32_t done = 0;
+        uint32_t done = 0, opened = 0;
         uint64_t start = asc_get_system_cycle();
         while (done != all(2 * count)) {
             bool progress = false;
             for (uint32_t i = 0; i < 2 * count; ++i) {
-                if ((done & (1u << i)) || (i >= count && !(done & (1u << (i - count))))) continue;
+                if ((done & (1u << i)) || (i >= count && !(opened & (1u << (i - count))))) continue;
                 Expert e(a, w, first + (i < count ? local + i : i - count));
-                if (queue[i].complete(e)) {
-                    if (i < count) {
-                        Expert home(a, w, first + i);
-                        for (uint32_t b = 0; b < home.blocks; ++b) dispatch(a, w, home, b, timer);
-                    }
+                const bool complete = queue[i].complete(e);
+                if (i < count && !(opened & (1u << i)) && queue[i].can_open_home()) {
+                    Expert home(a, w, first + i);
+                    for (uint32_t b = 0; b < home.blocks; ++b) dispatch(a, w, home, b, timer);
+                    opened |= 1u << i;
+                    progress = true;
+                }
+                if (complete) {
                     done |= 1u << i;
                     progress = true;
-                } else {
+                } else if (!progress) {
                     progress = queue[i].issue(a, w, e, timer);
                 }
                 if (progress) break;
