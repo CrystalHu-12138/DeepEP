@@ -106,7 +106,7 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
     Trace t{a, w, groups, std::vector<bool>(8 * 12 * w.weight_elements / chunk)};
     for (block_idx = 0; block_idx < workers; ++block_idx) {
         Returns q[8]{};
-        bool diverted = false;
+        uint32_t diverted = 0;
         for (unsigned j = 0; j < 8; ++j) {
             Expert e(a, w, 8 + j);
             assert(!q[j].complete(a, w, e));

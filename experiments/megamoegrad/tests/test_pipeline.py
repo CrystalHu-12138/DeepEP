@@ -199,7 +199,7 @@ void check_peer_rotation(unsigned count) {
             unsigned probe = offset ? offset : 1;
             Expert other(a, w, 8 + probe);
             CommTimer timer;
-            bool diverted = false;
+            uint32_t diverted = 0;
             auto issue = [&] { return q[0].issue_return(a, w, e, timer, count - 1, diverted); };
             // The alternate must not promote an unready primary or skip
             // a missing column. Equal owners and pending packs also fall back.
@@ -217,11 +217,13 @@ void check_peer_rotation(unsigned count) {
             q[probe].inputs.pop(1);
             assert(issue() && diverted == bool(offset));
             assert(timer.events.back().second == 8 + offset);
+            assert(issue() && diverted == (offset ? 2u : 0u));
+            assert(timer.events.back().second == 8 + offset);
             assert(issue() && !diverted && timer.events.back().second == 8);
             for (unsigned j = 0; j < count; ++j) {
                 Expert current(a, w, 8 + j);
                 while (q[j].jobs[part].bits) {
-                    const bool owed = diverted;
+                    const bool owed = diverted == 2;
                     assert(q[j].issue_return(a, w, current, timer, count - 1 - j, diverted));
                     assert(!owed || (!diverted && timer.events.back().second == 8 + j));
                     assert(timer.events.size() <= count * n);

@@ -246,7 +246,7 @@ struct Returns {
 
     template <typename Timer>
     __aicore__ bool issue_return(const KernelArgs& a, const Workspace& w, const Expert& e, Timer& timer,
-                                 uint32_t replicas_ahead, bool& diverted)
+                                 uint32_t replicas_ahead, uint32_t& diverted)
     {
         for (uint32_t part = 0; part < 4; ++part) {
             auto& job = jobs[part];
@@ -260,17 +260,17 @@ struct Returns {
                     const uint32_t group = block_idx & 3u;
                     const uint32_t delta = group <= replicas_ahead ? group : (group & 1u);
                     Returns* next = delta && replicas_ahead ? this + delta : nullptr;
-                    if (!diverted && next && a.config.num_ranks > 2 && next->initialized && !next->inputs.bits &&
+                    if (diverted < 2 && next && a.config.num_ranks > 2 && next->initialized && !next->inputs.bits &&
                         next->jobs[part].bits && next->dw_peer != dw_peer) {
                         Expert other(a, w, e.slot + delta);
                         const uint32_t bits = next->jobs[part].bits;
                         if (dw_ready(other, part, next->dw_index(part, bits))) {
                             next->submit(a, w, other, timer, part, bits);
-                            diverted = true;
+                            ++diverted;
                             return true;
                         }
                     }
-                    diverted = false;
+                    diverted = 0;
                 } else {
                     const uint32_t i = job.index(mask);
                     if (part == kDp ? !load(&e.block[i].dp) : load(&e.block[i].dx) != kDxShards) continue;
@@ -315,7 +315,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
         const uint32_t count = local - first < kSlotsPerWindow ? local - first : kSlotsPerWindow;
         Returns queue[2 * kSlotsPerWindow]{};
         uint32_t done = 0, opened = 0;
-        bool diverted = false;
+        uint32_t diverted = 0;
         // Only replicas are unlocked initially. Drop exhausted inputs from the
         // priority scan so long dW tails do not repeatedly probe every slot.
         uint32_t pending = all(count), burst = 0;

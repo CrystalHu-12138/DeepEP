@@ -193,9 +193,9 @@ class TimerTest(unittest.TestCase):
 
     def _check_rotation(self, core):
         # Keep the selected replica, logical window and physical stripe together.
-        slots = (8 + core, 8) if core else (8,)
-        events = [(stage, slot, x) for stage, x in (("PutDw2", 13), ("PutDw1", 27)) for slot in slots]
-        raw = np.zeros((12, 6, 4), dtype=np.int64)
+        slots = ((8 + core, 4), (8 + core, 0), (8, 0)) if core else ((8, 0),)
+        events = [(stage, slot, x - d) for stage, x in (("PutDw2", 13), ("PutDw1", 27)) for slot, d in slots]
+        raw = np.zeros((12, 2 + len(events), 4), dtype=np.int64)
         raw[:, 0] = timer.PROTOCOL, 0, 100, 900
         raw[:, 1, 1] = range(12)
         raw[:, 1, 2] = 1
