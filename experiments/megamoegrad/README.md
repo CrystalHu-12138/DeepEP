@@ -64,6 +64,8 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out, timer
 
 完整 256 行块使用 SIMD 双缓冲，`PackUTokens`、`PackZTokens` 每次处理 128 行 × 64 列，横向 `PackZ` 每次处理 64 行 × 128 列。三者都计到写回完成。尾块走 SIMT 补零，`PackUTokens` 计到写回完成，两个 Z 量化任务记录下发区间。原始 x 的第 31 位标记 SIMD，离线解析后 x 仍为行块号。时间线和逐核 CSV 的 `implementation` 标记实际路径。
 
+路由专家在 AIV0 打包输入，共享专家在 AIV1 打包输入。`PackDy` 按 128 行 × 128 列重排已量化的 256 行满块，尾块用 SIMT 补齐。`PackDy`、重算时的 `PackX` 和所需的 `PackDyTokens`、`PackXTokens` 分别计到写回完成，坐标为行块号和分片号。解析器保留旧版 `ISSUE` 记录的下发语义。
+
 TopK 为 8 且 H 为 64 的倍数时，`AIV_COMBINE` 计时到两个 SIMD 槽全部写回完成。GatherDp 在进入 Combine 前完成，dW 在 Combine 写回后复用 UB。其他配置的 `AIV_COMBINE_ISSUE` 记录 SIMT 下发区间。
 
 `ISSUE` 记录标量侧下发区间。Cube 从输入就绪屏障后计到 GEMM 调用返回，后续 `retire` 的写回同步和发布不计入该区间。已有完成点的 Vector 和通信任务计至原有完成点。AIV0 的 `AIV_METADATA` 覆盖整个元数据构建，包含内部等待。AIC 的 `AIC_END_SYNC` 对应计算结束后的 `SyncReturns`，多卡回收阶段另记 `AIC_RETIRE_SYNC`。

@@ -2,6 +2,7 @@
 
 #include <ascend/sync.hpp>
 #include <scheduler/mega_moe_grad.hpp>
+#include <simd/mx_dy.hpp>
 #include <simd/mx_panel.hpp>
 #include <simd/mx_tokens.hpp>
 #include <simt_api/asc_simt.h>
@@ -550,13 +551,21 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
     uint32_t n = e.count(b), pitch = w.pair.stride_bytes;
     uint64_t pair = e.shared ? w.pair.address(a.local_base(), b * B) : p.pair;
     uint64_t d = pair + mx_bytes(e.h);
+    static_assert(B == 256);
+    const bool full = n == B && !(e.h % 128);
     timer.begin();
-    pack<false>(d, p.d, Format::kPair, n, e.h, B, idx, kPackShards, 0, pitch);
-    timer.issue(timing::kPackDy, e.trace_slot(), b, idx);
+    if (full)
+        simd::pack_mx_dy(get_ptr<uint8_t>(d), get_ptr<uint8_t>(p.d), e.h, pitch, idx, kPackShards);
+    else
+        pack<false>(d, p.d, Format::kPair, n, e.h, B, idx, kPackShards, 0, pitch);
+    // Input packers share UB. Retire DMA and SIMT before switching producers.
+    flush();
+    timer.end(timing::kPackDy, e.trace_slot(), full ? b | timing::kPanelSimd : b, idx);
     if (e.recompute) {
         timer.begin();
         pack<false>(pair, p.xh, Format::kPair, n, e.h, B, idx, kPackShards, 0, pitch);
-        timer.issue(timing::kPackX, e.trace_slot(), b, idx);
+        flush();
+        timer.end(timing::kPackX, e.trace_slot(), b, idx);
     }
     if (e.dw2) {
         timer.begin();
@@ -564,7 +573,8 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
             pack<true>(d, p.ds, Format::kPair, e.h, n, B, idx, kPackShards, 0, pitch);
         else
             simd::pack_mx_tokens<B>(get_ptr<uint8_t>(d), get_ptr<uint8_t>(p.ds), e.h, n, pitch, idx, kPackShards);
-        timer.issue(timing::kPackDyTokens, e.trace_slot(), b, idx);
+        flush();
+        timer.end(timing::kPackDyTokens, e.trace_slot(), e.shared ? b : b | timing::kPanelSimd, idx);
     }
     if (e.dw1) {
         timer.begin();
@@ -572,9 +582,9 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
             pack<true>(a.x + uint64_t(b) * B * e.h * 2, p.xs, Format::kBfloat16, e.h, n, 128, idx, kPackShards);
         else
             simd::pack_mx_tokens<128>(get_ptr<uint8_t>(pair), get_ptr<uint8_t>(p.xs), e.h, n, pitch, idx, kPackShards);
-        timer.issue(timing::kPackXTokens, e.trace_slot(), b, idx);
+        flush();
+        timer.end(timing::kPackXTokens, e.trace_slot(), e.shared ? b : b | timing::kPanelSimd, idx);
     }
-    flush();
     if (last(&e.block[b].packed, kPackShards)) asc_atomic_add(&e.state->input, 1u);
 }
 

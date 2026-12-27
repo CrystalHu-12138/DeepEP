@@ -54,17 +54,27 @@ void asc_copy_ub2gm_align(uint8_t* dst, uint8_t* src, unsigned n, unsigned bytes
                           unsigned dst_stride, unsigned src_stride) {
     for (unsigned i = 0; i < n; ++i) memcpy(dst + i * dst_stride, src + i * src_stride, bytes);
 }
+vector_uint8_t asc_loadalign(uint8_t* ptr) {
+    vector_uint8_t v;
+    memcpy(v.data(), ptr, 256);
+    return v;
+}
+vector_uint32_t asc_gather(uint32_t* src, vector_uint32_t index, vector_bool mask) {
+    return map_lanes<vector_uint32_t>([&](unsigned i) { return mask[i] ? src[index[i]] : 0; });
+}
 void asc_loadalign_deintlv(vector_float& even, vector_float& odd, float* x) {
     for (unsigned i = 0; i < 64; ++i) {
         even[i] = x[2 * i];
         odd[i] = x[2 * i + 1];
     }
 }
-void asc_deintlv(vector_float& even, vector_float& odd, vector_float a, vector_float b) {
-    for (unsigned i = 0; i < 64; ++i) {
-        auto& v = i < 32 ? a : b;
-        even[i] = v[2 * (i % 32)];
-        odd[i] = v[2 * (i % 32) + 1];
+template<class V>
+void asc_deintlv(V& even, V& odd, V a, V b) {
+    unsigned half = a.size() / 2;
+    for (unsigned i = 0; i < a.size(); ++i) {
+        auto& v = i < half ? a : b;
+        even[i] = v[2 * (i % half)];
+        odd[i] = v[2 * (i % half) + 1];
     }
 }
 vector_uint32_t asc_reduce_max_datablock(vector_uint32_t x, vector_bool mask) {
@@ -221,6 +231,47 @@ void check_stripe(bool sweep = false) {
     }
 }
 
+void check_dy(unsigned hidden, unsigned shards, unsigned padding = 0) {
+    const unsigned width = hidden + hidden / 32, pitch = ((2 * width + 31) & ~31u) + padding;
+    std::mt19937 rng(hidden + shards);
+    std::vector<uint8_t> pair(256 * pitch);
+    for (auto& v : pair) v = rng();
+    auto src = pair.data() + width;
+    // Every exponent byte occurs for each group. No decoding, including 0 and 255.
+    for (unsigned r = 0; r < 256; ++r)
+        for (unsigned j = 0; j < hidden / 32; ++j) src[r * pitch + hidden + j] = r + 17 * j;
+    std::vector<uint8_t> expected(256 * width, 0), out(expected.size() + 64, 0xa5);
+    for (unsigned s = 0; s < shards; ++s)
+        for (unsigned i = 0; i < 256; ++i) {
+            threadIdx.x = i;
+            vf_pack<false>(src, nullptr, expected.data(), Format::kPair, 256, hidden, pitch, 256, s, shards);
+        }
+    // Keep the communication and token events live while reusing both dY slots.
+    for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull}) {
+        e->notify(0);
+        e->notify(1);
+    }
+    memset(ub, 0x5a, sizeof(ub));
+    for (unsigned s = shards; s--;) {
+        deep_ep::mega_moe_grad::simd::pack_mx_dy(src, out.data() + 32, hidden, pitch, s, shards);
+        for (auto e : {kUbEmpty, kInputFull, kOutputFull})
+            for (unsigned i = 0; i < 8; ++i) assert(e.set[i] == (i < 2));
+        for (unsigned i = 0; i < sizeof(ub); ++i)
+            if (i < 16 * 1024 || i >= 89 * 1024) assert(ub[i] == 0x5a);
+        for (unsigned i = 0; i < expected.size(); ++i) {
+            unsigned tile = i / (256 * 132), offset = i % (256 * 132);
+            unsigned part = offset < 256 * 128 ? (offset / 4096) % 2 : (offset - 256 * 128) / 512;
+            unsigned owner = (tile + part * (hidden / 128)) % shards;
+            assert(out[32 + i] == (owner >= s ? expected[i] : 0xa5));
+        }
+    }
+    for (unsigned i = 0; i < 32; ++i) assert(out[i] == 0xa5 && out[32 + expected.size() + i] == 0xa5);
+    for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull}) {
+        e->wait(0);
+        e->wait(1);
+    }
+}
+
 template<unsigned Tile>
 void check_tokens(unsigned hidden, unsigned rows, unsigned shards) {
     unsigned width = hidden + hidden / 32;
@@ -251,6 +302,10 @@ void check_tokens(unsigned hidden, unsigned rows, unsigned shards) {
 }
 
 int main() {
+    check_dy(256, 8);
+    check_dy(768, 3, 64);
+    check_dy(3584, 8);
+    check_dy(3584, 1, 32);
     for (unsigned n : {1u, 31u, 32u, 33u, 127u, 128u, 129u, 255u, 256u}) {
         check_tokens<128>(256, n, 8);
         check_tokens<256>(768, n, 3);
@@ -292,10 +347,11 @@ class MxPackTest(unittest.TestCase):
             "reinterpret_cast<__ubuf__ uint8_t*>(16384 + slot * bytes)", "ub + 16384 + slot * bytes"
         )
         mock_simd = (ROOT / "tests/mx_weight_mock.hpp").read_text()
-        panel = (ROOT / "csrc/simd/mx_panel.hpp").read_text()
-        mx += panel[panel.index("namespace deep_ep") :].replace(
-            "reinterpret_cast<__ubuf__ uint8_t*>(base + slot * bytes)", "ub + base + slot * bytes"
-        )
+        for header in ("mx_panel.hpp", "mx_dy.hpp"):
+            panel = (ROOT / "csrc/simd" / header).read_text()
+            mx += panel[panel.index("namespace deep_ep") :].replace(
+                "reinterpret_cast<__ubuf__ uint8_t*>(base + slot * bytes)", "ub + base + slot * bytes"
+            )
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "pack"
             subprocess.run(

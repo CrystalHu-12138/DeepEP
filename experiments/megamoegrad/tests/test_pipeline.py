@@ -18,7 +18,8 @@ constexpr unsigned DSB_DDR = 0;
 uint32_t block_idx;
 unsigned asc_get_sub_block_id() { return 0; }
 uint64_t asc_get_system_cycle() { return 0; }
-void asc_sync() {}
+bool busy;
+void asc_sync() { busy = false; }
 void asc_sync_data_barrier(unsigned) {}
 template <class T> T asc_load_dev(T* p) { return *p; }
 template <class T> void asc_store_dev(T* p, T value) { *p = value; }
@@ -33,6 +34,27 @@ CHECK = """
 #include <vector>
 using namespace deep_ep::mega_moe_grad;
 using namespace deep_ep::mega_moe_grad::pipeline;
+
+// Keep each pack busy until the real pipeline flush retires it.
+enum class Format { kPair, kBfloat16 };
+bool simd_path;
+template<bool Dw, class... T> void pack(T...) { busy = true; simd_path = false; }
+namespace simd {
+    template<class... T> void pack_mx_dy(T...) { busy = simd_path = true; }
+    template<unsigned Tile, class... T> void pack_mx_tokens(T...) { busy = simd_path = true; }
+}
+struct PackTimer {
+    std::vector<unsigned> stages;
+    void begin() { assert(!busy); }
+    void end(unsigned stage, int slot, unsigned x, unsigned y) {
+        assert(!busy && bool(x & timing::kPanelSimd) == simd_path);
+        assert((x & ~timing::kPanelSimd) <= 1 && y < kPackShards);
+        if (stage == timing::kPackDyTokens || stage == timing::kPackXTokens)
+            assert(simd_path == (slot != -1));
+        stages.push_back(stage);
+    }
+};
+// PACK_INPUT
 
 void check(unsigned h, unsigned i, unsigned local, unsigned rows, unsigned workers, bool saved, bool shared) {
     KernelArgs a{};
@@ -58,6 +80,24 @@ void check(unsigned h, unsigned i, unsigned local, unsigned rows, unsigned worke
     assert(e.panel(blocks - 1).end <= a.scratch + w.arena.next);
     assert(e.panel(0).end == e.panels + e.stride && e.stride % 512 == 0);
     assert(e.dw1 && bool(e.dw2) == !shared);
+    for (unsigned mask = shared ? 0 : 3; mask < 4; ++mask) {
+        Expert input = e;
+        input.dw1 = mask & 1 ? e.dw1 : nullptr;
+        input.dw2 = mask & 2 ? (shared ? e.dw1 : e.dw2) : nullptr;
+        std::vector<unsigned> stages{timing::kPackDy};
+        if (!saved) stages.push_back(timing::kPackX);
+        if (input.dw2) stages.push_back(timing::kPackDyTokens);
+        if (input.dw1) stages.push_back(timing::kPackXTokens);
+        for (unsigned b = 0; b < std::min(blocks, 2u); ++b) {
+            for (unsigned s = 0; s < kPackShards; ++s) {
+                PackTimer timer;
+                pack_input(a, w, input, b, s, timer);
+                assert(timer.stages == stages && !busy);
+                assert(e.block[b].packed == s + 1 && e.state->input == (s + 1 == kPackShards));
+            }
+            e.block[b].packed = e.state->input = 0;
+        }
+    }
     using Key = std::tuple<Op, unsigned, unsigned>;
     std::set<Key> expected;
     auto add = [&](Op op, unsigned m, unsigned n) {
@@ -163,10 +203,13 @@ class PipelineTest(unittest.TestCase):
             root = Path(tmp)
             (root / "c_api").mkdir()
             (root / "c_api/asc_simd.h").write_text(MOCK)
+            source = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
+            start = source.index("template <typename Timer>\n__aicore__ inline void pack_input(")
+            pack_input = source[start : source.index("\n}", start) + 2]
             exe = root / "queue"
             subprocess.run(
                 ["c++", "-std=c++17", "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
-                input=CHECK,
+                input=CHECK.replace("// PACK_INPUT", pack_input),
                 text=True,
                 check=True,
             )

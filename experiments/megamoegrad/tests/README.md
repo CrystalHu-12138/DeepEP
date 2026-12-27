@@ -8,7 +8,7 @@
 
 运行 `python experiments/megamoegrad/tests/test_combine.py` 可用 C++17 在 CPU 上逐位对比八路 SIMD Combine 和原 SIMT 路径，覆盖共享分支、跨面板、尾列、舍入中点、低 16 KiB 保留区和 dW 事件隔离。
 
-运行 `python experiments/megamoegrad/tests/test_mx_pack.py` 可逐字节对照 FP32 U/Z 的 token 方向量化和 Z 的横向量化，比较 SIMD 和 SIMT 的 NZ 数据与配对指数，并检查舍入中点、全零组、UB 上下界和事件回收。
+运行 `python experiments/megamoegrad/tests/test_mx_pack.py` 可逐字节对照 dY 横向重排、FP32 U/Z 的 token 方向量化和 Z 的横向量化，比较 SIMD 和 SIMT 的 NZ 数据与配对指数，并检查舍入中点、全零组、UB 上下界和事件回收。dY 用例覆盖 H 为 256、768、3584，逐分片检查写入区域和 256 种指数值。
 
 后续参考测试需要支持 `torch.float8_e4m3fn` 的 PyTorch、pytest 和 NumPy。CPU 用例不依赖 torch_npu，也不加载设备动态库。
 

@@ -68,6 +68,33 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(timer._details(legacy)["implementation"], "SIMT")
         self.assertEqual(timer._family(legacy), ("AIV_SWIGLU_PACK_Z", "completion"))
 
+    def test_input_pack_completions(self):
+        raw = np.zeros((3, 6, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[1:, 0, 1] = 4
+        for i, code in enumerate((0x40, 0x200, 0x80, 0x100)):
+            coords = (7 << 32) | 3
+            # Full routed block and a partial shared block with recompute.
+            flags = 0 if code == 0x200 else timer.PANEL_SIMD
+            raw[1, i + 2] = 100 + 90 * i, 180 + 90 * i, (5 << 32) | code, coords | flags
+            raw[2, i + 2] = 110 + 90 * i, 170 + 90 * i, code - (1 << 32), coords
+        packs = [e for e in timer.decode(raw) if e.stage != "Kernel"]
+        self.assertEqual([e.stage for e in packs], ["PackDy", "PackX", "PackDyTokens", "PackXTokens"] * 2)
+        for e in packs:
+            self.assertEqual(timer._family(e)[1], "completion")
+            self.assertEqual(timer._track(e), 1 if e.slot == 5 else 2)
+            details = timer._details(e)
+            self.assertEqual((details["m_block"], details["shard"]), (3, 7))
+            self.assertEqual(details["tile_lines"], 128 if e.stage == "PackXTokens" else 256)
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = [r for r in csv.DictReader(stream) if r["stage"] != "Kernel"]
+            self.assertEqual([r["implementation"] for r in rows], ["SIMD", "SIMT", "SIMD", "SIMD"] + ["SIMT"] * 4)
+            self.assertTrue(all((r["x"], r["y"], r["category"]) == ("3", "7", "completion") for r in rows))
+
     def test_routed_pack_and_cast_shards(self):
         for lane in ("AIV0", "AIV1"):
             for stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
@@ -76,6 +103,7 @@ class TimerTest(unittest.TestCase):
                 self.assertEqual(timer._details(event)["shard"], 7)
                 self.assertEqual(timer._details(event)["m_block"], 3)
                 self.assertEqual(timer._family(event)[1], "issue")
+                self.assertNotIn("implementation", timer._details(event))
                 if stage in ("PackXTokens", "PackDyTokens"):
                     self.assertEqual(timer._details(event)["tile_lines"], 128 if stage == "PackXTokens" else 256)
         for shard in range(4):

@@ -13,8 +13,9 @@ from typing import NamedTuple
 
 PROTOCOL = 0x4D470002
 ISSUE = 1 << 31
-PANEL_SIMD = 1 << 31  # In the x coordinate of U/Z packs.
-PANEL_STAGES = ("PackUTokens", "PackZTokens", "PackZ")
+PANEL_SIMD = 1 << 31  # In the x coordinate of input and U/Z packs.
+INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
+PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 CAPTURE_STEPS = 30
 DISCARD_STEPS = 5
 CYCLES_PER_US = 1000  # Ascend 950 DT system counter, independent of the Cube clock.
@@ -278,9 +279,12 @@ def _details(e):
             args.update(
                 implementation="SIMD" if e.panel_simd else "SIMT", tile_lines=128 if e.stage == "PackUTokens" else 256
             )
-    elif e.stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
+    elif e.stage in INPUT_PACKS:
         args.update(m_block=e.x, shard=e.y)
-        if e.stage in ("PackXTokens", "PackDyTokens"):
+        # Legacy issue records do not distinguish routed SIMD token packs.
+        if not e.issue:
+            args.update(implementation="SIMD" if e.panel_simd else "SIMT")
+        if not e.issue or e.stage in ("PackXTokens", "PackDyTokens"):
             args.update(tile_lines=128 if e.stage == "PackXTokens" else 256)
     elif e.stage in ("SendW1", "SendW2"):
         args.update(target_rank=e.x, replica=e.y)

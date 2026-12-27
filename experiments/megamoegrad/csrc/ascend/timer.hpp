@@ -58,7 +58,7 @@ enum Stage : uint32_t {
 
 constexpr uint64_t kProtocol = 0x4d470002;
 constexpr uint32_t kIssue = 1u << 31;
-// For U/Z packs only, x stores a block index plus the SIMD path flag.
+// Input and U/Z packs store the block index and SIMD path flag in x.
 constexpr uint32_t kPanelSimd = 1u << 31;
 constexpr int32_t kGlobal = -2, kSharedSlot = -1;
 
