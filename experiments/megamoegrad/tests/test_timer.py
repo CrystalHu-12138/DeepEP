@@ -60,6 +60,15 @@ class TimerTest(unittest.TestCase):
                 [(w, 64, path) for w in range(64) for path in ("SIMT", "SIMD")],
             )
 
+    def test_interleaved_weight_destinations(self):
+        for core in range(32):
+            for stage in ("SendW1", "SendW2"):
+                for i in range(8):
+                    j = i ^ (core & 1)
+                    event = timer.Event(0, "pipeline", core, "AIV0", i, stage, j, 3, j, 1, 2, False)
+                    details = timer._details(event)
+                    self.assertEqual((details["target_rank"], details["replica"]), (3, j))
+                    self.assertEqual(timer._family(event)[1], "completion")
 
     def test_dp_path(self):
         raw = np.zeros((3, 4, 4), dtype=np.int64)

@@ -274,12 +274,22 @@ __aicore__ inline bool expired(const KernelArgs& a, const Workspace& w, uint64_t
     return true;
 }
 
+__aicore__ inline uint32_t weight_slot(uint32_t ordinal, uint32_t core, uint32_t local)
+{
+    const uint32_t alternate = ordinal ^ (core & 1u);
+    return alternate < local ? alternate : ordinal;
+}
+
 template <typename Timer>
 __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Timer& timer)
 {
     const uint32_t local = a.config.num_local_experts;
-    for (uint32_t j = 0; j < local; ++j) {
-        Expert e(a, w, local + j);
+    for (uint32_t ordinal = 0; ordinal < local; ++ordinal) {
+        // Opposite issue orders for neighboring replica weight destinations.
+        // Keep dispatch and physical DMA ownership fixed. The last worker
+        // still publishes each weight together with its exponent array.
+        const uint32_t j = weight_slot(ordinal, block_idx, local);
+        Expert e(a, w, local + ordinal);
         send_weight(a, w, j, 0, timer);
         if (e.blocks) dispatch(a, w, e, 0, timer);
         send_weight(a, w, j, 1, timer);
