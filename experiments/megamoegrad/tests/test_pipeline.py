@@ -61,12 +61,14 @@ struct PackTimer {
 namespace deep_ep::mega_moe_grad::pipeline {
 struct CommTimer {
     std::vector<std::pair<unsigned, unsigned>> events;
+    std::vector<std::pair<unsigned, unsigned>> coords;
     unsigned returned[18]{};
     bool dp[18]{}, dx[18]{};
     void begin() { assert(!busy); }
     void end(unsigned stage, unsigned slot, unsigned x, unsigned y) {
         assert(!busy);
         events.emplace_back(stage, slot);
+        coords.emplace_back(x, y);
         if (stage == timing::kPutDp) dp[slot] = true;
         if (stage == timing::kPutDx) dx[slot] = true;
         if (stage == timing::kPutDw1) ++returned[slot];
@@ -97,6 +99,76 @@ void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned par
 bool expired(const KernelArgs&, const Workspace&, uint64_t) { assert(false); return true; }
 // RETURNS
 // COMMUNICATE
+}
+
+void check_peer_rotation() {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = 3584;
+    c.intermediate_hidden = 1792;
+    c.num_local_experts = 8;
+    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = 2 * B;
+    c.num_aic = 32;
+    c.num_ranks = 8;
+    Workspace w(a);
+    std::vector<uint32_t> controls(w.arena.control_bytes / 4);
+    std::vector<uint32_t> meta((w.return_slot.offset - w.expert_start.offset) / 4);
+    a.scratch = uint64_t(controls.data());
+    a.peers[0] = uint64_t(meta.data()) - w.expert_start.offset;
+    meta[9] = B;
+    std::fill(meta.begin() + 10, meta.begin() + 17, 2 * B);
+    Expert e(a, w, 8), other(a, w, 9);
+    const unsigned stride = 2 * e.j * e.q;
+    for (unsigned part : {kDw2, kDw1}) {
+        const unsigned n = (part == kDw2 ? e.width : e.h) / 128;
+        const unsigned cols = part == kDw2 ? e.q : 2 * e.j;
+        const unsigned base = part == kDw2 ? 0 : stride;
+        const unsigned stage = part == kDw2 ? timing::kPutDw2 : timing::kPutDw1;
+        std::set<std::tuple<unsigned, unsigned, unsigned>> chunks;
+        for (block_idx = 0; block_idx < 32; ++block_idx) {
+            Returns q[2]{};
+            for (auto& r : q) {
+                r.initialized = true;
+                r.jobs[part].init(n);
+            }
+            w.replica_request.store(a.local_base(), 57u, 0);
+            w.replica_request.store(a.local_base(), 50u, 1);
+            std::fill_n(e.dw_done + base, n * cols, 1u);
+            std::fill_n(other.dw_done + base, n * cols, 1u);
+            CommTimer timer;
+            bool diverted = false;
+            auto issue = [&] { return q[0].issue_return(a, w, e, timer, q + 1, diverted); };
+            // The alternate must not promote an unready primary or skip
+            // a missing column. Equal owners and pending packs also fall back.
+            std::fill_n(e.dw_done + base, n * cols, 0u);
+            assert(!issue() && timer.events.empty());
+            std::fill_n(e.dw_done + base, n * cols, 1u);
+            other.dw_done[base + cols - 1] = 0;
+            assert(issue() && !diverted);
+            other.dw_done[base + cols - 1] = 1;
+            w.replica_request.store(a.local_base(), 58u, 1);
+            assert(issue() && !diverted);
+            w.replica_request.store(a.local_base(), 50u, 1);
+            q[1].inputs.init(1);
+            assert(issue() && !diverted);
+            q[1].inputs.pop(1);
+            assert(issue() && diverted == bool(block_idx & 1));
+            assert(timer.events.back().second == 8 + (block_idx & 1));
+            assert(issue() && !diverted && timer.events.back().second == 8);
+            while (issue()) {}
+            while (q[1].issue_return(a, w, other, timer, nullptr, diverted)) {}
+            assert(timer.events.size() == 2 * n);
+            for (unsigned i = 0; i < 2 * n; ++i) {
+                auto [kind, slot] = timer.events[i];
+                auto [window, rows] = timer.coords[i];
+                assert(kind == stage && (slot == 8 || slot == 9) && window < n && rows == 128);
+                // Reconstruct the unchanged 32 KiB physical stripe mapping.
+                for (unsigned chunk = block_idx; chunk < 56; chunk += 32)
+                    assert(chunks.emplace(slot, window, chunk).second);
+            }
+        }
+        assert(chunks.size() == 2 * n * 56);
+    }
 }
 
 void check_pack_first(unsigned local) {
@@ -273,6 +345,7 @@ void check_sparse_layout() {
 }
 
 int main() {
+    check_peer_rotation();
     for (unsigned local : {4u, 8u, 9u}) check_pack_first(local);
     Returns r{};
     assert(r.can_open_home());
