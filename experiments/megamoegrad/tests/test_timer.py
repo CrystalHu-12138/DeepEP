@@ -70,6 +70,32 @@ class TimerTest(unittest.TestCase):
             event = timer.Event(0, "pipeline", 0, "AIV1", 1, "CastDx", 0, 3, shard, 100, 150)
             self.assertEqual(timer._details(event)["shard"], shard)
 
+    def test_saved_activation_paths(self):
+        raw = np.zeros((3, 6, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 4
+        ids = {stage: code for code, stage in timer.NAMES.items()}
+        for i, stage in enumerate(("Activation", "ActivationGrad")):
+            tag = ids[stage] | ((i - 1) << 32)
+            t = 100 + 200 * i
+            raw[2, 2 + 2 * i] = t, t + 80, tag, (6 << 32) | (1 << 31) | 2
+            raw[2, 3 + 2 * i] = t + 80, t + 140, tag, (6 << 32) | 3
+        events = [e for e in timer.decode(raw) if e.stage != "Kernel"]
+        for i, event in enumerate(events):
+            self.assertEqual(event.saved_full, i % 2 == 0)
+            self.assertFalse(event.issue or event.panel_simd)
+            self.assertEqual((event.x, event.y, event.slot), (2 + i % 2, 6, i // 2 - 1))
+            self.assertEqual(timer._track(event), 3)
+            self.assertEqual(timer._family(event)[1], "completion")
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = [r for r in csv.DictReader(stream) if r["stage"] != "Kernel"]
+                self.assertEqual([r["implementation"] for r in rows], ["SIMT_saved_full", "SIMT"] * 2)
+                self.assertEqual([r["x"] for r in rows], ["2", "3"] * 2)
+
     def test_rotating_stripes(self):
         for stage, phase in (("Activation", 0), ("ActivationGrad", 0)):
             counts = [0] * 32
@@ -278,7 +304,7 @@ class TimerTest(unittest.TestCase):
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
-            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd"},
+            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd", "SavedFull"},
         )
 
     def test_device_writer(self):

@@ -10,6 +10,8 @@
 
 运行 `python experiments/megamoegrad/tests/test_mx_pack.py` 可逐字节对照 FP32 U/Z 的 token 方向量化和 Z 的横向量化，比较 SIMD 和 SIMT 的 NZ 数据与配对指数，并检查舍入中点、全零组、UB 上下界和事件回收。
 
+运行 `python experiments/megamoegrad/tests/test_activation.py` 可对照 `pipeline::vf_stripe<Backward, false>` 和 `pipeline::vf_stripe<Backward, true>`。两者使用相同的 256 线程入口参数。专用路径要求 rows=256、BF16 Gate/Up 有效、limit 为正无穷。Backward 为 false 时比较 U，为 true 时比较两路 Z 和 dP，覆盖共享与路由专家、全部 BF16 编码和 1792 列的不同条带。设备端整算子对照用例为 `test_backward.py::test_saved_activation_matches_generic`。
+
 后续参考测试需要支持 `torch.float8_e4m3fn` 的 PyTorch、pytest 和 NumPy。CPU 用例不依赖 torch_npu，也不加载设备动态库。
 
 ```sh

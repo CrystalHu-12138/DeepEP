@@ -15,6 +15,8 @@ PROTOCOL = 0x4D470002
 ISSUE = 1 << 31
 PANEL_SIMD = 1 << 31  # In the x coordinate of U/Z packs.
 PANEL_STAGES = ("PackUTokens", "PackZTokens", "PackZ")
+SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
+ACTIVATIONS = ("Activation", "ActivationGrad")
 CAPTURE_STEPS = 30
 DISCARD_STEPS = 5
 CYCLES_PER_US = 1000  # Ascend 950 DT system counter, independent of the Cube clock.
@@ -154,6 +156,7 @@ class Event(NamedTuple):
     end_cycle: int
     issue: bool = False
     panel_simd: bool = False
+    saved_full: bool = False
 
     @property
     def duration_us(self):
@@ -224,9 +227,12 @@ def decode(raw):
                 raise ValueError(f"bad timer event on rank {rank} lane {lane} index {index}")
             x = coords & 0xFFFFFFFF
             panel_simd = stage in PANEL_STAGES and bool(x & PANEL_SIMD)
-            if panel_simd:
-                x &= ~PANEL_SIMD
-            events.append(Event(*prefix, index, stage, slot, x, coords >> 32, start, end, issue, panel_simd))
+            saved_full = stage in ACTIVATIONS and bool(x & SAVED_FULL)
+            if panel_simd or saved_full:
+                x &= 0x7FFFFFFF
+            events.append(
+                Event(*prefix, index, stage, slot, x, coords >> 32, start, end, issue, panel_simd, saved_full)
+            )
             previous = end
     return events
 
@@ -272,6 +278,8 @@ def _details(e):
         args.update(m_block=e.x, n_block=e.y)
         if e.stage in SWIGLU:
             args.update(stripe_owner=e.core)
+        if e.stage in ACTIVATIONS:
+            args.update(implementation="SIMT_saved_full" if e.saved_full else "SIMT")
         if e.stage in PANEL_STAGES:
             args.update(
                 implementation="SIMD" if e.panel_simd else "SIMT", tile_lines=128 if e.stage == "PackUTokens" else 256
@@ -361,9 +369,10 @@ def export_trace(raw, directory, step=1):
     _write_trace(stem.with_suffix(".json"), events, int(raw[0, 0, 0]), origin, span_us)
     with stem.with_suffix(".csv").open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
-        writer.writerow((*Event._fields[:-2], "duration_us", "family", "category", "implementation"))
+        fields = Event._fields.index("issue")
+        writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", "implementation"))
         for e in events:
-            writer.writerow((*e[:-2], e.duration_us, *_family(e), _details(e).get("implementation", "")))
+            writer.writerow((*e[:fields], e.duration_us, *_family(e), _details(e).get("implementation", "")))
             durations[e.lane, e.stage].append(e.duration_us)
             # One logical pipeline GEMM spans many independently scheduled tiles.
             # Keep the individual coordinates in the raw CSV and Perfetto trace.
