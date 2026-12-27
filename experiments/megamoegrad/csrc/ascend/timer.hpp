@@ -71,12 +71,14 @@ constexpr uint32_t kBf16Weight = 2;
 // PutDw y holds rows in bits 0..7 and the target rank in bits 8..13.
 constexpr uint32_t kDwRoute = 1u << 29;
 constexpr uint32_t kDwGroup = 1u << 30;
+constexpr uint32_t kDwContinue = 1u << 28;  // Reuse the preceding dW task's DMA credits.
 constexpr int32_t kGlobal = -2, kSharedSlot = -1;
 
 // Each lane owns a header and a bounded append-only array. No atomics,
 // cross-core timer barriers or writes to the symmetric workspace.
 template <bool Enabled>
 struct PipelineTimer {
+    static constexpr bool kEnabled = Enabled;
     __gm__ uint64_t* data = nullptr;
     uint64_t first = 0, start = 0;
     uint32_t lane = 0, capacity = 0, count = 0;

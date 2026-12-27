@@ -28,9 +28,18 @@ struct Copy { uint64_t src, dst; };
 std::vector<Copy> copies;
 uint64_t bank[2];
 bool active;
+unsigned fences, next_slot;
+constexpr unsigned PIPE_MTE3 = 0, PIPE_S = 1;
+template<unsigned Src, unsigned Dst> struct PipeEvent {
+    unsigned id;
+    void notify() const { assert(active && busy && !id && kCopyFull.empty()); }
+    void wait() const { ++fences; busy = false; }
+};
 constexpr unsigned chunk = 32768;
 void asc_copy_gm2ub(uint8_t* ub, uint8_t* from, unsigned bytes) {
     assert(active && bytes == chunk && (uint64_t(ub) == 16384 || uint64_t(ub) == 16384 + chunk));
+    assert(uint64_t(ub) == 16384 + next_slot * chunk);
+    next_slot ^= 1;
     busy = true;
     bank[(uint64_t(ub) - 16384) / chunk] = uint64_t(from);
 }
@@ -42,18 +51,26 @@ void asc_copy_ub2gm(uint8_t* to, uint8_t* ub, unsigned bytes) {
 using namespace deep_ep::mega_moe_grad;
 using namespace deep_ep::mega_moe_grad::pipeline;
 
-struct Trace {
+template<bool Timed> struct Trace {
+    static constexpr bool kEnabled = Timed;
     const KernelArgs& a;
     const Workspace& w;
     unsigned groups;
     std::vector<bool> seen;
-    unsigned total = 0;
+    unsigned total = 0, continued = 0;
+    bool live = false;
     void begin() {
-        assert(!busy && !active && copies.empty());
+        assert(busy == (live && !Timed) && !active && copies.empty());
+        if (!live) next_slot = 0;
         active = true;
     }
     void end(unsigned stage, unsigned slot, unsigned row, unsigned route) {
-        assert(active && !busy && kUbEmpty.empty() && kCopyFull.empty());
+        assert(active && kCopyFull.empty() && busy == (groups == 4 && !Timed));
+        assert(bool(route & timing::kDwContinue) == live);
+        continued += live;
+        route &= ~timing::kDwContinue;
+        live = groups == 4;
+        assert(kUbEmpty.ready[0] == live && kUbEmpty.ready[1] == live);
         const bool down = stage == timing::kPutDw2;
         assert(down || stage == timing::kPutDw1);
         Expert e(a, w, slot);
@@ -83,6 +100,7 @@ struct Trace {
     }
 };
 
+template<bool Timed = true>
 void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigned groups) {
     KernelArgs a{};
     auto& c = a.config;
@@ -103,8 +121,15 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
         w.replica_request.store(a.local_base(), (ranks - 1 - j % (ranks - 1)) * 8 + j + 1, j);
         w.return_slot.store(a.local_base(), 7 - j, j);
     }
-    Trace t{a, w, groups, std::vector<bool>(8 * 12 * w.weight_elements / chunk)};
+    Trace<Timed> t{a, w, groups, std::vector<bool>(8 * 12 * w.weight_elements / chunk)};
+    fences = 0;
     for (block_idx = 0; block_idx < workers; ++block_idx) {
+        DwPipe pipe;
+        auto drain = [&] {
+            pipe.drain();
+            assert(!busy && pipe.next == 2 && kUbEmpty.empty() && kCopyFull.empty());
+            t.live = false;
+        };
         Returns q[8]{};
         uint32_t diverted = 0;
         for (unsigned j = 0; j < 8; ++j) {
@@ -121,30 +146,37 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
             }
         }
         for (unsigned j = 0; j < 8; ++j)
-            assert(!q[j].issue_return(a, w, Expert(a, w, 8 + j), t, 7 - j, diverted));
+            assert(!q[j].issue_return(a, w, Expert(a, w, 8 + j), t, 7 - j, diverted, &pipe));
         for (unsigned j = 0; j < 8; ++j) {
             Expert e(a, w, 8 + j);
             std::fill_n(e.dw_done, 6 * e.j * e.q, 1u);
             // No alternate can take an unready window from another slot.
-            assert(q[j].issue_return(a, w, e, t, 7 - j, diverted) && !diverted);
+            assert(q[j].issue_return(a, w, e, t, 7 - j, diverted, &pipe) && !diverted);
         }
+        drain();
         for (unsigned j = 0; j < 8; ++j) {
             Expert e(a, w, 8 + j);
             while (q[j].jobs[kDw1].bits || q[j].jobs[kDw2].bits)
-                assert(q[j].issue_return(a, w, e, t, 7 - j, diverted));
+                assert(q[j].issue_return(a, w, e, t, 7 - j, diverted, &pipe));
             assert(!q[j].can_open_home());
             q[j].jobs[kDp].pop(1);
             assert(!q[j].can_open_home());
             q[j].jobs[kDx].pop(1);
             assert(q[j].can_open_home() && q[j].complete(a, w, e));
         }
+        drain();
     }
+    assert(fences == (groups == 4 && Timed ? t.total : 0));
+    assert(t.continued == (groups == 4 ? t.total - workers * 2 : 0));
     assert(t.total == (width + h) / 128 * 8 * (workers / groups));
     assert(std::all_of(t.seen.begin(), t.seen.end(), [](bool bit){return bit;}));
 }
 
 int main() {
     check(3584, 1792, 32, 8, 4);
+    check<false>(3584, 1792, 32, 8, 4);
+    check<false>(3584, 1792, 31, 8, 1);
+    check<false>(3328, 1792, 32, 8, 4);
     check(3584, 1792, 32, 2, 1);
     check(3584, 1792, 31, 8, 1);
     check(16640, 1280, 16, 5, 4);  // A compacted window exceeds 32 private jobs.

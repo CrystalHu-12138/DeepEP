@@ -191,6 +191,36 @@ class TimerTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "dW ownership"):
                     timer.decode(raw)
 
+    def test_dw_continuation(self):
+        raw = np.zeros((96, 6, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(len(raw))
+        raw[:, 1, 2] = 1
+        raw[1, 0, 1] = 4
+        ids = {stage: code for code, stage in timer.NAMES.items()}
+        # Core 0 switches peer, slot and stage before a deliberate restart.
+        for i, (stage, slot, peer, row) in enumerate((
+            ("PutDw2", 8, 7, 1), ("PutDw1", 9, 6, 0), ("PutDw1", 8, 7, 5), ("PutDw1", 8, 7, 9),
+        )):
+            route = timer.DW_ROUTE | timer.DW_GROUP | (peer << 8) | 128
+            if i in (1, 2):
+                route |= timer.DW_CONTINUE
+            raw[1, i+2] = 120+i*100, 200+i*100, ids[stage] | (slot << 32), (route << 32) | row
+        events = [e for e in timer.decode(raw) if e.stage in timer.DW_PUTS]
+        self.assertEqual([e.dw_continued for e in events], [False, True, True, False])
+        self.assertEqual([e.dw_peer for e in events], [7, 6, 7, 7])
+        self.assertTrue(all(e.y == 128 and timer._family(e)[1] == "completion" for e in events))
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                rows = [r for r in csv.DictReader(stream) if r["stage"] in timer.DW_PUTS]
+            self.assertEqual([r["dw_continued"] for r in rows], ["0", "1", "1", "0"])
+        for i, flag in ((2, timer.DW_CONTINUE), (3, timer.DW_GROUP)):
+            bad = raw.copy()
+            bad[1, i, 3] ^= flag << 32
+            with self.assertRaisesRegex(ValueError, "dW ownership"):
+                timer.decode(bad)
+
     def _check_rotation(self, core):
         # Keep the selected replica, logical window and physical stripe together.
         slots = ((8 + core, 4), (8 + core, 0), (8, 0)) if core else ((8, 0),)
@@ -588,12 +618,14 @@ class TimerTest(unittest.TestCase):
         self.assertIn(f"kBf16Weight = {timer.BF16_WEIGHT};", header)
         self.assertIn("kDwGroup = 1u << 30", header)
         self.assertIn("kDwRoute = 1u << 29", header)
+        self.assertIn("kDwContinue = 1u << 28", header)
         self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
             set(timer.NAMES.values())
-            | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight", "DwGroup", "DwRoute", "PackAssist"},
+            | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight", "PackAssist"}
+            | {"DwGroup", "DwRoute", "DwContinue"},
         )
 
     def test_device_writer(self):

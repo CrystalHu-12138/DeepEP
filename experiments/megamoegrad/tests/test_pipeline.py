@@ -118,7 +118,23 @@ void check_shared_weights(unsigned workers, unsigned sf, bool recompute, bool fu
 
 // Real private return queues, dispatch and DMA replaced by completion words.
 namespace deep_ep::mega_moe_grad::pipeline {
+constexpr unsigned PIPE_MTE3 = 0, PIPE_S = 1;
+template<unsigned Src, unsigned Dst> struct PipeEvent {
+    unsigned id;
+    void notify() const { assert(false); }
+    void wait() const { assert(false); }
+};
+bool pipe_live;
+struct DwPipe {
+    unsigned next = 2;
+    void drain() {
+        assert((next != 2) == pipe_live);
+        pipe_live = false;
+        next = 2;
+    }
+};
 struct CommTimer {
+    static constexpr bool kEnabled = false;
     std::vector<std::pair<unsigned, unsigned>> events;
     std::vector<std::pair<unsigned, unsigned>> coords;
     unsigned returned[18]{};
@@ -126,6 +142,7 @@ struct CommTimer {
     void begin() { assert(!busy); }
     void end(unsigned stage, unsigned slot, unsigned x = 0, unsigned y = 0) {
         assert(!busy);
+        if (stage != timing::kPutDw1 && stage != timing::kPutDw2) assert(!pipe_live);
         if (stage == timing::kPackDyTokens || stage == timing::kPackXTokens) assert(single_slot == bool(sub_block));
         events.emplace_back(stage, slot);
         coords.emplace_back(x, y);
@@ -139,6 +156,7 @@ void send_weight(const KernelArgs&, const Workspace&, unsigned j, unsigned part,
     weights.push_back(2 * j + part);
 }
 void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned b, CommTimer& timer) {
+    assert(!pipe_live);
     assert(b == 0 && !e.block[b].arrived);
     if (!e.replica) {
         const auto rep = e.slot + e.local;
@@ -154,7 +172,13 @@ void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned
     e.block[b].dp = 1;
     if (e.replica) std::fill_n(e.dw_done, 6 * e.q * e.j, 1u);
 }
-void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i, unsigned, unsigned shift) {
+void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i,
+          unsigned, unsigned shift, unsigned* next) {
+    if (next) {
+        assert((part == kDw1 || part == kDw2) && shift == 2 && e.replica && (*next != 2) == pipe_live);
+        *next = 1;
+        pipe_live = true;
+    } else assert(!pipe_live);
     if (shift) {
         assert(shift == 2 && e.replica);
         return;
@@ -451,6 +475,7 @@ void check_peer_progress(bool grouped) {
         CommTimer timer;
         weights.clear();
         communicate(a, w, timer);
+        assert(!pipe_live);
         assert(weights.size() == 18);
         for (unsigned i = 0; i < 18; ++i)
             assert(weights[i] == 2 * weight_slot(i / 2, block_idx, 9) + i % 2);
@@ -466,7 +491,12 @@ void check_peer_progress(bool grouped) {
             auto [x, rows] = timer.coords[i];
             const unsigned peer = 7 - (slot - 9) % 7;
             assert(slot >= 9 && slot < 18);
-            assert(rows == (timing::kDwRoute | 128 | (peer << 8) | (grouped ? timing::kDwGroup : 0)));
+            assert((rows & ~timing::kDwContinue) == (timing::kDwRoute | 128 | (peer << 8) | (grouped ? timing::kDwGroup : 0)));
+            if (rows & timing::kDwContinue) {
+                assert(grouped && i);
+                const auto prev = timer.events[i-1].first;
+                assert(prev == timing::kPutDw1 || prev == timing::kPutDw2);
+            }
             assert(sent.emplace(stage, slot, x).second);
         }
         for (unsigned slot = 9; slot < 18; ++slot)
