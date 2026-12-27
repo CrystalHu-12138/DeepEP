@@ -196,6 +196,8 @@ struct Returns {
     // Call after complete() initializes the sliding windows. PutDx for
     // every block implies C5 retirement, hence all readers of the packed
     // W1/W2 alias are done. C4/C6 and PutDw use separate panel/dW storage.
+    // A sibling claim alone never retires kDx. Only its post-flush dx_sent
+    // bit permits this worker to acknowledge that stripe and open the home.
     __aicore__ bool can_open_home() const
     {
         return !(inputs.bits | jobs[kDp].bits | jobs[kDx].bits);

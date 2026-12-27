@@ -213,6 +213,7 @@ python tests/test_timer.py -v
 - 动态事件在各物理核内按事件族从 0 编号，共享专家单独编号。点击事件可查 `stage`、`slot`、`x`、`y` 和原始序号 `index`。整核区间和 AIV0 元数据子任务用同轨标记表示，时长在 `args.duration_us`。
 - 路由 `PackDy`、`PackDyTokens` 和 `PackXTokens` 以 `lane` 记录执行通道。AIV1 协助时原始 x 的第 30 位为 1，解析后保留块号，时间线显示 `assisted=true`，逐核 CSV 显示 `assisted=1`。共享和旧记录不计入协助量。按每个 `(stage, slot, x, y)` 跨通道检查唯一性，同一分片的各阶段应落在同一核与通道。实际协助量随就绪顺序变化。
 - 统计 dX 协助时只筛选 `PutDx`。原始 x 的第 30 位表示协助，解析后按 `(slot, x, core)` 跨通道检查唯一性。同一个核仍负责间隔为核组数的行。dW 分组信息编码在 `PutDw1/2` 的原始 y 中。运行 `python experiments/megamoegrad/tests/test_dw_group.py` 交错检查 dW 和 dX 的物理地址、任务归属和事件回收。
+- 对同一份解码结果调用 `timer.validate_dx_returns(events, rows=slot_rows, workers=32)`，传入原始槽和副本槽的行数。两类槽的 dX 都可协助，均按 32 个物理核检查。副本同核所有 dP、dX 回传完成后才能开始对应原始槽 GetPair，dW 可以继续回传。禁用协助的配置加 `assist=False`。
 - PutDw1/2 在两个 DMA 槽收回、写回完成后记录。原始 y 的第 29 位表示包含目标 rank，第 30 位标记四组路径，位 8～13 为目标 rank。旧记录仍按原坐标解码。新记录的 CSV 和时间线显示 `group4` 或 `all_cores`、`target_rank`、`dw_group`、`dw_worker` 和 `dw_workers`，解码后的 x 是物理行窗号，y 是 128 行。
 - 对完整单轮记录调用 `timer.check_dw_returns(timer.decode(raw), H, I, replicas, expected_groups=4)`。其中 `replicas` 将本卡每个有行的物理副本槽映射到其原始专家所在 rank。全核回退用 `expected_groups=1`。该检查拒绝缺失、重复、错组、错对端和意外路径。32 核组、8 个非空副本、H=3584、I=1792 时，四组路径每个窗口 8 条记录，PutDw1 共 1792 条、PutDw2 共 896 条。
 - `.tasks.csv` 给出每项任务最早起点到最晚终点的跨度，包含中间的等待或其他工作。带 `ISSUE` 的任务终点只代表下发结束。同一专家同一 GEMM 合并全部 tile，其他任务按专家槽和坐标分组。并行或嵌套任务的耗时不可相加作为算子延迟。

@@ -49,7 +49,7 @@ struct Trace {
     unsigned groups;
     std::vector<bool> seen;
     unsigned total = 0;
-    bool dx[2*B]{};
+    bool dx[4*B]{};
     void begin() {
         assert(!busy && !active && copies.empty());
         active = true;
@@ -59,10 +59,11 @@ struct Trace {
         if (stage == timing::kPutDx) {
             Expert e(a, w, slot);
             const unsigned b = row & ~timing::kDxAssist;
-            assert(slot == 0 && b < 2 && route == B && bool(row & timing::kDxAssist) == bool(sub_block));
+            assert((slot == 0 || slot == 8) && b < 2 && route == B && bool(row & timing::kDxAssist) == bool(sub_block));
             unsigned k = 0;
             for (unsigned i = block_idx; i < B; i += e.workers) {
-                const unsigned r = b * B + i, peer = r % a.config.num_ranks;
+                const unsigned r = e.first + b * B + i, peer = r % a.config.num_ranks;
+                assert(r < 4*B);
                 assert(!dx[r] && copies.at(k).src == e.panel(b).pair + i * 2 * e.h);
                 assert(copies.at(k).dst == w.dx.address(a.peers[peer], r * 8 + r % 8));
                 dx[r] = true;
@@ -110,7 +111,7 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
     c.intermediate_hidden = width;
     c.num_local_experts = c.num_return_slots = 8;
     const bool mixed = h * 2 <= chunk && workers <= 32;
-    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = (mixed ? 10 : 8) * B;
+    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = (mixed ? 11 : 8) * B;
     c.num_topk = 8;
     c.num_aic = workers;
     c.num_ranks = ranks;
@@ -120,15 +121,15 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
     std::vector<uint32_t> meta((w.weight_ready.offset - w.expert_start.offset) / 4);
     a.scratch = uint64_t(controls.data());
     a.peers[0] = uint64_t(meta.data()) - w.expert_start.offset;
-    std::vector<layout::SourceRow> rows(2 * B);
+    std::vector<layout::SourceRow> rows(4 * B);
     a.rows = uint64_t(rows.data());
     if (mixed) {
-        for (unsigned i = 0; i < rows.size(); ++i) rows[i] = {0, i % ranks, i, i % 8};
+        for (unsigned i = 0; i < rows.size(); ++i) rows[i] = {i < 2*B ? 0u : 8u, i % ranks, i, i % 8};
         std::fill_n(meta.begin()+1, 8, 2 * B);
     }
     for (unsigned r = 1; r < ranks; ++r) a.peers[r] = uint64_t(r) << 40;
     for (unsigned j = 0; j < 8; ++j) {
-        meta[9 + j] = meta[8] + (j + 1) * B;
+        meta[9 + j] = meta[8] + (j + 1 + mixed) * B;
         w.replica_request.store(a.local_base(), (ranks - 1 - j % (ranks - 1)) * 8 + j + 1, j);
         w.return_slot.store(a.local_base(), 7 - j, j);
     }
@@ -140,6 +141,7 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
             Expert e(a, w, 8 + j);
             assert(!q[j].complete(a, w, e));
             q[j].inputs.init(0);
+            for (unsigned b = 0; b < e.blocks; ++b) e.block[b].dx = 0;
             // Withhold one column per physical window, varying its position.
             for (unsigned part : {kDw1, kDw2}) {
                 const unsigned rows = (part == kDw2 ? width : h) / 128;
@@ -160,6 +162,28 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
         // Interleave one stripe on each lane between real replica dW sends.
         // Neither a send nor a sibling acknowledgement can spend the dW budget.
         if (mixed) {
+            // Same queue, grouped dW2 drained, dW1 pending. The dX claimant
+            // still owns original physical rows, including on the fallback.
+            Expert replica(a, w, 8);
+            auto& rep = q[0];
+            while (rep.jobs[kDw2].bits) assert(rep.issue_return(a,w,replica,t,0,diverted));
+            rep.jobs[kDp].init(0);
+            Window extra{};
+            extra.init(2);
+            diverted = 1;
+            expected_bytes = h * 2;
+            for (unsigned b = 0; b < 2; ++b) {
+                replica.block[b].dx = kDxShards;
+                sub_block = 1;
+                if ((block_idx+b)%2) assert(assist_dx(extra,a,w,replica,t));
+                assert(!rep.can_open_home());
+                sub_block = 0;
+                assert(rep.issue_return(a,w,replica,t,0,diverted) && diverted == 1);
+                sub_block = 1;
+                if (!((block_idx+b)%2)) assert(!assist_dx(extra,a,w,replica,t));
+                sub_block = 0;
+            }
+            assert(rep.can_open_home() && !rep.complete(a,w,replica) && !extra.bits);
             Expert home(a, w, 0);
             assert(help_dx(a, home));
             Returns r{};
@@ -188,6 +212,10 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
             Expert e(a, w, 8 + j);
             while (q[j].jobs[kDw1].bits || q[j].jobs[kDw2].bits)
                 assert(q[j].issue_return(a, w, e, t, 7 - j, diverted));
+            if (mixed && !j) {
+                assert(q[j].complete(a, w, e));
+                continue;
+            }
             assert(!q[j].can_open_home());
             q[j].jobs[kDp].pop(1);
             assert(!q[j].can_open_home());

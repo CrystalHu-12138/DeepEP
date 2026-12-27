@@ -18,7 +18,7 @@ ACTIVATION_SIMD = 1 << 30  # Activation and ActivationGrad. Bit 31 denotes legac
 GRAD8 = 1 << 29  # Eight-row SIMD ActivationGrad with a separately timed GradDot.
 INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
 PACK_ASSIST = 1 << 30  # Routed input shard won by idle AIV1.
-DX_ASSIST = 1 << 30  # Home PutDx won by idle AIV1.
+DX_ASSIST = 1 << 30  # Routed PutDx won by idle AIV1.
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
 ACTIVATIONS = ("Activation", "ActivationGrad")
@@ -82,7 +82,7 @@ NAMES = {
     0x1001C: "GradDot",
 }
 
-# Preserve physical AIV assignment, including assisted home PutDx on
+# Preserve physical AIV assignment, including assisted routed PutDx on
 # AIV1's Combine track. Both lanes clear the return
 # slots and reduce disjoint stripes after the communication pipeline drains.
 GEMMS = {
@@ -322,6 +322,54 @@ def check_dw_returns(events, hidden, intermediate, replicas, expected_groups=Non
                     seen.remove(key)
     if seen:
         raise ValueError(f"unexpected dW transfer {next(iter(seen))}")
+
+
+def validate_dx_returns(events, *, rows, workers, assist=True):
+    """Audit one rank/step, with routed row counts in home then replica order."""
+    local = len(rows) // 2
+    if not local or len(rows) != 2 * local or workers < 1 or min(rows) < 0:
+        raise ValueError("invalid routed layout")
+    tasks = {}
+    for e in events:
+        if e.stage not in ("CastDx", "PutDx", "PutDp", "GetPair"):
+            continue
+        if not 0 <= e.slot < len(rows) or not 0 <= e.core < workers or e.issue:
+            raise ValueError(f"invalid routed event {e}")
+        count = min(256, rows[e.slot] - 256 * e.x)
+        cast = e.stage == "CastDx"
+        key = e.stage, e.slot, e.x, e.y if cast else e.core
+        if key in tasks or count <= 0 or e.x < 0:
+            raise ValueError(f"duplicate or invalid event {key}")
+        if e.assisted and not (assist and e.stage == "PutDx" and count == 256
+                               and rows[e.slot] >= 512 and 8 <= workers <= 32):
+            raise ValueError(f"invalid assistance {key}")
+        if e.lane != ("AIV1" if cast or e.assisted else "AIV0"):
+            raise ValueError(f"invalid lane {key}")
+        if cast:
+            if not 0 <= e.y < 4 or e.core != (4 * e.x + e.y) % workers:
+                raise ValueError(f"invalid CastDx shard {key}")
+        elif e.y != count:
+            raise ValueError(f"invalid row count {key}")
+        tasks[key] = e
+    # Use logical coordinates, since the sibling may finish out of order.
+    released = defaultdict(int)
+    try:
+        for s in reversed(range(len(rows))):
+            for b in range((rows[s] + 255) // 256):
+                ready = max(tasks["CastDx", s, b, k].end_cycle for k in range(4))
+                for c in range(workers):
+                    dx = tasks["PutDx", s, b, c]
+                    dp = tasks["PutDp", s, b, c]
+                    get = tasks["GetPair", s, b, c]
+                    if dx.start_cycle < ready:
+                        raise ValueError(f"premature PutDx {s, b, c}")
+                    if s >= local:
+                        key = s - local, c
+                        released[key] = max(released[key], dx.end_cycle, dp.end_cycle)
+                    elif get.start_cycle < released[s, c]:
+                        raise ValueError(f"premature home GetPair {s, b, c}")
+    except KeyError as exc:
+        raise ValueError(f"missing routed event {exc}") from exc
 
 
 def _track(e):

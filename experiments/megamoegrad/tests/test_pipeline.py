@@ -198,7 +198,9 @@ void check_pack_lanes(unsigned rows, unsigned workers, bool saved, bool replica,
     a.dw1 = a.dw2 = 512;
     Workspace w(a);
     std::vector<uint32_t> controls(w.arena.control_bytes / 4);
-    std::vector<uint32_t> starts((w.return_slot.offset - w.expert_start.offset) / 4); starts[1] = replica ? 0u : rows; starts[2] = rows;
+    std::vector<uint32_t> starts((w.weight_ready.offset - w.expert_start.offset) / 4 + 2);
+    starts[1] = replica ? 0u : rows;
+    starts[2] = rows;
     a.scratch = uint64_t(controls.data());
     a.peers[0] = uint64_t(starts.data()) - w.expert_start.offset;
     w.replica_request.store(a.local_base(), 1u, 0);
@@ -277,7 +279,8 @@ void check_pack_lanes(unsigned rows, unsigned workers, bool saved, bool replica,
     }
     // On core 31 the four-block slot has no activation, dP or dX work.
     // Exercise the real second pass after W2 and W1 have both issued.
-    if (!replica && enabled && rows == 4 * B && workers == 32) {
+    if (enabled && rows == 4 * B && workers == 32) {
+        for (unsigned i = 0; i < 2; ++i) w.weight_ready.store(a.local_base(),1,i);
         std::fill(controls.begin(), controls.end(), 0u);
         for (unsigned b = 0; b < e.blocks; ++b) e.block[b].arrived = workers;
         e.state->pairs = e.blocks;
@@ -305,6 +308,7 @@ void check_pack_lanes(unsigned rows, unsigned workers, bool saved, bool replica,
         assert(late.events.size() == 5);
         for (unsigned i = 2; i < 5; ++i) {
             assert(late.events[i].first == timing::kPutDx);
+            assert(late.events[i].second == unsigned(replica));
             assert(late.coords[i].first == (timing::kDxAssist | (i == 2 ? 0 : i-1)));
         }
         assert(!e.block[1].dx_claimed);
@@ -364,7 +368,7 @@ void check_dx_lanes(unsigned rows, unsigned workers, bool saved, bool replica, u
     a.scratch = uint64_t(controls.data());
     a.peers[0] = uint64_t(starts) - w.expert_start.offset;
     Expert e(a,w,replica);
-    bool enabled = !replica && saved && ranks > 1 && workers >= 8 && workers <= 32 && rows >= 2*B;
+    bool enabled = saved && ranks > 1 && workers >= 8 && workers <= 32 && rows >= 2*B;
     assert(help_dx(a,e) == enabled);
     unsigned seed = 17;
     for (unsigned trial = 0; trial < 12; ++trial) {
@@ -419,8 +423,30 @@ void check_dx_lanes(unsigned rows, unsigned workers, bool saved, bool replica, u
             assert(!r.issue_return(a,w,e,t,0,budget));
             assert(!r.can_open_home() && !r.complete(a, w, e));
         }
+        // A different core's completion cannot release this stripe.
+        asc_atomic_or(&e.block[0].dx_sent,1u);
+        assert(!r.issue_return(a,w,e,t,0,budget) && !r.can_open_home());
+        if (replica) {
+            r.inputs.init(1);
+            r.jobs[kDp].init(1);
+            r.jobs[kDw1].init(1);
+            r.jobs[kDw2].init(1);
+        }
         asc_atomic_or(&e.block[0].dx_sent,1u << block_idx);
-        assert(r.issue_return(a,w,e,t,0,budget) && r.complete(a, w, e) && t.events.empty());
+        assert(r.issue_return(a,w,e,t,0,budget) && t.events.empty());
+        if (replica) {
+            assert(!r.can_open_home());
+            r.inputs.pop(1);
+            assert(!r.can_open_home());
+            e.block[0].dp = 1;
+            assert(r.issue_return(a,w,e,t,0,budget) && t.dp[e.slot]);
+            assert(r.can_open_home() && !r.complete(a, w, e));
+            std::fill_n(e.dw_done,e.q,1u);
+            assert(r.issue_return(a,w,e,t,0,budget) && !r.complete(a, w, e));
+            std::fill_n(e.dw_done+2*e.j*e.q,2*e.j,1u);
+            assert(r.issue_return(a,w,e,t,0,budget));
+        }
+        assert(r.complete(a, w, e));
     }
     sub_block = 0;
 }
@@ -809,11 +835,15 @@ int main() {
     check_dx_lanes(8*B,32,true,false,8);
     check_dx_lanes(35*B+1,13,true,false,5);
     check_dx_lanes(8*B,32,true,true,8);
+    check_dx_lanes(35*B+1,13,true,true,5);
+    check_dx_lanes(2*B,32,false,true,8);
+    check_dx_lanes(B+1,32,true,true,8);
     check_dx_lanes(2*B,32,false,false,8);
     check_dx_lanes(2*B,33,true,false,8);
     check_dx_lanes(B+1,32,true,false,8);
     check_dx_lanes(2*B,32,true,false,1);
     check_pack_lanes(8 * B, 32, true, true, 8);
+    check_pack_lanes(4 * B, 32, true, true, 8);
     check_pack_lanes(4 * B, 32, true, false, 8);
     check_pack_lanes(35 * B + 1, 8, true, true, 2);
     check_pack_lanes(8 * B + 1, 13, true, false, 5);
