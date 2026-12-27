@@ -277,7 +277,9 @@ def _details(e):
     if e.path == "waves":
         return dict(args, wave=e.index + 1, offset=e.x, joined_cycles=e.y)
     args.update(x=e.x, y=e.y)
-    if e.stage == "ReduceDp":
+    if e.stage == "MakePair" and not e.issue and e.y:
+        args.update(worker=e.x, workers=e.y)
+    elif e.stage == "ReduceDp":
         args.update(m_block=e.x, implementation="SIMD" if e.y else "SIMT")
     elif e.stage == "CastDx":
         args.update(m_block=e.x, shard=e.y)

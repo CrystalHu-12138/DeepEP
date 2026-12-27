@@ -24,6 +24,14 @@ else:
 
 
 class TimerTest(unittest.TestCase):
+    def test_make_pair_workers(self):
+        for worker in range(64):
+            e = timer.Event(0, "pipeline", worker // 2, "AIV" + str(worker % 2), 1,
+                            "MakePair", -2, worker, 64, 100, 150, False)
+            self.assertEqual(timer._family(e)[1], "completion")
+            self.assertEqual((timer._details(e)["worker"], timer._details(e)["workers"]), (worker, 64))
+            self.assertNotIn("worker", timer._details(e._replace(issue=True, x=0, y=0)))
+
     def test_dp_path(self):
         raw = np.zeros((3, 4, 4), dtype=np.int64)
         raw[:, 0] = timer.PROTOCOL, 0, 100, 900

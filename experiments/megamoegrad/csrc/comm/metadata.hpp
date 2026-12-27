@@ -154,16 +154,19 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, const Workspace& w
                 workspace.peer_tokens.store(base, workspace.num_tokens.load(args.peers[i]), i);
             timer.end(timing::kExchangeLengths);
         }
-        if (asc_get_sub_block_id()) {
-            timer.begin();
-            asc_vf_call<simd::vf_make_pair>(cce::dim3(simd::kNumThreads), get_ptr<uint16_t>(args.x),
-                                            get_ptr<uint16_t>(args.dy), workspace.pair.get_ptr(base), config.num_tokens,
-                                            config.hidden, uint32_t(workspace.pair.stride_bytes), core_idx,
-                                            config.num_aic);
-            timer.issue(timing::kMakePair);
-        }
+        const uint32_t worker = 2 * core_idx + asc_get_sub_block_id();
+        timer.begin();
+        asc_vf_call<simd::vf_make_pair>(cce::dim3(simd::kNumThreads), get_ptr<uint16_t>(args.x),
+                                        get_ptr<uint16_t>(args.dy), workspace.pair.get_ptr(base), config.num_tokens,
+                                        config.hidden, uint32_t(workspace.pair.stride_bytes), worker,
+                                        2 * config.num_aic);
     }
-    sync_groups();
+    // Timestamp at the existing group drain, before waiting for other lanes.
+    asc_sync();
+    if ASC_IS_AIV {
+        timer.end(timing::kMakePair, timing::kGlobal, 2 * core_idx + asc_get_sub_block_id(), 2 * config.num_aic);
+    }
+    sync_groups<true>();
     if ASC_IS_AIV {
         if (asc_get_sub_block_id()) {
             timer.begin();
