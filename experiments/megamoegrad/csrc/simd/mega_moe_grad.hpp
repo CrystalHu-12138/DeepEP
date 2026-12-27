@@ -702,8 +702,7 @@ __aicore__ inline bool pack_weight(const KernelArgs& a, const Workspace& w, cons
 
 __aicore__ inline bool help_dx(const KernelArgs& a, const Expert& e)
 {
-    // Never change the replica completion gate for shared packed weights.
-    return !e.replica && e.workers <= 32 && help_pack(a, e);
+    return e.workers <= 32 && help_pack(a, e);
 }
 
 struct VectorQueue {

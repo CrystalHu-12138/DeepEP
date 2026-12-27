@@ -220,10 +220,12 @@ class TimerTest(unittest.TestCase):
             assist = c % 2
             lane = 3*c+1+assist
             raw[lane, 0, 1] = 1
-            raw[lane, 2] = 110, 160, tag, (256 << 32) | 7 | (timer.DX_ASSIST if assist else 0)
+            slot = 8 if c >= 16 else 0
+            raw[lane, 2] = 110, 160, tag | (slot << 32), (256 << 32) | 7 | (timer.DX_ASSIST if assist else 0)
         puts = [e for e in timer.decode(raw) if e.stage == "PutDx"]
         self.assertEqual([e.core for e in puts], list(range(32)))
         for e in puts:
+            self.assertEqual(e.slot, 8 if e.core >= 16 else 0)
             self.assertEqual((e.assisted, e.x, e.y), (bool(e.core % 2), 7, 256))
             self.assertEqual(timer._track(e), 4 if e.assisted else 1)
             self.assertEqual(timer._details(e)["stripe_owner"], e.core)
@@ -239,6 +241,38 @@ class TimerTest(unittest.TestCase):
             bad[lane, 2, 3] = (n << 32) | flags | 7
             with self.assertRaisesRegex(ValueError, "PutDx"):
                 timer.decode(bad)
+
+    def test_replica_dx_gate(self):
+        events = []
+        for slot in (1, 0):
+            base = 100 if slot else 500
+            for b in range(2):
+                for c in range(8):
+                    def add(stage, lane, start, y=256, assisted=False):
+                        events.append(timer.Event(0, "pipeline", c, lane, len(events), stage, slot, b, y,
+                                                  base+start, base+start+5, assisted=assisted))
+                    add("GetPair", "AIV0", b*10)
+                    if c//4 == b:
+                        add("CastDx", "AIV1", 40+b*10, c%4)
+                    add("PutDp", "AIV0", 70+b*10)
+                    helper = bool((b+c)%2)
+                    add("PutDx", "AIV1" if helper else "AIV0", 100-b*10, assisted=helper)
+        def check(items, assist=True):
+            timer.validate_dx_returns(items, rows=[512,512], workers=8, assist=assist)
+        check(events)
+        with self.assertRaisesRegex(ValueError, "invalid assistance"):
+            check(events, False)
+        i = next(i for i,e in enumerate(events) if e.stage=="PutDx" and e.assisted)
+        for bad in (events+[events[i]], events[:i]+events[i+1:]):
+            with self.assertRaises(ValueError):
+                check(bad)
+        for change, error in ((dict(start_cycle=120), "premature PutDx"),
+                              (dict(end_cycle=501), "premature home"),
+                              (dict(lane="AIV0"), "invalid lane")):
+            bad = events.copy()
+            bad[i] = bad[i]._replace(**change)
+            with self.assertRaisesRegex(ValueError, error):
+                check(bad)
 
     def test_assisted_input(self):
         raw = np.zeros((3 * 32, 5, 4), dtype=np.int64)

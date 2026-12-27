@@ -49,13 +49,13 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
                     Expert e(a, w, first + (i <= count ? local + i - 1 : i - count - 1));
                     progress = issue_routed_input(inputs, a, w, e, timer);
                 }
-                // Drain ready home stripes even on the last idle pass.
-                // AIV0 can finish alone if this worker leaves early.
+                // Prefer replica stripes that can unlock a home. Neither
+                // queue waits for readiness here, AIV0 can finish alone.
                 helped = false;
-                for (uint32_t i = 0; !progress && i < count; ++i) {
-                    auto& jobs = queues[count + 1 + i].dx_help;
+                for (uint32_t i = 1; !progress && i <= 2 * count; ++i) {
+                    auto& jobs = queues[i].dx_help;
                     if (!jobs.bits) continue;
-                    Expert e(a, w, first + i);
+                    Expert e(a, w, first + (i <= count ? local + i - 1 : i - count - 1));
                     helped = assist_dx(jobs, a, w, e, timer);
                     progress = helped;
                 }
