@@ -24,6 +24,33 @@ else:
 
 
 class TimerTest(unittest.TestCase):
+    def test_token_panel_paths(self):
+        raw = np.zeros((3, 6, 4), dtype=np.int64)
+        raw[:, 0] = timer.PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 4
+        ids = {stage: code for code, stage in timer.NAMES.items()}
+        for i, stage in enumerate(("PackUTokens", "PackZTokens")):
+            tag = ids[stage] | (4 << 32)
+            t = 100 + 200 * i
+            raw[2, 2 + 2 * i] = t, t + 80, tag, (7 << 32) | (1 << 31) | 2
+            raw[2, 3 + 2 * i] = t + 80, t + 140, tag | (timer.ISSUE if i else 0), (5 << 32) | 3
+        events = [e for e in timer.decode(raw) if e.stage != "Kernel"]
+        for i, event in enumerate(events):
+            details = timer._details(event)
+            self.assertEqual(details["implementation"], "SIMD" if i % 2 == 0 else "SIMT")
+            self.assertEqual(details["tile_lines"], 128 if i < 2 else 256)
+            self.assertEqual((event.x, event.y), (2, 7) if i % 2 == 0 else (3, 5))
+            self.assertEqual(timer._track(event), 3)
+            self.assertEqual(timer._family(event)[1], "issue" if i == 3 else "completion")
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                packs = [r for r in csv.DictReader(stream) if r["stage"] != "Kernel"]
+                self.assertEqual([r["implementation"] for r in packs], ["SIMD", "SIMT"] * 2)
+                self.assertEqual([r["x"] for r in packs], ["2", "3"] * 2)
+
     def test_routed_pack_and_cast_shards(self):
         for lane in ("AIV0", "AIV1"):
             for stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
@@ -245,7 +272,8 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
         source = "\n".join(p.read_text() for p in (ROOT / "csrc").rglob("*") if p.suffix in {".hpp", ".asc"})
         self.assertEqual(
-            set(re.findall(r"timing::k(\w+)", source)), set(timer.NAMES.values()) | {"SharedSlot", "Global"}
+            set(re.findall(r"timing::k(\w+)", source)),
+            set(timer.NAMES.values()) | {"SharedSlot", "Global", "PanelSimd"},
         )
 
     def test_device_writer(self):

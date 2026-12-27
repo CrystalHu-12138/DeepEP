@@ -13,6 +13,7 @@ from typing import NamedTuple
 
 PROTOCOL = 0x4D470002
 ISSUE = 1 << 31
+PANEL_SIMD = 1 << 31  # In the x coordinate, only for U/Z token packs.
 CAPTURE_STEPS = 30
 DISCARD_STEPS = 5
 CYCLES_PER_US = 1000  # Ascend 950 DT system counter, independent of the Cube clock.
@@ -151,6 +152,7 @@ class Event(NamedTuple):
     start_cycle: int
     end_cycle: int
     issue: bool = False
+    panel_simd: bool = False
 
     @property
     def duration_us(self):
@@ -219,7 +221,11 @@ def decode(raw):
                 metadata_seen = True
             if not stage or slot < -2 or not valid or (version != PROTOCOL and (metadata_seen or issue)):
                 raise ValueError(f"bad timer event on rank {rank} lane {lane} index {index}")
-            events.append(Event(*prefix, index, stage, slot, coords & 0xFFFFFFFF, coords >> 32, start, end, issue))
+            x = coords & 0xFFFFFFFF
+            panel_simd = stage in ("PackUTokens", "PackZTokens") and bool(x & PANEL_SIMD)
+            if panel_simd:
+                x &= ~PANEL_SIMD
+            events.append(Event(*prefix, index, stage, slot, x, coords >> 32, start, end, issue, panel_simd))
             previous = end
     return events
 
@@ -265,6 +271,10 @@ def _details(e):
         args.update(m_block=e.x, n_block=e.y)
         if e.stage in SWIGLU:
             args.update(stripe_owner=e.core)
+        if e.stage in ("PackUTokens", "PackZTokens"):
+            args.update(
+                implementation="SIMD" if e.panel_simd else "SIMT", tile_lines=128 if e.stage == "PackUTokens" else 256
+            )
     elif e.stage in ("PackX", "PackDy", "PackXTokens", "PackDyTokens"):
         args.update(m_block=e.x, shard=e.y)
         if e.stage in ("PackXTokens", "PackDyTokens"):
@@ -350,9 +360,9 @@ def export_trace(raw, directory, step=1):
     _write_trace(stem.with_suffix(".json"), events, int(raw[0, 0, 0]), origin, span_us)
     with stem.with_suffix(".csv").open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
-        writer.writerow((*Event._fields[:-1], "duration_us", "family", "category"))
+        writer.writerow((*Event._fields[:-2], "duration_us", "family", "category", "implementation"))
         for e in events:
-            writer.writerow((*e[:-1], e.duration_us, *_family(e)))
+            writer.writerow((*e[:-2], e.duration_us, *_family(e), _details(e).get("implementation", "")))
             durations[e.lane, e.stage].append(e.duration_us)
             # One logical pipeline GEMM spans many independently scheduled tiles.
             # Keep the individual coordinates in the raw CSV and Perfetto trace.

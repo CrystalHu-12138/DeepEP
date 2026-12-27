@@ -58,6 +58,8 @@ enum Stage : uint32_t {
 
 constexpr uint64_t kProtocol = 0x4d470002;
 constexpr uint32_t kIssue = 1u << 31;
+// For U/Z token packs only, x stores a block index plus the SIMD path flag.
+constexpr uint32_t kPanelSimd = 1u << 31;
 constexpr int32_t kGlobal = -2, kSharedSlot = -1;
 
 // Each lane owns a header and a bounded append-only array. No atomics,

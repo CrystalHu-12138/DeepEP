@@ -43,6 +43,36 @@ float asc_reduce_max(float x) {
 }
 """
 
+PANEL_MOCK = r"""
+using vector_float = Vec<float>;
+constexpr unsigned PAT_VL64 = 64;
+enum class asc_position_quarter_mode { DISPERSE_FIRST_QUARTER };
+vector_float asc_loadalign(float* ptr) {
+    vector_float v;
+    memcpy(v.data(), ptr, 256);
+    return v;
+}
+vector_float asc_mul(vector_float a, vector_float b, vector_bool m) {
+    return map_lanes<vector_float>([&](unsigned i) { return m[i] ? a[i] * b[i] : 0; });
+}
+template<class Quarter>
+vector_uint8_t asc_float2e4m3_rn_sat(vector_float x, vector_bool mask, Quarter) {
+    vector_uint8_t out{};
+    for (unsigned i = 0; i < 64; ++i)
+        if (mask[i]) {
+            // Independent E4M3 round-to-nearest-even using the target binade.
+            float a = std::min(std::fabs(x[i]), 448.f);
+            int e = a < 0x1p-6f ? -6 : std::ilogb(a);
+            unsigned code = (e + 6) * 8 + unsigned(std::nearbyint(std::ldexp(a, 3 - e)));
+            out[4 * i] = code | (std::signbit(x[i]) ? 128 : 0);
+        }
+    return out;
+}
+vector_uint16_t asc_pack_to_low(vector_uint32_t x) {
+    return map_lanes<vector_uint16_t>([&](unsigned i) { return i < 64 ? x[i] : 0; });
+}
+"""
+
 CHECK = r"""
 float reference(unsigned q, unsigned sf) {
     unsigned mag = q & 127;
@@ -106,10 +136,25 @@ void check(unsigned lines, unsigned depth, unsigned tile, unsigned cores, bool s
 }
 
 template<bool dw, unsigned tile>
-void check_stripe() {
+void check_stripe(bool sweep = false) {
     std::vector<float> src(256 * 256);
     std::mt19937 rng(17);
     for (auto& f : src) f = int(rng()) * 0x1p-27f;
+    if (sweep) {
+        // Test every finite exponent across the exact scale carry boundary.
+        const unsigned mantissa[] = {0, 1, 0x5fffff, 0x600000, 0x600001, 0x7fffff};
+        for (unsigned row = 0; row < 256; ++row) {
+            for (unsigned col = 0; col < 256; ++col) {
+                unsigned g = row / 32;
+                float peak = __uint_as_float((col % 255 << 23) | mantissa[g % 6]);
+                float value = row % 32 == col % 32 ? peak : std::ldexp(peak, -int(row % 23));
+                if (g == 6) value = 0;
+                if (g == 7) value = row % 32 == 0 ? 448.f : (row % 2 ? 1.0625f : 1.1875f);
+                if (col == 255 && g < 6 && row % 32 == 31) value = INFINITY;
+                src[row * 256 + col] = (row + col) % 2 ? -value : value;
+            }
+        }
+    }
     std::vector<uint8_t> expected(256 * 264, 0), actual(expected.size(), 0xa5);
     for (int variant = 0; variant < 2; ++variant) {
         auto run = variant ? vf_pack<dw, false, tile> : vf_pack<dw>;
@@ -124,6 +169,30 @@ void check_stripe() {
         }
     }
     assert(expected == actual);
+    if constexpr (dw) {
+        // U uses 128-column tiles and Z uses 256. Poison unused UB and both
+        // output guards, and keep unrelated events live through repeated use.
+        for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull}) {
+            e->notify(0);
+            e->notify(1);
+        }
+        for (unsigned poison : {0x55, 0xaa}) {
+            memset(ub, poison, sizeof(ub));
+            std::vector<uint8_t> result(expected.size() + 64, poison);
+            deep_ep::mega_moe_grad::simd::pack_mx_panel<tile>(src.data(), result.data() + 32);
+            assert(!memcmp(expected.data(), result.data() + 32, expected.size()));
+            for (unsigned i = 0; i < 32; ++i)
+                assert(result[i] == poison && result[32 + expected.size() + i] == poison);
+            for (unsigned i = 0; i < sizeof(ub); ++i)
+                if (i < 16 * 1024 || i >= 120 * 1024) assert(ub[i] == poison);
+            for (auto e : {kUbEmpty, kInputFull, kOutputFull})
+                for (unsigned i = 0; i < 8; ++i) assert(e.set[i] == (i < 2));
+        }
+        for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull}) {
+            e->wait(0);
+            e->wait(1);
+        }
+    }
 }
 
 template<unsigned Tile>
@@ -166,6 +235,8 @@ int main() {
     }
     check_stripe<true,128>();
     check_stripe<true,256>();
+    check_stripe<true,128>(true);
+    check_stripe<true,256>(true);
     check_stripe<false,256>();
     for (unsigned q = 0; q < 256; ++q)
         for (unsigned sf = 0; sf < 256; ++sf)
@@ -194,11 +265,15 @@ class MxPackTest(unittest.TestCase):
             "reinterpret_cast<__ubuf__ uint8_t*>(16384 + slot * bytes)", "ub + 16384 + slot * bytes"
         )
         mock_simd = (ROOT / "tests/mx_weight_mock.hpp").read_text()
+        panel = (ROOT / "csrc/simd/mx_panel.hpp").read_text()
+        mx += panel[panel.index("namespace deep_ep") :].replace(
+            "reinterpret_cast<__ubuf__ uint8_t*>(base + slot * bytes)", "ub + base + slot * bytes"
+        )
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "pack"
             subprocess.run(
                 ["c++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-x", "c++", "-", "-o", exe],
-                input=MOCK + mock_simd + mx + body + CHECK,
+                input=MOCK + mock_simd + PANEL_MOCK + mx + body + CHECK,
                 text=True,
                 check=True,
             )

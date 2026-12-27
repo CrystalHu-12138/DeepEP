@@ -2,6 +2,7 @@
 
 #include <ascend/sync.hpp>
 #include <scheduler/mega_moe_grad.hpp>
+#include <simd/mx_panel.hpp>
 #include <simd/mx_tokens.hpp>
 #include <simt_api/asc_simt.h>
 #include <simt_api/asc_fp8.h>
@@ -437,21 +438,12 @@ template <bool kDw>
 __aicore__ inline void pack(uint64_t src, uint64_t dst, Format fmt, uint32_t lines, uint32_t depth, uint32_t tile,
                             uint32_t idx = 0, uint32_t workers = 1, uint64_t sf = 0, uint32_t pitch = 0)
 {
-    if (fmt == Format::kFloat && lines == B && depth == B && !idx && workers == 1) {
-        if constexpr (kDw) {
-            if (tile == 128) {
-                asc_vf_call<simd::vf_pack<true, false, 128>>(cce::dim3(256), get_ptr<uint8_t>(src), get_ptr<uint8_t>(sf),
-                    get_ptr<uint8_t>(dst), fmt, B, B, pitch, 128, 0, 1);
-                return;
-            }
-        }
-        if (tile == 256) {
-            asc_vf_call<simd::vf_pack<kDw, false, 256>>(cce::dim3(256), get_ptr<uint8_t>(src), get_ptr<uint8_t>(sf),
-                get_ptr<uint8_t>(dst), fmt, B, B, pitch, 256, 0, 1);
+    if constexpr (!kDw) {
+        if (fmt == Format::kFloat && lines == B && depth == B && tile == 256 && !idx && workers == 1) {
+            asc_vf_call<simd::vf_pack<false, false, 256>>(cce::dim3(256), get_ptr<uint8_t>(src), get_ptr<uint8_t>(sf),
+                                                          get_ptr<uint8_t>(dst), fmt, B, B, pitch, 256, 0, 1);
             return;
         }
-    }
-    if constexpr (!kDw) {
         if (fmt == Format::kWeight && !(lines & (tile - 1)) && !(depth % 128)) {
             asc_vf_call<simd::vf_pack<false, true>>(cce::dim3(256), get_ptr<uint8_t>(src), get_ptr<uint8_t>(sf),
                                                     get_ptr<uint8_t>(dst), fmt, lines, depth, pitch, tile, idx, workers);
@@ -476,11 +468,17 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
         j, a.config.activation_clamp);
     flush();
     timer.end(kBackward ? timing::kActivationGrad : timing::kActivation, e.trace_slot(), b, j);
+    static_assert(B == 256);
+    const bool full = n == B;
     if constexpr (!kBackward) {
         timer.begin();
-        pack<true>(addr(tmp), p.us + j * mx_bytes(B * B), Format::kFloat, B, n, 128);
+        const auto dst = p.us + j * mx_bytes(B * B);
+        if (full)
+            simd::pack_mx_panel<128>(tmp, get_ptr<uint8_t>(dst));
+        else
+            pack<true>(addr(tmp), dst, Format::kFloat, B, n, 128);
         flush();
-        timer.end(timing::kPackUTokens, e.trace_slot(), b, j);
+        timer.end(timing::kPackUTokens, e.trace_slot(), full ? b | timing::kPanelSimd : b, j);
         if (last(&e.block[b].us, e.j)) asc_atomic_add(&e.state->us, 1u);
     } else {
         for (uint32_t h = 0; h < 2; ++h) {
@@ -488,14 +486,25 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
             auto offset = (j + h * e.j) * mx_bytes(B * B);
             timer.begin();
             pack<false>(src, p.zh + offset, Format::kFloat, n, B, B);
-            timer.issue(timing::kPackZ, e.trace_slot(), b, j + h * e.j);
-            if (e.dw1) {
+            const uint32_t stripe_idx = j + h * e.j;
+            if (full && e.dw1) {
+                // Drain the SIMT pack before reusing this AIV for MTE2 and SIMD.
+                flush();
+                timer.end(timing::kPackZ, e.trace_slot(), b, stripe_idx);
                 timer.begin();
-                pack<true>(src, p.zs + offset, Format::kFloat, B, n, B);
-                timer.issue(timing::kPackZTokens, e.trace_slot(), b, j + h * e.j);
+                simd::pack_mx_panel<256>(get_ptr<float>(src), get_ptr<uint8_t>(p.zs + offset));
+                flush();
+                timer.end(timing::kPackZTokens, e.trace_slot(), b | timing::kPanelSimd, stripe_idx);
+            } else {
+                timer.issue(timing::kPackZ, e.trace_slot(), b, stripe_idx);
+                if (e.dw1) {
+                    timer.begin();
+                    pack<true>(src, p.zs + offset, Format::kFloat, B, n, B);
+                    timer.issue(timing::kPackZTokens, e.trace_slot(), b, stripe_idx);
+                }
             }
         }
-        flush();
+        if (!full || !e.dw1) flush();
         if (e.dw1) asc_atomic_add(e.filled + j, 1u);
         asc_atomic_add(&e.block[b].z, 1u);
     }

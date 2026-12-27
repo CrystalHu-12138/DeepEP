@@ -242,7 +242,8 @@ def test_timer_preserves_pipeline_results(topk):
     assert {e.path for e in events} == {"pipeline"}
     assert {e.core for e in events if e.lane == "AIV0" and e.stage == "Metadata"} == set(range(b.cores))
     assert all(e.issue for e in events if e.lane == "AIC" and e.slot != -2)
-    assert all(e.issue for e in events if e.stage in {"PackX", "GatherDp"})
+    assert all(e.issue for e in events if e.stage == "PackX")
+    assert not any(e.issue for e in events if e.stage == "GatherDp")
     combine = [e for e in events if e.stage == "Combine"]
     assert {(e.core, e.lane) for e in combine} == {(i, lane) for i in range(b.cores) for lane in ("AIV0", "AIV1")}
     assert all(e.issue == (topk != 8) and e.x == int(topk == 8) for e in combine)
@@ -255,6 +256,12 @@ def test_timer_preserves_pipeline_results(topk):
         e.stage for e in events if e.lane == "AIV1"
     }
     for slot in range(cfg.local):
+        for stage, stripes in (("PackUTokens", 1), ("PackZTokens", 2), ("PackZ", 2)):
+            packs = [e for e in events if e.slot == slot and e.stage == stage]
+            assert sorted((e.x, e.y) for e in packs) == [(b, j) for b in range(2) for j in range(stripes)]
+            for e in packs:
+                assert e.panel_simd == (stage != "PackZ" and e.x == 0)
+                assert e.issue == (stage != "PackUTokens" and e.x == 1)
         for stage in ("PackDyTokens", "PackXTokens"):
             packs = [e for e in events if e.slot == slot and e.stage == stage]
             assert all(e.lane == "AIV0" and e.issue for e in packs)
