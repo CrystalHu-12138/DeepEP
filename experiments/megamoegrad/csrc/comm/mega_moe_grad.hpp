@@ -183,28 +183,49 @@ struct DwPipe {
 
 // The winner owns both CastDx UB slots until MTE3 drains. Read the final C5
 // row once, run the original conversion, and write only the BF16 route bytes.
-__aicore__ inline void stream_dx_rows(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t b, uint64_t dp)
+template <uint32_t Rows, bool Inspect = false, typename Probe = int>
+__aicore__ inline void stream_dx_rows(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t b,
+                                      uint64_t dp, Probe* probe = nullptr)
 {
+    static_assert(Rows == 1 || Rows == 2);
     constexpr uint32_t chunk = 8192;
     auto rows = get_ptr<layout::SourceRow>(a.rows) + e.first + b * B;
     auto src = get_ptr<float>(e.panel(b).du);
     kUbEmpty.notify(0);
     kUbEmpty.notify(1);
     uint32_t slot = 0;
-    for (uint32_t r = block_idx; r < B; r += e.workers, slot ^= 1) {
+    for (uint32_t r = block_idx; r < B; r += Rows * e.workers, slot ^= 1) {
         auto x = reinterpret_cast<__ubuf__ float*>(16384 + slot * chunk * 6);
         auto y = reinterpret_cast<__ubuf__ bfloat16_t*>(x + chunk);
+        const uint32_t n = Rows == 2 && r + e.workers < B ? 2 : 1;
         kUbEmpty.wait(slot);
-        asc_copy_gm2ub(x, src + uint64_t(r) * e.h, e.h * 4);
+        auto from = src + uint64_t(r) * e.h;
+        if (n == 2) {
+            asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(x), reinterpret_cast<__gm__ uint8_t*>(from),
+                                 2, e.h * 4, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                 e.workers * e.h * 4, e.h * 4);
+        } else {
+            asc_copy_gm2ub(x, from, e.h * 4);
+        }
         kInputFull.notify(slot);
         kInputFull.wait(slot);
-        vf_dx_block(x, y, e.h);
-        const uint64_t peer = a.peers[load(&rows[r].src_rank_idx)];
-        const uint64_t route = uint64_t(load(&rows[r].token_idx)) * a.config.num_topk + load(&rows[r].topk_idx);
-        if (dp) asc_store_dev(get_ptr<uint32_t>(w.dp.address(peer, route)), load(get_ptr<uint32_t>(dp) + r));
-        kOutputFull.notify(slot);
-        kOutputFull.wait(slot);
-        asc_copy_ub2gm(get_ptr<bfloat16_t>(w.dx.address(peer, route)), y, e.h * 2);
+        vf_dx_block(x, y, n * e.h);
+        // Rows in a pair can target unrelated peers. Reuse the slot only
+        // after all original row PUTs, including the odd last row.
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t i = r + j * e.workers;
+            const uint64_t peer = a.peers[load(&rows[i].src_rank_idx)];
+            const uint64_t route = uint64_t(load(&rows[i].token_idx)) * a.config.num_topk + load(&rows[i].topk_idx);
+            if (dp) asc_store_dev(get_ptr<uint32_t>(w.dp.address(peer, route)), load(get_ptr<uint32_t>(dp) + i));
+            if (!j) {
+                kOutputFull.notify(slot);
+                kOutputFull.wait(slot);
+            }
+            asc_copy_ub2gm(get_ptr<bfloat16_t>(w.dx.address(peer, route)), y + j * e.h, e.h * 2);
+            if constexpr (Inspect) {
+                if (!j && r == uint32_t(block_idx)) probe->first_put();
+            }
+        }
         kUbEmpty.notify(slot);
     }
     kUbEmpty.wait(0);
@@ -226,7 +247,8 @@ __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Exper
         }
     } else if (part == kDx) {
         const auto p = e.panel(i);
-        if (e.stream_dx(i)) stream_dx_rows(a, w, e, i, joint ? p.dp : 0);
+        if (e.stride_dx(i)) stream_dx_rows<2>(a, w, e, i, joint ? p.dp : 0);
+        else if (e.stream_dx(i)) stream_dx_rows<1>(a, w, e, i, joint ? p.dp : 0);
         else transfer<Transfer::kPutDx>(a, w, p.pair, 0, e.h * 2, e.first + i * B, e.count(i), 0, nullptr, joint ? p.dp : 0);
     } else {
         uint64_t dst = w.dw.address(a.peers[owner], w.return_slot.load(base, e.slot - e.local));
@@ -262,6 +284,7 @@ struct RowStripe {
         uint32_t coord = b | (assist ? timing::kDxAssist : 0) | (joint ? timing::kJointDp : 0);
         if constexpr (Timer::kEnabled) {
             if (e.stream_dx(b)) coord |= timing::kDxStream;
+            if (e.stride_dx(b)) coord |= timing::kDxStride;
         }
         timer.end(timing::kPutDx, e.slot, coord, e.count(b));
         asc_atomic_or(sent, dx | (joint ? dp : 0));
@@ -429,6 +452,7 @@ struct Returns {
         uint32_t coord = i;
         if constexpr (Timer::kEnabled) {
             if (part == kDx && e.stream_dx(i)) coord |= timing::kDxStream;
+            if (part == kDx && e.stride_dx(i)) coord |= timing::kDxStride;
         }
         timer.end(stages[part], e.slot, coord, weight ? route : e.count(i));
         job.pop(mask);

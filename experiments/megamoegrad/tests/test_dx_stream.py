@@ -1,12 +1,17 @@
 """Replay the fused C5 read, RNE conversion and routed store on CPU."""
+
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
+import numpy as np
+
 if __package__:
+    from . import check_dx_stride as probe
     from .test_combine import MOCK, ROOT
 else:
+    import check_dx_stride as probe
     from test_combine import MOCK, ROOT
 
 
@@ -54,7 +59,8 @@ unsigned block_idx;
 CHECK = r"""
 int main() {
     std::mt19937 random(1203);
-    for(unsigned h : {256u,3584u,8192u}) for(bool joint : {false,true}) {
+    for(unsigned h : {256u,3584u,4096u,4352u,8192u}) for(bool joint : {false,true}) for(bool paired : {false,true}) {
+        if (paired && h>4096) continue;
         std::vector<unsigned> prob(B), received(B*8,0xa55aa55a);
         for(unsigned i=0;i<B;++i) prob[i]=i*0x9e3779b9u;
         prob[0]=0x80000000u; prob[1]=0x7fc12345u;
@@ -77,7 +83,8 @@ int main() {
         output=got.data();
         writes.assign(got.size(),0);
         for(block_idx=0;block_idx<e.workers;++block_idx) {
-            stream_dx_rows(a,w,e,1,joint ? uint64_t(prob.data()) : 0);
+            if(paired) stream_dx_rows<2>(a,w,e,1,joint ? uint64_t(prob.data()) : 0);
+            else stream_dx_rows<1>(a,w,e,1,joint ? uint64_t(prob.data()) : 0);
             for(auto ev:{kUbEmpty,kInputFull,kOutputFull}) for(bool bit:ev.set) assert(!bit);
         }
         for(unsigned r=0;r<B;++r) {
@@ -97,19 +104,60 @@ int main() {
 
 
 class StreamTest(unittest.TestCase):
+    def test_probe(self):
+        for h, workers, joint in probe.CASES:
+            data, dp, meta, gold = probe.prepare(h, workers, joint)
+            routes = meta[128:].reshape(256, 4)
+            self.assertEqual(list(meta[:2]), [0, 256])
+            actual = np.full_like(gold, 0xA5)
+            peers = actual[probe.GUARD : -probe.GUARD].reshape(2, -1)
+            for r, (_, peer, t, k) in enumerate(routes):
+                index = int(t) * 8 + int(k)
+                x = peers[peer, : 128 * 4 * h].view("<u2").reshape(128, 2 * h)
+                # CPU bit decomposition is independent of the add-and-shift reference.
+                bits = data[r].view("<u4")
+                low, high = bits & 65535, bits >> 16
+                x[index, :h] = high + ((low > 32768) | ((low == 32768) & ((high & 1) > 0)))
+                if joint:
+                    peers[peer, 128 * 4 * h :].reshape(128, 32)[index, :4] = dp[r]
+            np.testing.assert_array_equal(actual, gold)
+            outputs = np.tile(actual, (8, 1))
+            outputs[0, 0] ^= 1
+            outputs[7, -1] ^= 1
+            self.assertEqual([r["differences"] for r in probe.compare(outputs, gold)], [1, 0, 0, 0, 0, 0, 0, 1])
+            raw = np.zeros((3 * workers, 8, 4), dtype=np.int64)
+            raw[:, 0] = probe.timer.PROTOCOL, 0, 100, 900
+            raw[:, 1, 1] = range(len(raw))
+            raw[:, 1, 2] = 1
+            for lane in range(len(raw)):
+                if lane % 3 == 0:
+                    continue
+                raw[lane, 0, 1] = 6
+                for j in range(6):
+                    tag = ((1 + j // 3) << 32) | (0x30200 + j % 3)
+                    raw[lane, 2 + j] = 120 + 10 * j, 125 + 10 * j, tag, h + (int(joint) << 32) if j % 3 else 0
+            self.assertEqual(len(probe.decode(raw, h, workers, joint)), 12)
+            raw[1, 2, 2] += 1
+            with self.assertRaises(ValueError):
+                probe.decode(raw, h, workers, joint)
+
     def test_routes(self):
-        source = (ROOT/"csrc/simd/mega_moe_grad.hpp").read_text()
-        helpers = source[source.index("__simt_callee__"):source.index("// Smallest power")]
-        convert = source[source.index("__simd_vf__ inline void vf_dx_block"):source.index("// AIV1 owns this UB")]
-        comm = (ROOT/"csrc/comm/mega_moe_grad.hpp").read_text()
-        body = comm[comm.index("__aicore__ inline void stream_dx_rows"):comm.index("__aicore__ inline void send(")]
+        source = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
+        helpers = source[source.index("__simt_callee__") : source.index("// Smallest power")]
+        convert = source[source.index("__simd_vf__ inline void vf_dx_block") : source.index("// AIV1 owns this UB")]
+        comm = (ROOT / "csrc/comm/mega_moe_grad.hpp").read_text()
+        body = comm[comm.index("template <uint32_t Rows,") : comm.index("__aicore__ inline void send(")]
         body = body.replace("*>(16384 + slot", "*>(ub + 16384 + slot")
         code = MOCK + "namespace simd {\n" + helpers + "}\n" + TYPES + convert + body + CHECK
         with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp)/"stream"
-            subprocess.run(["c++","-std=c++17","-O2","-fno-strict-aliasing","-I",ROOT/"tests",
-                            "-x","c++","-","-o",exe],input=code,text=True,check=True)
-            subprocess.run([exe],check=True,timeout=15)
+            exe = Path(tmp) / "stream"
+            subprocess.run(
+                ["c++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-I", ROOT / "tests", "-x", "c++", "-", "-o", exe],
+                input=code,
+                text=True,
+                check=True,
+            )
+            subprocess.run([exe], check=True, timeout=15)
 
 
 if __name__ == "__main__":

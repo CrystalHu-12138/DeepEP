@@ -57,9 +57,13 @@ void asc_copy_ub2gm(uint8_t* to, uint8_t* ub, unsigned bytes) {
     copies.push_back({bank[(uint64_t(ub) - 16384) / chunk], uint64_t(to)});
 }
 using bfloat16_t = uint16_t;
-unsigned input_slot, converted;
+unsigned input_slot, converted, taken, src_stride, read_count;
 void asc_copy_gm2ub(float* ub, float* from, unsigned bytes) {
     assert(active && bytes==expected_bytes*2 && bytes<=chunk);
+    assert(!taken && !converted);
+    ++read_count;
+    taken=1;
+    src_stride=0;
     input_slot=next_slot[sub_block];
     assert(uint64_t(ub)==16384+input_slot*49152);
     assert(!kUbEmpty.ready[input_slot] && kInputFull.empty() && kOutputFull.empty());
@@ -67,16 +71,25 @@ void asc_copy_gm2ub(float* ub, float* from, unsigned bytes) {
     busy=true;
     bank[input_slot]=uint64_t(from);
 }
+enum class asc_load_l2_cache_mode { NORMAL_FIRST_VICTIM };
+void asc_copy_gm2ub_align(uint8_t* ub, uint8_t* from, unsigned n, unsigned bytes, unsigned l, unsigned r,
+                          bool pad, asc_load_l2_cache_mode, unsigned step, unsigned pitch) {
+    assert(n==2 && bytes<=chunk/2 && pitch==bytes && !l && !r && !pad && step%bytes==0);
+    asc_copy_gm2ub(reinterpret_cast<float*>(ub),reinterpret_cast<float*>(from),bytes);
+    taken=2;
+    src_stride=step;
+}
 void vf_dx_block(float* x,bfloat16_t* y,unsigned h) {
-    assert(active && busy && h*2==expected_bytes && kInputFull.empty());
+    assert(active && busy && h*2==taken*expected_bytes && kInputFull.empty());
     assert(uint64_t(y)==uint64_t(x)+32768 && !converted);
     converted=h;
 }
 void asc_copy_ub2gm(bfloat16_t* to,bfloat16_t* ub,unsigned bytes) {
-    assert(active && busy && bytes==converted*2 && bytes==expected_bytes && kOutputFull.empty());
-    assert(uint64_t(ub)==16384+input_slot*49152+32768);
-    copies.push_back({bank[input_slot],uint64_t(to)});
-    converted=0;
+    assert(active && busy && taken && bytes==expected_bytes && kOutputFull.empty() && !kUbEmpty.ready[input_slot]);
+    unsigned i=converted*2/bytes-taken;
+    assert(i<2 && uint64_t(ub)==16384+input_slot*49152+32768+i*bytes);
+    copies.push_back({bank[input_slot]+i*src_stride,uint64_t(to)});
+    if (!--taken) converted=0;
 }
 namespace deep_ep::mega_moe_grad::simd {
 template<class... Args> void pack_mx_weight(Args...) { assert(false); }
@@ -95,6 +108,7 @@ template<bool Timed> struct Trace {
     unsigned total = 0, continued = 0;
     bool live = false;
     void begin() {
+        read_count=0;
         const bool reuse = !sub_block && !kUbEmpty.empty();
         assert(busy == (reuse && !Timed) && !active && copies.empty());
         if (!reuse) next_slot[sub_block] = 0;
@@ -105,9 +119,10 @@ template<bool Timed> struct Trace {
             assert(active && !busy && kUbEmpty.empty() && kCopyFull.empty());
             if (!sub_block) live = false;
             Expert e(a, w, slot);
-            const unsigned b = row & ~(timing::kDxAssist|timing::kDxStream|timing::kJointDp);
+            const unsigned b = row & ~(timing::kDxAssist|timing::kDxStream|timing::kJointDp|timing::kDxStride);
             const bool stream=e.h<=8192 && e.workers<=32;
             assert(bool(row & timing::kDxStream)==(Timed && stream));
+            assert(bool(row & timing::kDxStride)==(Timed && e.stride_dx(b)));
             assert((slot == 0 || slot == 8) && b < 2 && route == B && bool(row & timing::kDxAssist) == bool(sub_block));
             unsigned k = 0;
             for (unsigned i = block_idx; i < B; i += e.workers) {
@@ -119,7 +134,7 @@ template<bool Timed> struct Trace {
                 dx[r] = true;
                 ++k;
             }
-            assert(copies.size() == k);
+            assert(copies.size() == k && !taken && read_count==(stream ? (e.stride_dx(b) ? (k+1)/2 : k) : 0));
             copies.clear();
             active = false;
             return;
@@ -322,8 +337,9 @@ struct RowTrace {
         assert(active && !busy && kUbEmpty.empty() && kCopyFull.empty());
         const bool put_x = stage == timing::kPutDx;
         const bool both = x & timing::kJointDp;
-        const unsigned b = x & ~(timing::kDxAssist | timing::kJointDp | timing::kDxStream);
+        const unsigned b = x & ~(timing::kDxAssist | timing::kJointDp | timing::kDxStream | timing::kDxStride);
         assert(bool(x & timing::kDxStream) == (put_x && e.stream_dx(b)));
+        assert(bool(x & timing::kDxStride) == (put_x && e.stride_dx(b)));
         assert(slot == e.slot && b < 3 && n == e.count(b));
         assert(put_x || (stage == timing::kPutDp && !both && !sub_block));
         assert(bool(x & timing::kDxAssist) == bool(sub_block));
@@ -471,13 +487,12 @@ class DwGroupTest(unittest.TestCase):
                 path.parent.mkdir()
                 path.write_text(body)
             exe = root / "dw"
-            subprocess.run(
-                ["c++", "-std=c++17", "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
-                input=CHECK,
-                text=True,
-                check=True,
-            )
-            subprocess.run([exe], check=True, timeout=15)
+            for enabled in (1, 0):
+                subprocess.run(
+                    ["c++", "-std=c++17", f"-DMEGAMOEGRAD_DX_STRIDE={enabled}", "-I", tmp,
+                     "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe], input=CHECK, text=True, check=True,
+                )
+                subprocess.run([exe], check=True, timeout=15)
 
 
 if __name__ == "__main__":

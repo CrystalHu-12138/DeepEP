@@ -3,6 +3,10 @@
 #include <cstdint>
 #include <c_api/asc_simd.h>
 
+#ifndef MEGAMOEGRAD_DX_STRIDE
+#define MEGAMOEGRAD_DX_STRIDE 1
+#endif
+
 namespace deep_ep::mega_moe_grad::layout {
 
 constexpr uint32_t BLOCK_M = 256;
@@ -367,6 +371,10 @@ struct Expert {
     __aicore__ bool stream_dx(uint32_t b) const
     {
         return !shared && count(b) == B && workers <= 32 && h <= 8192 && !(h % 256);
+    }
+    __aicore__ bool stride_dx(uint32_t b) const
+    {
+        return MEGAMOEGRAD_DX_STRIDE && h <= 4096 && stream_dx(b);
     }
 };
 

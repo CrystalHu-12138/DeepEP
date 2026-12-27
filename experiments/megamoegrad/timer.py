@@ -21,6 +21,7 @@ PACK_ASSIST = 1 << 30  # Routed input shard won by idle AIV1.
 DX_ASSIST = 1 << 30  # Routed PutDx won by idle AIV1.
 CAST_OPEN = 1 << 30  # GetPair admitted by completed replica casts and reductions.
 DX_STREAM = 1 << 28
+DX_STRIDE = 1 << 27
 JOINT_DP = 1 << 29  # One PutDx completion also covers the matching FP32 dP stripe.
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
@@ -200,6 +201,7 @@ class Event(NamedTuple):
     joint_dp: bool = False
     stripe_rows: int = 0
     dx_stream: bool = False
+    dx_stride: bool = False
 
     @property
     def result_mask(self):
@@ -285,7 +287,7 @@ def decode(raw):
                 if joint and (issue or slot < 0 or coords >> 32 != 256 or x & PANEL_SIMD or not 8 <= lanes // 3 <= 32):
                     raise ValueError(f"invalid joint PutDx on rank {rank} lane {lane} index {index}")
                 x &= ~(DX_ASSIST | JOINT_DP)
-            elif stage == "PutDp" and (lane % 3 != 1 or x & (DX_ASSIST | JOINT_DP | DX_STREAM)):
+            elif stage == "PutDp" and (lane % 3 != 1 or x & (DX_ASSIST | JOINT_DP | DX_STREAM | DX_STRIDE)):
                 raise ValueError(f"invalid standalone PutDp on rank {rank} lane {lane} index {index}")
             elif assisted:
                 if lane % 3 != 2 or slot < 0 or stage == "PackX" or issue or not (x & PANEL_SIMD):
@@ -317,10 +319,10 @@ def decode(raw):
                     raise ValueError("invalid owner weight event")
             if stage in ("AcceptW1", "AcceptW2") and (lane%3 != 2 or slot < 0 or issue or x or y):
                 raise ValueError("invalid replica acceptance")
-            if stage == "PutDx" and x & DX_STREAM:
-                if issue or slot < 0 or y != 256 or lanes//3 > 32 or x & PANEL_SIMD:
+            if stage == "PutDx" and x & (DX_STREAM | DX_STRIDE):
+                if issue or slot < 0 or y != 256 or lanes//3 > 32 or x & PANEL_SIMD or not x & DX_STREAM:
                     raise ValueError("invalid streaming PutDx")
-                event = event._replace(x=x & ~DX_STREAM, dx_stream=True)
+                event = event._replace(x=x & ~(DX_STREAM | DX_STRIDE), dx_stream=True, dx_stride=bool(x & DX_STRIDE))
             if stage == "DxReady" and (lane%3 != 2 or issue or slot < 0 or y >= 4 or lanes//3 > 32
                                         or (4*x+y) % (lanes//3) != lane//3):
                 raise ValueError("invalid DxReady shard")
@@ -461,7 +463,7 @@ def row_return_stats(events, hidden):
                 dx_bytes=dx_rows * hidden * 2, dp_bytes=dp_rows * 4, service_cycles=cycles)
 
 
-def validate_dx_returns(events, *, rows, workers, assist=True, hidden=None):
+def validate_dx_returns(events, *, rows, workers, assist=True, hidden=None, stride=None):
     """Audit one rank/step, with routed row counts in home then replica order."""
     local = len(rows) // 2
     if not local or len(rows) != 2 * local or workers < 1 or min(rows) < 0:
@@ -529,6 +531,9 @@ def validate_dx_returns(events, *, rows, workers, assist=True, hidden=None):
                     dx = tasks["PutDx", s, b, c]
                     if dx.dx_stream != stream:
                         raise ValueError(f"inconsistent PutDx source {s, b, c}")
+                    eligible_pair = stream and (hidden is None or hidden <= 4096)
+                    if (dx.dx_stride and not eligible_pair) or (stride is not None and dx.dx_stride != (stride and eligible_pair)):
+                        raise ValueError(f"inconsistent PutDx stride {s, b, c}")
                     dp = tasks["PutDp", s, b, c]
                     get = tasks["GetPair", s, b, c]
                     if dx.start_cycle < ready:
@@ -550,6 +555,57 @@ def validate_dx_returns(events, *, rows, workers, assist=True, hidden=None):
                         raise ValueError(f"premature home GetPair {s, b, c}")
     except KeyError as exc:
         raise ValueError(f"missing routed event {exc}") from exc
+
+
+def dx_stride_stats(events, hidden):
+    """Check all C5 column issues and quantify the routing lane after validate_dx_returns."""
+    columns, marks = defaultdict(dict), defaultdict(list)
+    dp, arrivals = {}, {}
+    for e in events:
+        key = e.slot, e.x
+        if e.stage == "GateUpDgrad" and e.slot >= 0:
+            if e.lane != "AIC" or not e.issue or not 0 <= e.y < hidden // 256 or e.y in columns[key]:
+                raise ValueError("invalid C5 column")
+            columns[key][e.y] = e.end_cycle
+        if e.stage in ("DxReady", "CastDx"):
+            marks[key].append(e)
+        if e.stage == "ReduceDp":
+            dp[key] = e.end_cycle
+        if e.stage == "SyncReturns" and e.lane in ("AIV0", "AIV1"):
+            arrivals[e.lane, e.core] = e.start_cycle
+    if columns.keys() != marks.keys():
+        raise ValueError("incomplete C5 coverage")
+    ready = {}
+    for key, cols in columns.items():
+        check = marks[key]
+        if (len(cols) != hidden // 256 or sorted(e.y for e in check) != [0,1,2,3]
+                or max(cols.values()) > min(e.start_cycle for e in check)):
+            raise ValueError(f"early or incomplete C5 readiness {key}")
+        ready[key] = max(e.end_cycle for e in check)
+    result = {}
+    for lane in ("AIV0", "AIV1"):
+        head = max((k for k in arrivals if k[0] == lane), key=arrivals.get)
+        service, pairs, rows, joint = 0, 0, 0, 0
+        delay, c5 = [], []
+        for e in events:
+            if e.lane != lane or e.stage != "PutDx":
+                continue
+            key = e.slot, e.x
+            release = max(ready[key], dp[key] if e.joint_dp else 0)
+            if e.start_cycle < release or e.end_cycle > arrivals[lane,e.core] or e.issue:
+                raise ValueError(f"invalid PutDx interval {key}")
+            rows += e.stripe_rows
+            pairs += e.stripe_rows // 2 if e.dx_stride else 0
+            joint += e.joint_dp
+            if e.core == head[1]:
+                service += e.end_cycle - e.start_cycle
+                delay.append((e.start_cycle - release)/CYCLES_PER_US)
+                c5.append((e.start_cycle - max(columns[key].values()))/CYCLES_PER_US)
+        result[lane] = dict(rows=rows, pairs=pairs, reads=rows-pairs, joint=joint, last_core=head[1],
+                            last_dx_us=service/CYCLES_PER_US, last_stripes=len(delay),
+                            last_ready_delay_us=median(delay) if delay else None,
+                            last_c5_issue_delay_us=median(c5) if c5 else None)
+    return result
 
 
 def _track(e):
@@ -644,9 +700,11 @@ def _details(e):
             )
         elif e.stage in ("PutDx", "PutDp"):
             args.update(assisted=e.assisted, stripe_owner=e.core, joint_dp=int(e.joint_dp),
-                        result_mask=e.result_mask, stripe_rows=e.stripe_rows, dx_stream=int(e.dx_stream))
+                        result_mask=e.result_mask, stripe_rows=e.stripe_rows, dx_stream=int(e.dx_stream),
+                        dx_stride=int(e.dx_stride))
             if e.dx_stream:
-                args["implementation"] = "SIMD_CAST_SEND_DP" if e.joint_dp else "SIMD_CAST_SEND"
+                kind = "SIMD_CAST2_SEND" if e.dx_stride else "SIMD_CAST_SEND"
+                args["implementation"] = kind + ("_DP" if e.joint_dp else "")
     elif e.stage in ("ReduceDw1", "ReduceDw2"):
         args.update(contributor=e.x)
     return args
@@ -726,7 +784,7 @@ def export_trace(raw, directory, step=1):
         writer = csv.writer(csv_file)
         fields = Event._fields.index("issue")
         details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued",
-                   "cast_open", "joint_dp", "result_mask", "stripe_rows", "dx_stream", "tile", "target_slot", "tile_bytes", "replica")
+                   "cast_open", "joint_dp", "result_mask", "stripe_rows", "dx_stream", "dx_stride", "tile", "target_slot", "tile_bytes", "replica")
         writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", *details))
         for e in events:
             args = _details(e)

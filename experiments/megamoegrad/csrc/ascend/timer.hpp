@@ -73,6 +73,7 @@ constexpr uint32_t kPanelSimd = 1u << 31;
 constexpr uint32_t kPackAssist = 1u << 30;  // Routed input shard won by AIV1, in x.
 constexpr uint32_t kDxAssist = 1u << 30;    // Routed PutDx stripe won by AIV1, in x.
 constexpr uint32_t kDxStream = 1u << 28;    // PutDx converts FP32 on its sending lane.
+constexpr uint32_t kDxStride = 1u << 27;    // Read and cast two local rows, then PUT each separately.
 constexpr uint32_t kCastOpen = 1u << 30;    // GetPair after all replica casts, before queue retirement.
 constexpr uint32_t kJointDp = 1u << 29;     // PutDx also wrote dP using the same inverse routes.
 // Activation and ActivationGrad use bit 30 for SIMD. Bit 31 identifies legacy unrolled SIMT.
