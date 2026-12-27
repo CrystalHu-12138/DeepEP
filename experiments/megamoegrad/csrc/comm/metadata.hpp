@@ -87,6 +87,9 @@ __aicore__ inline void bind_plan(const KernelArgs& a, const Workspace& w)
 {
     auto base = a.local_base();
     uint32_t count = 0, local = a.config.num_local_experts;
+    const auto& c = a.config;
+    bool eligible = a.gate && c.num_ranks > 1 && !(c.hidden % 256) && !(c.intermediate_hidden % 256)
+                    && w.weight_elements / (256 * 128) >= c.num_aic;
     for (uint32_t peer = 0; peer < a.config.num_ranks; ++peer) {
         if (peer == a.config.rank_idx) continue;
         for (uint32_t j = 0; j < local; ++j) {
@@ -96,11 +99,14 @@ __aicore__ inline void bind_plan(const KernelArgs& a, const Workspace& w)
                 w.error.store(base, w.error.load(base) | layout::kNoReturnSlot);
                 return;
             }
+            auto owner = &w.arena.slot.get_ptr(a.scratch, (g - 1) % local)->owner;
+            if (asc_atomic_add(owner, 1u)) eligible = false;
             w.home_expert.store(base, (g - 1) % local, count);
             w.return_slot.store(a.peers[peer], count, j);
             w.arena.target.store(a.scratch, peer * local + j, count++);
         }
     }
+    w.owner_vote.store(base, uint32_t(eligible));
     w.num_contributors.store(base, count);
 }
 
@@ -122,7 +128,7 @@ __aicore__ inline bool make_pair(__gm__ uint16_t* x, __gm__ uint16_t* dy, __gm__
 }
 
 template <typename Timer>
-__aicore__ inline bool build_metadata(const KernelArgs& args, const Workspace& workspace, Timer& timer)
+__aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspace, Timer& timer)
 {
     const auto& config = workspace.config;
     const auto base = args.local_base();
@@ -216,8 +222,12 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, const Workspace& w
         if (core_idx == 0 && asc_get_sub_block_id() == 0) {
             timer.begin();
             uint32_t status = 0;
-            for (uint32_t peer_idx = 0; peer_idx < config.num_ranks; ++peer_idx)
+            uint32_t agreed = 1;
+            for (uint32_t peer_idx = 0; peer_idx < config.num_ranks; ++peer_idx) {
                 status |= workspace.error.load(args.peers[peer_idx]);
+                agreed &= workspace.owner_vote.load(args.peers[peer_idx]);
+            }
+            workspace.owner_vote.store(base, agreed, 1);
             workspace.status.store(base, status);
             workspace.pipelined.store(base, !status);
             timer.end(timing::kExchangeStatus);
@@ -225,6 +235,7 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, const Workspace& w
     }
     sync_groups();
     if (workspace.status.load(base)) return false;
+    workspace.owner_pack = workspace.owner_vote.load(base, 1) != 0;
     if ASC_IS_AIV {
         if (!config.accumulate_weight_grad && asc_get_sub_block_id()) {
             timer.begin();

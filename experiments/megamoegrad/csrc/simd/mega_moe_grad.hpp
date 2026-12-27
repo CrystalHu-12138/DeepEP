@@ -676,6 +676,18 @@ __aicore__ inline bool pack_weight(const KernelArgs& a, const Workspace& w, cons
 {
     const uint32_t idx = block_idx;
     if (e.replica && !w.weight_ready.load(a.local_base(), 2 * (e.slot - e.local) + !kDown)) return false;
+    if (w.owner_pack && !e.shared) {
+        // Requested homes are produced by AIV0 even when the home is empty.
+        // Unrequested homes keep their regular local PackW.
+        if (!e.replica && load(&e.state->owner)) return true;
+        if (e.replica) {
+            timer.begin();
+            asc_sync_data_barrier(DSB_DDR);
+            timer.end(kDown ? timing::kAcceptW2 : timing::kAcceptW1, e.trace_slot());
+            asc_atomic_add(kDown ? &e.state->packed2 : &e.state->packed1, 1u);
+            return true;
+        }
+    }
     asc_sync_data_barrier(DSB_DDR);
     uint64_t base = w.weights.address(a.local_base(), e.slot);
     auto data = e.shared ? (kDown ? a.shared_w2 : a.shared_w1) : base + (kDown ? w.expert.w2 : 0);

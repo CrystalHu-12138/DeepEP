@@ -85,6 +85,14 @@ NAMES = {
     0x1001B: "Metadata",
     0x1001C: "GradDot",
     0x1001D: "DxReady",
+    0x1001E: "OwnerTileW2",
+    0x1001F: "OwnerTileW1",
+    0x10020: "OwnerDrainW2",
+    0x10021: "OwnerDrainW1",
+    0x10022: "OwnerPublishW2",
+    0x10023: "OwnerPublishW1",
+    0x10024: "AcceptW2",
+    0x10025: "AcceptW1",
 }
 
 # Preserve physical AIV assignment, including assisted routed PutDx on
@@ -98,6 +106,8 @@ GEMMS = {
     "Recompute": "GMM1_RECOMPUTE",
 }
 PROLOGUE = {
+    "AcceptW2": "GMM2_ACCEPT_W2",
+    "AcceptW1": "GMM1_ACCEPT_W1",
     "MakePair": "DISPATCH_MAKE_PAIR",
     "PackDy": "GMM2_PROLOGUE_DY",
     "PackDyTokens": "GMM2_PROLOGUE_DY_TOKENS",
@@ -127,6 +137,12 @@ COMBINE = {
     "ReduceDw2": "COMBINE_REDUCE_DW2",
 }
 TRANSFERS = {
+    "OwnerTileW2": "DISPATCH_PACK_SEND_W2",
+    "OwnerTileW1": "DISPATCH_PACK_SEND_W1",
+    "OwnerDrainW2": "DISPATCH_DRAIN_W2",
+    "OwnerDrainW1": "DISPATCH_DRAIN_W1",
+    "OwnerPublishW2": "DISPATCH_PUBLISH_W2",
+    "OwnerPublishW1": "DISPATCH_PUBLISH_W1",
     "GetPair": "DISPATCH_BLOCK",
     "SendW1": "DISPATCH_SEND_W1",
     "SendW2": "DISPATCH_SEND_W2",
@@ -294,6 +310,13 @@ def decode(raw):
                 x &= 0x7FFFFFFF
             y = coords >> 32
             event = Event(*prefix, index, stage, slot, x, y, start, end, issue, panel_simd, saved_full, grad8, assisted)
+            if stage.startswith("Owner"):
+                tile = stage.startswith("OwnerTile")
+                if (lane%3 != 1 or slot < 0 or tile != issue
+                        or (tile and x % (lanes//3) != lane//3) or (not tile and x >= 64)):
+                    raise ValueError("invalid owner weight event")
+            if stage in ("AcceptW1", "AcceptW2") and (lane%3 != 2 or slot < 0 or issue or x or y):
+                raise ValueError("invalid replica acceptance")
             if stage == "PutDx" and x & DX_STREAM:
                 if issue or slot < 0 or y != 256 or lanes//3 > 32 or x & PANEL_SIMD:
                     raise ValueError("invalid streaming PutDx")
@@ -329,6 +352,63 @@ def decode(raw):
             events.append(event)
             previous = end
     return events
+
+
+def check_ownerpack(events, *, local, workers, hidden, intermediate, outgoing, incoming):
+    """outgoing maps each requested home to (peer, replica index), incoming uses local replica indices."""
+    tiles = {"W2": hidden*intermediate//32768, "W1": hidden*intermediate//16384}
+    shards, drained, published, accepted, first = {}, {}, {}, {}, {}
+    costs = [0]*workers
+    issued = 0
+    for e in events:
+        part = e.stage[-2:]
+        if e.stage in ("SendW1", "SendW2") or (e.stage in ("PackW1","PackW2","PackW1Transposed")
+                                             and (e.slot >= local or e.slot in outgoing)):
+            raise ValueError(f"duplicate legacy weight path {e}")
+        if e.stage in ("DownDgrad","GateUpDgrad") and e.slot >= 0:
+            key = e.slot, "W2" if e.stage=="DownDgrad" else "W1"
+            first[key] = min(first.get(key,e.start_cycle),e.start_cycle)
+        if e.stage.startswith("Owner"):
+            if e.slot not in outgoing or not 0 <= e.core < workers or e.lane != "AIV0":
+                raise ValueError(f"invalid owner {e}")
+            costs[e.core] += e.end_cycle-e.start_cycle
+            dest = outgoing[e.slot]
+            key = e.slot, part, e.core
+            if e.stage.startswith("OwnerTile"):
+                expected = e.core + workers*shards.get(key,0)
+                if (e.x != expected or e.x >= tiles[part] or not e.issue or key in drained
+                        or e.y != dest[0]*local+dest[1] or
+                        (part == "W1" and (e.slot,"W2",e.core) not in drained)):
+                    raise ValueError(f"bad owner tile {e}")
+                shards[key] = shards.get(key,0)+1
+                issued += 1
+            elif (e.x,e.y) != dest or e.issue:
+                raise ValueError(f"bad owner destination {e}")
+            elif e.stage.startswith("OwnerDrain"):
+                if key in drained or shards.get(key,0) != len(range(e.core,tiles[part],workers)):
+                    raise ValueError(f"incomplete owner stripe {e}")
+                drained[key] = e.end_cycle
+            else:
+                if (e.slot,part) in published or key not in drained:
+                    raise ValueError(f"invalid owner publication {e}")
+                published[e.slot,part] = e.start_cycle
+        elif e.stage in ("AcceptW1", "AcceptW2"):
+            key = e.slot, part, e.core
+            if e.slot-local not in incoming or key in accepted or e.lane != "AIV1" or e.issue:
+                raise ValueError(f"invalid replica acceptance {e}")
+            accepted[key] = e.end_cycle
+    for slot, table in [(s,drained) for s in outgoing]+[(local+j,accepted) for j in incoming]:
+        for part in tiles:
+            key = slot,part
+            if any((*key,c) not in table for c in range(workers)):
+                raise ValueError(f"missing weight worker {key}")
+            ready = max(table[(*key,c)] for c in range(workers))
+            if table is drained and (key not in published or published[key] < ready):
+                raise ValueError(f"missing or premature publication {key}")
+            if key in first and first[key] < ready:
+                raise ValueError(f"premature consumer {key}")
+    return dict(tiles=issued, bytes_sent=issued*33792, drains=len(drained), publications=len(published),
+                accepted=len(accepted), max_owner_us=max(costs)/CYCLES_PER_US)
 
 
 def check_dw_returns(events, hidden, intermediate, replicas, expected_groups=None):
@@ -545,7 +625,11 @@ def _details(e):
             args.update(tile_lines=128 if e.stage == "PackXTokens" else 256)
         if e.stage == "PackXTokens":
             args.update(input_format="BF16" if e.slot == -1 else "MXFP8")
-    elif e.stage in ("SendW1", "SendW2"):
+    elif e.stage.startswith("OwnerTile"):
+        args.update(implementation="MX_OWNER_DUAL_STORE", tile=e.x, target_slot=e.y, tile_bytes=33792)
+    elif e.stage in ("AcceptW1", "AcceptW2"):
+        args.update(implementation="MX_REPLICA_VIEW")
+    elif e.stage.startswith(("OwnerDrain", "OwnerPublish")) or e.stage in ("SendW1", "SendW2"):
         args.update(target_rank=e.x, replica=e.y)
     elif e.stage in TRANSFERS:
         args.update(m_block=e.x, rows=e.y)
@@ -642,7 +726,7 @@ def export_trace(raw, directory, step=1):
         writer = csv.writer(csv_file)
         fields = Event._fields.index("issue")
         details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued",
-                   "cast_open", "joint_dp", "result_mask", "stripe_rows", "dx_stream")
+                   "cast_open", "joint_dp", "result_mask", "stripe_rows", "dx_stream", "tile", "target_slot", "tile_bytes", "replica")
         writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", *details))
         for e in events:
             args = _details(e)

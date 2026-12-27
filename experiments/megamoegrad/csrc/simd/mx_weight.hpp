@@ -98,8 +98,11 @@ __simd_vf__ inline void vf_mx_weight(__ubuf__ uint8_t* src, __ubuf__ uint8_t* ds
     }
 }
 
+template <typename Timer = void>
 __aicore__ inline void pack_mx_weight(__gm__ uint8_t* src, __gm__ uint8_t* sf, __gm__ uint8_t* dst, uint32_t lines,
-                                      uint32_t depth, uint32_t core, uint32_t workers)
+                                      uint32_t depth, uint32_t core, uint32_t workers,
+                                      __gm__ uint8_t* remote = nullptr, Timer* timer = nullptr,
+                                      uint32_t stage = 0, uint32_t home = 0, uint32_t target = 0)
 {
     constexpr uint32_t bytes = 256 * 132;
     constexpr auto cache = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
@@ -107,6 +110,7 @@ __aicore__ inline void pack_mx_weight(__gm__ uint8_t* src, __gm__ uint8_t* sf, _
     kUbEmpty.notify(0);
     kUbEmpty.notify(1);
     for (uint32_t t = core, slot = 0; t < tiles; t += workers, slot ^= 1) {
+        if constexpr (!__is_same(Timer, void)) timer->begin();
         const uint32_t row = t / steps * 256, col = t % steps * 128;
         auto in = reinterpret_cast<__ubuf__ uint8_t*>(16384 + slot * 2 * bytes);
         auto out = in + bytes;
@@ -118,9 +122,15 @@ __aicore__ inline void pack_mx_weight(__gm__ uint8_t* src, __gm__ uint8_t* sf, _
         vf_mx_weight(in, out);
         kOutputFull.notify(slot);
         kOutputFull.wait(slot);
+        // The packed tile already contains the 1024 paired exponent bytes.
+        // Queue both stores before returning this UB credit.
+        if constexpr (!__is_same(Timer, void))
+            asc_copy_ub2gm(remote + uint64_t(t) * bytes, out, bytes);
         asc_copy_ub2gm(dst + uint64_t(t) * bytes, out, bytes);
         kUbEmpty.notify(slot);
+        if constexpr (!__is_same(Timer, void)) timer->issue(stage, home, t, target);
     }
+    if constexpr (!__is_same(Timer, void)) timer->begin();
     kUbEmpty.wait(0);
     kUbEmpty.wait(1);
 }

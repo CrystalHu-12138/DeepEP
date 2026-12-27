@@ -174,6 +174,24 @@ void check(unsigned lines, unsigned depth, unsigned tile, unsigned cores, bool s
         for (unsigned c = 0; c < cores; ++c)
             deep_ep::mega_moe_grad::simd::pack_mx_weight(src.data(), sf.data(), out.data(), lines, depth, c, cores);
         assert(out == expected);
+        struct Trace {
+            unsigned t, step;
+            void begin() {}
+            void issue(unsigned stage,unsigned home,unsigned tile,unsigned target) {
+                assert(stage==1 && home==5 && target==17 && tile==t);
+                t+=step;
+            }
+        };
+        std::vector<uint8_t> peer(expected.size()+1024,0x56);
+        std::fill(out.begin(),out.end(),0xcc);
+        for(unsigned c=0;c<cores;++c) {
+            Trace timer{c,cores};
+            deep_ep::mega_moe_grad::simd::pack_mx_weight(src.data(),sf.data(),out.data(),lines,depth,c,cores,
+                    peer.data()+512,&timer,1,5,17);
+            assert(timer.t >= expected.size()/33792);
+        }
+        assert(out==expected && !memcmp(out.data(),peer.data()+512,out.size()));
+        for(unsigned i=0;i<512;++i) assert(peer[i]==0x56 && peer[512+out.size()+i]==0x56);
     }
     for (bool full : {false, true}) {
         std::vector<uint8_t> out(expected.size(), 0xa5);

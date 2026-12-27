@@ -56,6 +56,14 @@ enum Stage : uint32_t {
     kMetadata = 0x1001b,
     kGradDot = 0x1001c,
     kDxReady = 0x1001d,
+    kOwnerTileW2 = 0x1001e,
+    kOwnerTileW1 = 0x1001f,
+    kOwnerDrainW2 = 0x10020,
+    kOwnerDrainW1 = 0x10021,
+    kOwnerPublishW2 = 0x10022,
+    kOwnerPublishW1 = 0x10023,
+    kAcceptW2 = 0x10024,
+    kAcceptW1 = 0x10025,
 };
 
 constexpr uint64_t kProtocol = 0x4d470002;

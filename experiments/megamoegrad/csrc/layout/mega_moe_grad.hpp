@@ -107,7 +107,9 @@ struct Workspace {
     Buffer<uint32_t> status{next_offset, 1};
     Buffer<uint32_t> error{next_offset, 1, 4, 32};
     Buffer<uint32_t> num_contributors{next_offset, 1, 4, 32};
-    Buffer<uint32_t> num_tokens{next_offset, 1, 64, 32};  // Keep the status view at byte 672.
+    Buffer<uint32_t> num_tokens{next_offset, 1, 32, 32};
+    // Former padding before byte 672. Vote stays immutable after SyncPlan.
+    Buffer<uint32_t> owner_vote{next_offset, 2, 4, 32};
     Buffer<uint32_t> pipelined{next_offset, 1, 4, 32};
     Buffer<uint32_t> peer_tokens{next_offset, kNumMaxRanks, 4, 256};
     uint64_t weight_elements = uint64_t(config.hidden) * config.intermediate_hidden;
@@ -182,7 +184,7 @@ __host__ __aicore__ constexpr uint32_t blocks_for(uint32_t rows)
 // Every Cube completion word has exactly one writer. Vector completion counts
 // cover all blocks, independently of the size of a worker's local pending mask.
 struct Slot {
-    uint32_t pairs, input, us, packed2, packed1, transposed;
+    uint32_t pairs, input, us, packed2, packed1, transposed, owner;
 };
 struct Block {
     uint32_t arrived, packed, us, z, dp, dx;
@@ -269,6 +271,7 @@ struct Arena {
 namespace deep_ep::mega_moe_grad {
 struct Workspace : layout::Workspace {
     pipeline::Arena arena;
+    bool owner_pack = false;
     __aicore__ explicit Workspace(const KernelArgs& a) : layout::Workspace(a.config), arena(a, a.config) {}
 };
 }  // namespace deep_ep::mega_moe_grad
@@ -321,6 +324,9 @@ struct Expert {
         dw_done = replica ? r.dw_done.get_ptr(base, s - local) : nullptr;
         w2 = shared ? r.packed_shared.address(base) : r.packed.address(base, s % local);
         uint64_t n = uint64_t(h) * width;
+        // Only the internal A34 replica slots change format. Original input
+        // views stay ND. The packed home survives until SyncRetire.
+        if (replica && w.owner_pack) w2 = w.weights.address(a.local_base(), s);
         w1 = w2 + mx_bytes(n);
         wt = w1 + mx_bytes(2 * n);
         auto saved = shared ? a.shared_gate : a.gate;

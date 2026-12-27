@@ -119,12 +119,33 @@ __aicore__ inline void send_weight(const KernelArgs& a, const Workspace& w, uint
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t target = q.target.load(a.scratch, i);
         if (target % local != j) continue;
-        timer.begin();
         uint64_t peer = a.peers[target / local];
         const uint32_t home = w.home_expert.load(base, i);
         uint64_t src = w.weights.address(base, home), dst = w.weights.address(peer, local + j);
         uint64_t data = part ? 0 : w.expert.w2, sf = part ? w.expert.sf1 : w.expert.sf2;
         uint64_t bytes = part ? 2 * w.weight_elements : w.weight_elements;
+        if (w.owner_pack) {
+            const auto& c = a.config;
+            const uint64_t offset = part ? mx_bytes(w.weight_elements) : 0;
+            const uint64_t packed = q.packed.address(a.scratch, home) + offset;
+            simd::pack_mx_weight(get_ptr<uint8_t>(src + data), get_ptr<uint8_t>(src + sf),
+                                 get_ptr<uint8_t>(packed), part ? c.hidden : c.intermediate_hidden,
+                                 part ? 2 * c.intermediate_hidden : c.hidden, block_idx, c.num_aic,
+                                 get_ptr<uint8_t>(dst + offset), &timer,
+                                 part ? timing::kOwnerTileW1 : timing::kOwnerTileW2, home, target);
+            flush();
+            timer.end(part ? timing::kOwnerDrainW1 : timing::kOwnerDrainW2, home, target / local, j);
+            auto s = q.slot.get_ptr(a.scratch, home);
+            // Exactly one destination per requested home, so the home
+            // completion count also elects the unique remote publisher.
+            if (last(part ? &s->packed1 : &s->packed2, c.num_aic)) {
+                timer.begin();
+                w.weight_ready.store(peer, 1, 2 * j + part);
+                timer.end(part ? timing::kOwnerPublishW1 : timing::kOwnerPublishW2, home, target / local, j);
+            }
+            continue;
+        }
+        timer.begin();
         transfer<Transfer::kWindow>(a, w, src + data, dst + data, bytes);
         transfer<Transfer::kWindow>(a, w, src + sf, dst + sf, bytes / 32);
         flush();

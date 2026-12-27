@@ -78,6 +78,9 @@ void asc_copy_ub2gm(bfloat16_t* to,bfloat16_t* ub,unsigned bytes) {
     copies.push_back({bank[input_slot],uint64_t(to)});
     converted=0;
 }
+namespace deep_ep::mega_moe_grad::simd {
+template<class... Args> void pack_mx_weight(Args...) { assert(false); }
+}
 #include <comm/mega_moe_grad.hpp>
 using namespace deep_ep::mega_moe_grad;
 using namespace deep_ep::mega_moe_grad::pipeline;

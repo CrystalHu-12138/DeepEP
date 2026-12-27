@@ -905,6 +905,53 @@ class TimerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected 30"):
                 timer.kernel_details(paths)
 
+    def test_ownerpack(self):
+        raw = np.zeros((6,12,4), dtype=np.int64)
+        raw[:,0] = timer.PROTOCOL,0,100,900
+        raw[:,1,1] = range(6)
+        raw[:,1,2] = 1
+        ids = {s:i for i,s in timer.NAMES.items()}
+        def emit(lane, t, name, slot=0, x=0, y=0, issue=False):
+            k = raw[lane,0,1]+2
+            tag = (slot<<32) | ids[name] | (timer.ISSUE if issue else 0)
+            raw[lane,k] = t,t+5,tag,(y<<32)|x
+            raw[lane,0,1] += 1
+        for c in range(2):
+            lane=3*c+1
+            for i,part in enumerate(("W2","W1")):
+                base=110+100*i
+                for tile in range(c,2*(i+1),2):
+                    emit(lane,base+tile*10,"OwnerTile"+part,0,tile,1,True)
+                emit(lane,base+50,"OwnerDrain"+part,0,1,0)
+                if c==1:
+                    emit(lane,base+60,"OwnerPublish"+part,0,1,0)
+                emit(lane+1,base+70,"Accept"+part,1)
+        emit(0,400,"DownDgrad",1,issue=True)
+        emit(3,410,"GateUpDgrad",0,issue=True)
+        def check(ev):
+            return timer.check_ownerpack(ev,local=1,workers=2,hidden=256,intermediate=256,
+                                         outgoing={0:(1,0)},incoming=[0])
+        events=timer.decode(raw)
+        info=check(events)
+        self.assertEqual([info[k] for k in ("tiles","bytes_sent","drains","publications","accepted")],
+                         [6,6*33792,4,2,4])
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(raw,tmp)
+            with (Path(tmp)/"rank0000_step01.csv").open() as f:
+                rows=[r for r in csv.DictReader(f) if r["stage"].startswith("OwnerTile")]
+            self.assertEqual(len(rows),6)
+            self.assertTrue(all(r["category"]=="issue" and r["tile_bytes"]=="33792" for r in rows))
+        for stage,fields in (("OwnerTileW2",dict(y=2)),("OwnerPublishW1",dict(start_cycle=102)),
+                ("DownDgrad",dict(start_cycle=101)),("GateUpDgrad",dict(start_cycle=101))):
+            with self.assertRaises(ValueError):
+                check([e._replace(**fields) if e.stage==stage else e for e in events])
+        for stage in ("OwnerTileW1","OwnerDrainW2","OwnerPublishW1","AcceptW2"):
+            with self.assertRaises(ValueError):
+                check([e for e in events if e.stage!=stage])
+        raw[1,2,3] ^= 1
+        with self.assertRaisesRegex(ValueError,"owner weight"):
+            timer.decode(raw)
+
     def test_stage_ids(self):
         header = (ROOT / "csrc/ascend/timer.hpp").read_text()
         stages = header.split("enum Stage : uint32_t {")[1].split("};")[0]
