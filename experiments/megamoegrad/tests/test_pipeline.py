@@ -158,7 +158,7 @@ bool expired(const KernelArgs&, const Workspace&, uint64_t) { assert(false); ret
 // COMMUNICATE
 }
 
-void check_peer_rotation(unsigned count) {
+void check_peer_rotation(unsigned count, bool single_owner = false) {
     KernelArgs a{};
     auto& c = a.config;
     c.hidden = 3584;
@@ -186,15 +186,16 @@ void check_peer_rotation(unsigned count) {
             for (unsigned j = 0; j < count; ++j) {
                 q[j].initialized = true;
                 q[j].jobs[part].init(n);
-                w.replica_request.store(a.local_base(), (7 - j % 7) * 8 + j + 1, j);
+                w.replica_request.store(a.local_base(), (single_owner ? 7 : 7 - j % 7) * 8 + j + 1, j);
                 std::fill_n(Expert(a, w, 8 + j).dw_done + base, n * cols, 1u);
             }
             unsigned offset = block_idx % 4;
             if (offset >= count) offset = block_idx % 2;
+            if (single_owner) offset = 0;
             unsigned probe = offset ? offset : 1;
             Expert other(a, w, 8 + probe);
             CommTimer timer;
-            bool diverted = false;
+            uint32_t diverted = 0;
             auto issue = [&] { return q[0].issue_return(a, w, e, timer, count - 1, diverted); };
             // The alternate must not promote an unready primary or skip
             // a missing column. Equal owners and pending packs also fall back.
@@ -206,19 +207,31 @@ void check_peer_rotation(unsigned count) {
             other.dw_done[base + cols - 1] = 1;
             w.replica_request.store(a.local_base(), 57u + probe, probe);
             assert(issue() && !diverted);
-            w.replica_request.store(a.local_base(), (7 - probe) * 8 + probe + 1, probe);
+            w.replica_request.store(a.local_base(), (single_owner ? 7 : 7 - probe) * 8 + probe + 1, probe);
             q[probe].inputs.init(1);
             assert(issue() && !diverted);
             q[probe].inputs.pop(1);
             assert(issue() && diverted == bool(offset));
             assert(timer.events.back().second == 8 + offset);
+            // The second candidate lacks one column. Serve the primary
+            // immediately and start a fresh two-alternate budget.
+            other.dw_done[base + 2 * cols - 1] = 0;
+            assert(issue() && !diverted && timer.events.back().second == 8);
+            other.dw_done[base + 2 * cols - 1] = 1;
+            for (unsigned pick = 1; pick <= 2; ++pick) {
+                assert(issue() && diverted == (offset ? pick : 0));
+                assert(timer.events.back().second == 8 + offset);
+                if (offset) assert(timer.coords.back().first == pick);
+            }
             assert(issue() && !diverted && timer.events.back().second == 8);
             for (unsigned j = 0; j < count; ++j) {
                 Expert current(a, w, 8 + j);
                 while (q[j].jobs[part].bits) {
-                    const bool owed = diverted;
+                    const unsigned before = diverted;
                     assert(q[j].issue_return(a, w, current, timer, count - 1 - j, diverted));
-                    assert(!owed || (!diverted && timer.events.back().second == 8 + j));
+                    const bool primary = timer.events.back().second == 8 + j;
+                    assert(diverted == (primary ? 0 : before + 1) && diverted <= 2);
+                    assert(!single_owner || primary);
                     assert(timer.events.size() <= count * n);
                 }
             }
@@ -234,6 +247,50 @@ void check_peer_rotation(unsigned count) {
         }
         assert(chunks.size() == count * n * 56);
     }
+}
+
+// The budget follows the worker, even if dP/dX intervene and the next
+// eligible weight part changes. Use monotonically arriving done flags.
+void check_mixed_returns() {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = c.intermediate_hidden = B;
+    c.num_local_experts = 2;
+    c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = 2 * B;
+    c.num_aic = 32;
+    c.num_ranks = 3;
+    Workspace w(a);
+    std::vector<uint32_t> controls(w.arena.control_bytes / 4);
+    std::vector<uint32_t> meta((w.return_slot.offset - w.expert_start.offset) / 4);
+    a.scratch = uint64_t(controls.data());
+    a.peers[0] = uint64_t(meta.data()) - w.expert_start.offset;
+    meta[3] = B;
+    meta[4] = 2 * B;
+    w.replica_request.store(a.local_base(), 3u, 0);
+    w.replica_request.store(a.local_base(), 6u, 1);
+    block_idx = 1;
+    Expert primary(a, w, 2), next(a, w, 3);
+    Returns q[2]{};
+    assert(!q[0].complete(primary) && !q[1].complete(next));
+    q[0].inputs.pop(1);
+    q[1].inputs.pop(1);
+    std::fill_n(primary.dw_done + 2, 4, 1u);
+    std::fill_n(next.dw_done, 6, 1u);
+    CommTimer timer;
+    uint32_t diverted = 0;
+    auto expect = [&](unsigned stage, unsigned slot, unsigned budget) {
+        assert(q[0].issue_return(a, w, primary, timer, 1, diverted));
+        assert(timer.events.back() == std::make_pair(stage, slot) && diverted == budget);
+    };
+    expect(timing::kPutDw1, 3, 1);
+    primary.block[0].dp = 1;
+    primary.block[0].dx = kDxShards;
+    expect(timing::kPutDp, 2, 1);
+    expect(timing::kPutDx, 2, 1);
+    expect(timing::kPutDw1, 3, 2);
+    std::fill_n(primary.dw_done, 2, 1u);
+    expect(timing::kPutDw2, 2, 0);
+    expect(timing::kPutDw2, 3, 1);
 }
 
 // Exercise the real outer progress loop with a full window and a singleton
@@ -471,6 +528,8 @@ int main() {
         }
     }
     check_peer_progress();
+    check_mixed_returns();
+    check_peer_rotation(8, true);
     for (unsigned count = 2; count <= 8; ++count) check_peer_rotation(count);
     for (unsigned local : {4u, 8u, 9u}) check_pack_first(local);
     Returns r{};
