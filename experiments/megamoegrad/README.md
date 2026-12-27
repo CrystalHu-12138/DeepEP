@@ -64,7 +64,7 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out, timer
 
 保存 BF16 Gate/Up 的 256 行满块使用 SIMD 计算 `Activation` 和 `ActivationGrad`，包含共享专家和路由专家、有截断和无截断的情况。前向每次处理 16 行 × 256 列，反向每次处理 4 行 × 256 列。尾块和重算使用通用 `SIMT`。
 
-反向在 UB 的 [16, 81) KiB 区间存放概率、32 个 lane 的 FP32 累加值和两个输入输出槽。每个 lane 按原有列顺序执行 8 次融合乘加。两路 Z 写回后，路由专家用 SIMT 从 UB 读取累加值并执行原有 warp 归约，结果写入对应条带的 dP 分量。共享专家跳过 dP。
+反向在 UB 的 [16, 81) KiB 区间存放概率、32 个 lane 的 FP32 累加值和两个输入输出槽。每个 lane 按原有列顺序执行 8 次融合乘加。路由专家借用当前条带尚未量化的 Gate MX 输出区暂存 32 KiB 累加值，待 MTE3 写回后由 SIMT 从 GM 读取并执行原有 warp 归约。归约完成后 `PackZ` 覆盖该区域，所有条带就绪后 Cube 才读取 Z。共享专家跳过 dP 及暂存步骤。
 
 两个激活阶段都计到写回完成。原始 x 的第 30 位表示 SIMD，第 31 位表示旧版展开 SIMT，两者互斥。解析器保留 `SIMT_saved_full` 事件，导出 x 为行块号，y 为条带号。SIMD 反向的 `dp_reduction` 显示 `SIMT` 或 `none`，跨条带的 `ReduceDp` 单独计时。
 

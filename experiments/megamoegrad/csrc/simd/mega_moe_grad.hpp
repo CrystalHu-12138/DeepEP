@@ -520,10 +520,15 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
     const auto limit = a.config.activation_clamp;
     const bool use_simd = full && gate;
     if (use_simd) {
-        if constexpr (kBackward)
-            simd::activation_grad(gate, prob, get_ptr<float>(p.du), get_ptr<float>(p.partial), tmp, e.width, j, limit);
-        else
+        if constexpr (kBackward) {
+            // Gate PackZ owns this whole tile until it publishes block[b].z.
+            static_assert(B * 32 * sizeof(float) <= mx_bytes(B * B));
+            auto staging = get_ptr<float>(p.zh + j * mx_bytes(B * B));
+            simd::activation_grad(gate, prob, get_ptr<float>(p.du), get_ptr<float>(p.partial), tmp, staging, e.width, j,
+                                  limit);
+        } else {
             simd::activation(gate, prob, tmp, e.width, j, limit);
+        }
     } else {
         asc_vf_call<vf_stripe<kBackward>>(cce::dim3(B), gate, get_ptr<float>(p.gate), prob, get_ptr<float>(p.du),
                                           get_ptr<float>(p.partial), tmp, n, e.width, j, limit);

@@ -48,8 +48,8 @@ __simd_vf__ inline void vf_activation_grad(__ubuf__ uint16_t* gate, __ubuf__ uin
     }
 }
 
-// Keep the exact same warp primitive and row-to-warp mapping as vf_stripe.
-__simt_vf__ __aicore__ __launch_bounds__(256) void vf_grad_dot(__ubuf__ float* sums, __gm__ float* partial)
+// SIMT reads staged GM values with vf_stripe's warp primitive and row mapping.
+__simt_vf__ __aicore__ __launch_bounds__(256) void vf_grad_dot(__gm__ float* sums, __gm__ float* partial)
 {
     const uint32_t lane = threadIdx.x % 32;
     for (uint32_t r = threadIdx.x / 32; r < 256; r += 8) {
@@ -59,8 +59,8 @@ __simt_vf__ __aicore__ __launch_bounds__(256) void vf_grad_dot(__ubuf__ float* s
 }
 
 __aicore__ inline void activation_grad(__gm__ uint16_t* gate, __gm__ float* prob, __gm__ float* du,
-                                       __gm__ float* partial, __gm__ float* out, uint32_t width, uint32_t j,
-                                       float limit)
+                                       __gm__ float* partial, __gm__ float* out, __gm__ float* staging, uint32_t width,
+                                       uint32_t j, float limit)
 {
     constexpr uint32_t base = 16 * 1024, rows = 4, count = rows * 256, bytes = count * 16;
     constexpr uint32_t slots = base + 256 * (1 + 32) * sizeof(float);
@@ -101,10 +101,14 @@ __aicore__ inline void activation_grad(__gm__ uint16_t* gate, __gm__ float* prob
     kUbEmpty.wait(4);
     kUbEmpty.wait(5);
     if (prob) {
+        // The last V -> MTE3 event covers all 256 rows. Publish them before
+        // the SIMT warp reads its lane values from this stripe's Gate MX tile.
+        asc_copy_ub2gm(staging, sums, 256 * 32 * sizeof(float));
         asc_sync();
-        asc_vf_call<vf_grad_dot>(cce::dim3(256), sums, partial + j * 256);
+        asc_sync_data_barrier(DSB_DDR);
+        asc_vf_call<vf_grad_dot>(cce::dim3(256), staging, partial + j * 256);
     }
-    // The caller flushes the SIMT store before recording completion and reusing UB.
+    // Caller retires SIMT before PackZ can overwrite staging.
 }
 
 }  // namespace deep_ep::mega_moe_grad::simd

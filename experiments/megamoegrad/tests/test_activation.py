@@ -134,15 +134,21 @@ vector_float asc_fma(vector_float x, vector_float y, vector_float z, vector_bool
     return map_lanes<vector_float>([&](unsigned i) { return m[i] ? std::fma(x[i], y[i], z[i]) : 0.f; });
 }
 namespace cce { using dim3 = unsigned; }
-bool drained;
+bool drained, visible;
+float* staging;
+constexpr int DSB_DDR = 1;
 void asc_sync() {
     for (auto e : {kUbEmpty, kInputFull, kOutputFull})
         for (unsigned i = 4; i < 8; ++i) assert(!e.set[i]);
     drained = true;
 }
+void asc_sync_data_barrier(int kind) {
+    assert(drained && kind == DSB_DDR);
+    visible = true;
+}
 template<auto F>
 void asc_vf_call(unsigned threads, float* sums, float* partial) {
-    assert(drained && threads == B);
+    assert(visible && sums == staging && threads == B);
     for (unsigned tid = B; tid--;) {
         threadIdx.x = tid;
         row = tid / 32;
@@ -177,9 +183,15 @@ void check_grad(unsigned width, unsigned j, float limit, bool shared) {
     memcpy(reference, lanes, sizeof(lanes));
     memset(lanes, 0xa5, sizeof(lanes));
     memset(ub, 0x55, sizeof(ub));
-    drained = false;
-    simd::activation_grad(gate.data(), p, du.data(), out_dp.data() + 1, actual.data() + 1, width, j, limit);
-    assert(drained == !shared);
+    constexpr unsigned tile = B * 264 / sizeof(float);
+    std::vector<float> zh(2 * (width / B) * tile + 2, -19.f);
+    staging = zh.data() + 1 + j * tile;
+    drained = visible = false;
+    simd::activation_grad(gate.data(), p, du.data(), out_dp.data() + 1, actual.data() + 1, staging, width, j, limit);
+    assert(drained == !shared && visible == !shared);
+    if (!shared) assert(!memcmp(reference, staging, sizeof(reference)));
+    for (unsigned i = 0; i < zh.size(); ++i)
+        if (shared || i <= j * tile || i > j * tile + B * 32) assert(zh[i] == -19.f);
     assert(!memcmp(expected.data(), actual.data() + 1, expected.size() * sizeof(float)));
     assert(actual.front() == -43.f && actual.back() == -43.f);
     if (!shared) assert(!memcmp(reference, lanes, sizeof(lanes)));
