@@ -14,6 +14,7 @@ from typing import NamedTuple
 PROTOCOL = 0x4D470002
 ISSUE = 1 << 31
 PANEL_SIMD = 1 << 31  # In the x coordinate of input and U/Z packs.
+ACTIVATION_SIMD = 1 << 30  # Forward Activation only. Bit 31 is reserved for unrolled SIMT.
 INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
@@ -229,7 +230,12 @@ def decode(raw):
             x = coords & 0xFFFFFFFF
             panel_simd = stage in PANEL_STAGES and bool(x & PANEL_SIMD)
             saved_full = stage in ACTIVATIONS and bool(x & SAVED_FULL)
-            if panel_simd or saved_full:
+            if stage == "Activation" and x & ACTIVATION_SIMD:
+                if saved_full:
+                    raise ValueError(f"conflicting activation flags on rank {rank} lane {lane} index {index}")
+                panel_simd = True
+                x &= ~ACTIVATION_SIMD
+            elif panel_simd or saved_full:
                 x &= 0x7FFFFFFF
             events.append(
                 Event(*prefix, index, stage, slot, x, coords >> 32, start, end, issue, panel_simd, saved_full)
@@ -282,7 +288,7 @@ def _details(e):
         if e.stage in SWIGLU:
             args.update(stripe_owner=e.core)
         if e.stage in ACTIVATIONS:
-            args.update(implementation="SIMT_saved_full" if e.saved_full else "SIMT")
+            args.update(implementation="SIMD" if e.panel_simd else "SIMT_saved_full" if e.saved_full else "SIMT")
         if e.stage in PANEL_STAGES:
             args.update(
                 implementation="SIMD" if e.panel_simd else "SIMT", tile_lines=128 if e.stage == "PackUTokens" else 256
