@@ -438,6 +438,27 @@ void check_dx_lanes(unsigned rows, unsigned workers, bool saved, bool replica, u
     Expert e(a,w,replica);
     bool enabled = saved && ranks > 1 && workers >= 8 && workers <= 32 && rows >= 2*B;
     assert(help_dx(a,e) == enabled);
+    assert(e.stream_dx(e.blocks-1)==(workers<=32 && rows%B==0));
+    if (e.stream_dx(0)) {
+        auto flags=e.done(0)+3*e.j;
+        sub_block=1;
+        for (block_idx=0;block_idx<kDxShards;++block_idx) {
+            VectorQueue q{};
+            q.initialized=q.w1=q.w2=true;
+            q.dx.split(kDxShards,e.workers);
+            bool finished=false;
+            CommTimer t;
+            std::fill_n(flags,e.q,1u);
+            flags[e.q-1]=0;
+            assert(!q.issue(a,w,e,finished,t) && !finished && e.block[0].dx==block_idx);
+            flags[e.q-1]=1;
+            assert(q.issue(a,w,e,finished,t) && e.block[0].dx==block_idx+1);
+            assert(t.events.size()==1 && t.events[0].first==timing::kDxReady);
+            assert(t.coords[0].second==block_idx && !e.block[0].row_sent[0] && !e.block[0].row_sent[1]);
+        }
+        sub_block=0;
+        std::fill(controls.begin(),controls.end(),0u);
+    }
     if (enabled && replica && rows % B == 0 && e.blocks <= 32) {
         Returns probe{};
         probe.initialized = true;

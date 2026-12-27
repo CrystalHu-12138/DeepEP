@@ -750,14 +750,15 @@ struct VectorQueue {
                 auto p = e.panel(b);
                 const bool dp_rows = !op && e.count(b) == B && e.j <= 64;
                 timer.begin();
-                if (op) {
+                const bool deferred = op && e.stream_dx(b);
+                if (op && !deferred) {
                     const uint32_t start = e.count(b) * shard / kDxShards;
                     const uint32_t end = e.count(b) * (shard + 1) / kDxShards;
                     const uint64_t offset = uint64_t(start) * e.h;
                     if (end > start)
                         cast_dx(get_ptr<float>(p.du) + offset, get_ptr<uint16_t>(p.pair) + offset,
                                 end - start, e.h);
-                } else {
+                } else if (!op) {
                     if (dp_rows)
                         reduce_dp_rows(get_ptr<float>(p.partial), get_ptr<float>(p.dp), e.j);
                     else
@@ -765,7 +766,10 @@ struct VectorQueue {
                                               e.j);
                 }
                 flush();
-                timer.end(op ? timing::kCastDx : timing::kReduceDp, e.slot, b, dp_rows ? 1u : shard);
+                // Four C5 retirement checks still gate both senders and home
+                // admission. A deferred shard has not written BF16 to GM.
+                timer.end(deferred ? timing::kDxReady : op ? timing::kCastDx : timing::kReduceDp,
+                          e.slot, b, dp_rows ? 1u : shard);
                 if (op)
                     asc_atomic_add(&e.block[b].dx, 1u);
                 else

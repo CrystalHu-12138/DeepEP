@@ -160,6 +160,36 @@ struct DwPipe {
     }
 };
 
+// The winner owns both CastDx UB slots until MTE3 drains. Read the final C5
+// row once, run the original conversion, and write only the BF16 route bytes.
+__aicore__ inline void stream_dx_rows(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t b, uint64_t dp)
+{
+    constexpr uint32_t chunk = 8192;
+    auto rows = get_ptr<layout::SourceRow>(a.rows) + e.first + b * B;
+    auto src = get_ptr<float>(e.panel(b).du);
+    kUbEmpty.notify(0);
+    kUbEmpty.notify(1);
+    uint32_t slot = 0;
+    for (uint32_t r = block_idx; r < B; r += e.workers, slot ^= 1) {
+        auto x = reinterpret_cast<__ubuf__ float*>(16384 + slot * chunk * 6);
+        auto y = reinterpret_cast<__ubuf__ bfloat16_t*>(x + chunk);
+        kUbEmpty.wait(slot);
+        asc_copy_gm2ub(x, src + uint64_t(r) * e.h, e.h * 4);
+        kInputFull.notify(slot);
+        kInputFull.wait(slot);
+        vf_dx_block(x, y, e.h);
+        const uint64_t peer = a.peers[load(&rows[r].src_rank_idx)];
+        const uint64_t route = uint64_t(load(&rows[r].token_idx)) * a.config.num_topk + load(&rows[r].topk_idx);
+        if (dp) asc_store_dev(get_ptr<uint32_t>(w.dp.address(peer, route)), load(get_ptr<uint32_t>(dp) + r));
+        kOutputFull.notify(slot);
+        kOutputFull.wait(slot);
+        asc_copy_ub2gm(get_ptr<bfloat16_t>(w.dx.address(peer, route)), y, e.h * 2);
+        kUbEmpty.notify(slot);
+    }
+    kUbEmpty.wait(0);
+    kUbEmpty.wait(1);
+}
+
 __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Expert& e, uint32_t part, uint32_t i,
                             uint32_t owner, uint32_t shift, uint32_t* next, bool joint = false)
 {
@@ -175,7 +205,8 @@ __aicore__ inline void send(const KernelArgs& a, const Workspace& w, const Exper
         }
     } else if (part == kDx) {
         const auto p = e.panel(i);
-        transfer<Transfer::kPutDx>(a, w, p.pair, 0, e.h * 2, e.first + i * B, e.count(i), 0, nullptr, joint ? p.dp : 0);
+        if (e.stream_dx(i)) stream_dx_rows(a, w, e, i, joint ? p.dp : 0);
+        else transfer<Transfer::kPutDx>(a, w, p.pair, 0, e.h * 2, e.first + i * B, e.count(i), 0, nullptr, joint ? p.dp : 0);
     } else {
         uint64_t dst = w.dw.address(a.peers[owner], w.return_slot.load(base, e.slot - e.local));
         const uint64_t bytes = 128ull * (part == kDw2 ? e.h : 2 * e.width) * sizeof(float);
@@ -207,8 +238,11 @@ struct RowStripe {
         asc_sync_data_barrier(DSB_DDR);
         timer.begin();
         send(a, w, e, kDx, b, 0, 0, nullptr, joint);
-        timer.end(timing::kPutDx, e.slot, b | (assist ? timing::kDxAssist : 0) | (joint ? timing::kJointDp : 0),
-                  e.count(b));
+        uint32_t coord = b | (assist ? timing::kDxAssist : 0) | (joint ? timing::kJointDp : 0);
+        if constexpr (Timer::kEnabled) {
+            if (e.stream_dx(b)) coord |= timing::kDxStream;
+        }
+        timer.end(timing::kPutDx, e.slot, coord, e.count(b));
         asc_atomic_or(sent, dx | (joint ? dp : 0));
     }
 };
@@ -254,8 +288,8 @@ struct Returns {
         return !(inputs.bits | jobs[kDp].bits | jobs[kDx].bits);
     }
 
-    // Only packed weights alias the home. Each cast is published after the
-    // last C5 reader retires. Replica dX and dP keep their private panels
+    // Only packed weights alias the home. Each readiness shard follows the
+    // last C5 weight read. Replica dX and dP keep their private panels
     // and their own pending jobs until the normal send/ack paths finish.
     __aicore__ bool casts_ready(const KernelArgs& a, const Expert& e) const
     {
@@ -371,7 +405,11 @@ struct Returns {
         constexpr uint32_t stages[] = {timing::kPutDw2, timing::kPutDp, timing::kPutDx, timing::kPutDw1};
         const uint32_t route = timing::kDwRoute | (dw_shift ? timing::kDwGroup : 0) |
                                (continued ? timing::kDwContinue : 0) | (dw_peer << 8) | 128;
-        timer.end(stages[part], e.slot, i, weight ? route : e.count(i));
+        uint32_t coord = i;
+        if constexpr (Timer::kEnabled) {
+            if (part == kDx && e.stream_dx(i)) coord |= timing::kDxStream;
+        }
+        timer.end(stages[part], e.slot, coord, weight ? route : e.count(i));
         job.pop(mask);
     }
 

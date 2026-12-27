@@ -23,7 +23,7 @@ struct Credits {
     void notify(unsigned i) { assert(i < 2 && !ready[i]); ready[i] = true; }
     void wait(unsigned i) { assert(i < 2 && ready[i]); ready[i] = false; }
     bool empty() const { return !ready[0] && !ready[1]; }
-} ub_empty[2], copy_full[2];
+} ub_empty[2], copy_full[2], kInputFull, kOutputFull;
 #define kUbEmpty ub_empty[sub_block]
 #define kCopyFull copy_full[sub_block]
 struct Copy { uint64_t src, dst; };
@@ -56,6 +56,28 @@ void asc_copy_ub2gm(uint8_t* to, uint8_t* ub, unsigned bytes) {
     assert(active && busy && bytes == expected_bytes);
     copies.push_back({bank[(uint64_t(ub) - 16384) / chunk], uint64_t(to)});
 }
+using bfloat16_t = uint16_t;
+unsigned input_slot, converted;
+void asc_copy_gm2ub(float* ub, float* from, unsigned bytes) {
+    assert(active && bytes==expected_bytes*2 && bytes<=chunk);
+    input_slot=next_slot[sub_block];
+    assert(uint64_t(ub)==16384+input_slot*49152);
+    assert(!kUbEmpty.ready[input_slot] && kInputFull.empty() && kOutputFull.empty());
+    next_slot[sub_block]^=1;
+    busy=true;
+    bank[input_slot]=uint64_t(from);
+}
+void vf_dx_block(float* x,bfloat16_t* y,unsigned h) {
+    assert(active && busy && h*2==expected_bytes && kInputFull.empty());
+    assert(uint64_t(y)==uint64_t(x)+32768 && !converted);
+    converted=h;
+}
+void asc_copy_ub2gm(bfloat16_t* to,bfloat16_t* ub,unsigned bytes) {
+    assert(active && busy && bytes==converted*2 && bytes==expected_bytes && kOutputFull.empty());
+    assert(uint64_t(ub)==16384+input_slot*49152+32768);
+    copies.push_back({bank[input_slot],uint64_t(to)});
+    converted=0;
+}
 #include <comm/mega_moe_grad.hpp>
 using namespace deep_ep::mega_moe_grad;
 using namespace deep_ep::mega_moe_grad::pipeline;
@@ -80,13 +102,16 @@ template<bool Timed> struct Trace {
             assert(active && !busy && kUbEmpty.empty() && kCopyFull.empty());
             if (!sub_block) live = false;
             Expert e(a, w, slot);
-            const unsigned b = row & ~timing::kDxAssist;
+            const unsigned b = row & ~(timing::kDxAssist|timing::kDxStream|timing::kJointDp);
+            const bool stream=e.h<=8192 && e.workers<=32;
+            assert(bool(row & timing::kDxStream)==(Timed && stream));
             assert((slot == 0 || slot == 8) && b < 2 && route == B && bool(row & timing::kDxAssist) == bool(sub_block));
             unsigned k = 0;
             for (unsigned i = block_idx; i < B; i += e.workers) {
                 const unsigned r = e.first + b * B + i, peer = r % a.config.num_ranks;
                 assert(r < 4*B);
-                assert(!dx[r] && copies.at(k).src == e.panel(b).pair + i * 2 * e.h);
+                auto src=stream ? e.panel(b).du+i*4*e.h : e.panel(b).pair+i*2*e.h;
+                assert(!dx[r] && copies.at(k).src==src);
                 assert(copies.at(k).dst == w.dx.address(a.peers[peer], r * 8 + r % 8));
                 dx[r] = true;
                 ++k;
@@ -279,7 +304,7 @@ void check(unsigned h, unsigned width, unsigned workers, unsigned ranks, unsigne
 }
 
 struct RowTrace {
-    static constexpr bool kEnabled = false;
+    static constexpr bool kEnabled = true;
     const KernelArgs& a;
     const Workspace& w;
     const Expert& e;
@@ -294,7 +319,8 @@ struct RowTrace {
         assert(active && !busy && kUbEmpty.empty() && kCopyFull.empty());
         const bool put_x = stage == timing::kPutDx;
         const bool both = x & timing::kJointDp;
-        const unsigned b = x & ~(timing::kDxAssist | timing::kJointDp);
+        const unsigned b = x & ~(timing::kDxAssist | timing::kJointDp | timing::kDxStream);
+        assert(bool(x & timing::kDxStream) == (put_x && e.stream_dx(b)));
         assert(slot == e.slot && b < 3 && n == e.count(b));
         assert(put_x || (stage == timing::kPutDp && !both && !sub_block));
         assert(bool(x & timing::kDxAssist) == bool(sub_block));
@@ -307,7 +333,7 @@ struct RowTrace {
             unsigned i = b*B+r, route = (i^7)*8 + (5*i)%8;
             uint64_t peer = a.peers[(i*3+2)%8];
             if (put_x) {
-                assert(copies.at(k).src == e.panel(b).pair + r*2*e.h);
+                assert(copies.at(k).src == (e.stream_dx(b) ? e.panel(b).du + r*4*e.h : e.panel(b).pair + r*2*e.h));
                 assert(copies.at(k).dst == w.dx.address(peer,route));
             }
             if (!put_x || both) {
@@ -412,6 +438,8 @@ void check_joint(unsigned slot, unsigned workers) {
 
 int main() {
     check(3584, 1792, 32, 8, 4);
+    check(8192, 1792, 32, 8, 4);
+    check(8448, 1792, 32, 8, 4);
     check<false>(3584, 1792, 32, 8, 4);
     check<false>(3584, 1792, 31, 8, 1);
     check<false>(3328, 1792, 32, 8, 4);

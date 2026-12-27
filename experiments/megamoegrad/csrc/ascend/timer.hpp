@@ -55,6 +55,7 @@ enum Stage : uint32_t {
     kInitMetadata = 0x1001a,
     kMetadata = 0x1001b,
     kGradDot = 0x1001c,
+    kDxReady = 0x1001d,
 };
 
 constexpr uint64_t kProtocol = 0x4d470002;
@@ -63,6 +64,7 @@ constexpr uint32_t kIssue = 1u << 31;
 constexpr uint32_t kPanelSimd = 1u << 31;
 constexpr uint32_t kPackAssist = 1u << 30;  // Routed input shard won by AIV1, in x.
 constexpr uint32_t kDxAssist = 1u << 30;    // Routed PutDx stripe won by AIV1, in x.
+constexpr uint32_t kDxStream = 1u << 28;    // PutDx converts FP32 on its sending lane.
 constexpr uint32_t kCastOpen = 1u << 30;    // GetPair after all replica casts, before queue retirement.
 constexpr uint32_t kJointDp = 1u << 29;     // PutDx also wrote dP using the same inverse routes.
 // Activation and ActivationGrad use bit 30 for SIMD. Bit 31 identifies legacy unrolled SIMT.

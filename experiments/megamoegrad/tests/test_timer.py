@@ -340,6 +340,31 @@ class TimerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "PutDx"):
                 timer.decode(bad)
 
+    def test_stream_dx_flag(self):
+        raw = np.zeros((96,4,4),dtype=np.int64)
+        raw[:,0] = timer.PROTOCOL,0,100,900
+        raw[:,1,1] = range(96)
+        raw[:,1,2] = 1
+        raw[2,0,1] = 2
+        raw[2,2] = 101,110,0x1001D,0
+        raw[2,3] = 120,160,8,(256<<32)|timer.DX_ASSIST|timer.DX_STREAM
+        raw[4,0,1] = 1
+        raw[4,2] = 120,170,8,(256<<32)|timer.DX_STREAM
+        ready,helper,owner = [e for e in timer.decode(raw) if e.stage!="Kernel"]
+        self.assertEqual(ready.stage,"DxReady")
+        self.assertEqual((helper.assisted,owner.assisted),(True,False))
+        for e in (helper,owner):
+            self.assertTrue(e.dx_stream)
+            self.assertEqual((e.x,timer._details(e)["implementation"]),(0,"SIMD_CAST_SEND"))
+        raw[2,3,3] |= timer.JOINT_DP
+        joint = next(e for e in timer.decode(raw) if e.joint_dp)
+        self.assertTrue(joint.assisted and joint.dx_stream)
+        self.assertEqual((joint.x, joint.result_mask, timer._details(joint)["implementation"]),
+                         (0, 3, "SIMD_CAST_SEND_DP"))
+        raw[4,2,3] -= 1<<32
+        with self.assertRaisesRegex(ValueError,"streaming PutDx"):
+            timer.decode(raw)
+
     def test_cast_open_flag(self):
         raw = np.zeros((3, 3, 4), dtype=np.int64)
         raw[:, 0] = timer.PROTOCOL, 0, 100, 900
@@ -390,6 +415,26 @@ class TimerTest(unittest.TestCase):
 
         check(events)
         stats = timer.row_return_stats(events, 3584)
+        fused = raw.copy()
+        for e in events:
+            if e.stage not in ("CastDx", "PutDx"):
+                continue
+            lane = 3*e.core + (2 if e.lane == "AIV1" else 1)
+            rec = fused[lane, e.index + 2]
+            if e.stage == "CastDx":
+                rec[2] = (e.slot << 32) | ids["DxReady"]
+            else:
+                rec[3] |= timer.DX_STREAM
+        streamed = timer.decode(fused)
+        timer.validate_dx_returns(streamed, rows=[512,512], workers=8, hidden=3584)
+        self.assertEqual(timer.row_return_stats(streamed, 3584), stats)
+        with tempfile.TemporaryDirectory() as tmp:
+            timer.export_trace(fused, tmp)
+            with (Path(tmp) / "rank0000_step01.csv").open() as stream:
+                dx = [r for r in csv.DictReader(stream) if r["stage"] == "PutDx"]
+            self.assertEqual(sum(r["dx_stream"] == "1" for r in dx), 32)
+            self.assertEqual(sum(r["implementation"] == "SIMD_CAST_SEND_DP" for r in dx), 24)
+            self.assertEqual(sum(r["implementation"] == "SIMD_CAST_SEND" for r in dx), 8)
         self.assertEqual(stats, dict(dx=32, dp=32, joint=24, physical=40, joint_fraction=0.75,
                                      dx_bytes=1024*3584*2, dp_bytes=1024*4, service_cycles=32*23+8*11))
         with tempfile.TemporaryDirectory() as tmp:
@@ -462,6 +507,12 @@ class TimerTest(unittest.TestCase):
 
         check(events)
         self.assertEqual(sum(e.cast_open for e in events), 16)
+        fused = [e._replace(stage="DxReady") if e.stage == "CastDx"
+                 else e._replace(dx_stream=True) if e.stage == "PutDx" else e for e in events]
+        check(fused)
+        with self.assertRaisesRegex(ValueError, "premature cast-open"):
+            check([e._replace(end_cycle=185) if e.slot == 1 and e.stage == "DxReady" and e.x == 1
+                   else e for e in fused])
         stats = timer.row_return_stats(events, 2048)
         self.assertEqual((stats["dx"],stats["dp"],stats["physical"],stats["service_cycles"]), (64,64,64,320))
         with tempfile.TemporaryDirectory() as tmp:
@@ -504,6 +555,15 @@ class TimerTest(unittest.TestCase):
                  if e.slot == 0 and e.stage == "GetPair" else e for e in events]
         early.extend(timer.Event(0, "pipeline", b, "AIV1", 0, "ReduceDp", 1, b, 1, 120, 155) for b in (0, 1))
         check(early)
+        streamed = [e._replace(stage="DxReady") if e.stage == "CastDx"
+                    else e._replace(dx_stream=True) if e.stage == "PutDx" else e for e in early]
+        timer.validate_dx_returns(streamed, rows=[512,512], workers=8, hidden=3584)
+        with self.assertRaisesRegex(ValueError, "inconsistent dX readiness"):
+            timer.validate_dx_returns(streamed, rows=[512,512], workers=8, hidden=8448)
+        i = next(i for i,e in enumerate(streamed) if e.stage=="PutDx")
+        streamed[i] = streamed[i]._replace(dx_stream=False)
+        with self.assertRaisesRegex(ValueError, "inconsistent PutDx"):
+            check(streamed)
         early[-1] = early[-1]._replace(end_cycle=161)
         with self.assertRaisesRegex(ValueError, "premature cast-open"):
             check(early)
@@ -868,7 +928,7 @@ class TimerTest(unittest.TestCase):
             set(re.findall(r"timing::k(\w+)", source)),
             set(timer.NAMES.values())
             | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight"}
-            | {"DwGroup", "DwRoute", "DwContinue", "PackAssist", "DxAssist", "CastOpen", "JointDp"},
+            | {"DwGroup", "DwRoute", "DwContinue", "PackAssist", "DxAssist", "CastOpen", "JointDp", "DxStream"},
         )
 
     def test_device_writer(self):

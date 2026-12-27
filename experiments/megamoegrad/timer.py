@@ -20,6 +20,7 @@ INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
 PACK_ASSIST = 1 << 30  # Routed input shard won by idle AIV1.
 DX_ASSIST = 1 << 30  # Routed PutDx won by idle AIV1.
 CAST_OPEN = 1 << 30  # GetPair admitted by completed replica casts and reductions.
+DX_STREAM = 1 << 28
 JOINT_DP = 1 << 29  # One PutDx completion also covers the matching FP32 dP stripe.
 PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
@@ -83,6 +84,7 @@ NAMES = {
     0x1001A: "InitMetadata",
     0x1001B: "Metadata",
     0x1001C: "GradDot",
+    0x1001D: "DxReady",
 }
 
 # Preserve physical AIV assignment, including assisted routed PutDx on
@@ -116,6 +118,7 @@ SWIGLU = {
 COMBINE = {
     "ReduceDp": "COMBINE_REDUCE_DP",
     "CastDx": "COMBINE_CAST_DX",
+    "DxReady": "COMBINE_DX_READY",
     "GatherDp": "COMBINE_GATHER_DP",
     "Combine": "COMBINE",
     "AddDw1": "COMBINE_ADD_DW1",
@@ -180,6 +183,7 @@ class Event(NamedTuple):
     cast_open: bool = False
     joint_dp: bool = False
     stripe_rows: int = 0
+    dx_stream: bool = False
 
     @property
     def result_mask(self):
@@ -265,7 +269,7 @@ def decode(raw):
                 if joint and (issue or slot < 0 or coords >> 32 != 256 or x & PANEL_SIMD or not 8 <= lanes // 3 <= 32):
                     raise ValueError(f"invalid joint PutDx on rank {rank} lane {lane} index {index}")
                 x &= ~(DX_ASSIST | JOINT_DP)
-            elif stage == "PutDp" and (lane % 3 != 1 or x & (DX_ASSIST | JOINT_DP)):
+            elif stage == "PutDp" and (lane % 3 != 1 or x & (DX_ASSIST | JOINT_DP | DX_STREAM)):
                 raise ValueError(f"invalid standalone PutDp on rank {rank} lane {lane} index {index}")
             elif assisted:
                 if lane % 3 != 2 or slot < 0 or stage == "PackX" or issue or not (x & PANEL_SIMD):
@@ -290,6 +294,13 @@ def decode(raw):
                 x &= 0x7FFFFFFF
             y = coords >> 32
             event = Event(*prefix, index, stage, slot, x, y, start, end, issue, panel_simd, saved_full, grad8, assisted)
+            if stage == "PutDx" and x & DX_STREAM:
+                if issue or slot < 0 or y != 256 or lanes//3 > 32 or x & PANEL_SIMD:
+                    raise ValueError("invalid streaming PutDx")
+                event = event._replace(x=x & ~DX_STREAM, dx_stream=True)
+            if stage == "DxReady" and (lane%3 != 2 or issue or slot < 0 or y >= 4 or lanes//3 > 32
+                                        or (4*x+y) % (lanes//3) != lane//3):
+                raise ValueError("invalid DxReady shard")
             if stage == "GetPair" and x & CAST_OPEN:
                 if issue or lane % 3 != 1 or slot < 0 or not 0 < y <= 256:
                     raise ValueError("invalid cast-open GetPair")
@@ -370,7 +381,7 @@ def row_return_stats(events, hidden):
                 dx_bytes=dx_rows * hidden * 2, dp_bytes=dp_rows * 4, service_cycles=cycles)
 
 
-def validate_dx_returns(events, *, rows, workers, assist=True):
+def validate_dx_returns(events, *, rows, workers, assist=True, hidden=None):
     """Audit one rank/step, with routed row counts in home then replica order."""
     local = len(rows) // 2
     if not local or len(rows) != 2 * local or workers < 1 or min(rows) < 0:
@@ -379,7 +390,7 @@ def validate_dx_returns(events, *, rows, workers, assist=True):
     has_joint = False
     early_replicas = set()
     for e in events:
-        if e.stage not in ("CastDx", "ReduceDp", "PutDx", "PutDp", "GetPair"):
+        if e.stage not in ("CastDx", "DxReady", "ReduceDp", "PutDx", "PutDp", "GetPair"):
             continue
         if not 0 <= e.slot < len(rows) or not 0 <= e.core < workers or e.issue:
             raise ValueError(f"invalid routed event {e}")
@@ -395,8 +406,8 @@ def validate_dx_returns(events, *, rows, workers, assist=True):
                 raise ValueError(f"invalid ReduceDp {key}")
             dp_ready[key] = e.end_cycle
             continue
-        cast = e.stage == "CastDx"
-        key = e.stage, e.slot, e.x, e.y if cast else e.core
+        cast = e.stage in ("CastDx", "DxReady")
+        key = "CastDx" if cast else e.stage, e.slot, e.x, e.y if cast else e.core
         if key in tasks or count <= 0 or e.x < 0:
             raise ValueError(f"duplicate or invalid event {key}")
         if (e.assisted or e.joint_dp) and not (assist and e.stage == "PutDx" and count == 256
@@ -422,7 +433,13 @@ def validate_dx_returns(events, *, rows, workers, assist=True):
     try:
         for s in reversed(range(len(rows))):
             for b in range((rows[s] + 255) // 256):
-                ready = max(tasks["CastDx", s, b, k].end_cycle for k in range(4))
+                shards = [tasks["CastDx", s, b, k] for k in range(4)]
+                ready = max(e.end_cycle for e in shards)
+                stream = shards[0].stage == "DxReady"
+                eligible = workers <= 32 and rows[s] >= (b + 1) * 256
+                if (any(e.stage != shards[0].stage for e in shards) or (stream and not eligible)
+                        or (hidden is not None and stream != (eligible and 0 < hidden <= 8192 and hidden % 256 == 0))):
+                    raise ValueError(f"inconsistent dX readiness {s, b}")
                 # A cast-open excerpt can omit home reductions. A joint
                 # trace must include both producers for every routed block.
                 reduced = dp_ready[s, b] if has_joint or s in early_replicas else dp_ready.get((s, b), 0)
@@ -430,6 +447,8 @@ def validate_dx_returns(events, *, rows, workers, assist=True):
                     produced[s-local] = max(produced[s-local], ready, reduced)
                 for c in range(workers):
                     dx = tasks["PutDx", s, b, c]
+                    if dx.dx_stream != stream:
+                        raise ValueError(f"inconsistent PutDx source {s, b, c}")
                     dp = tasks["PutDp", s, b, c]
                     get = tasks["GetPair", s, b, c]
                     if dx.start_cycle < ready:
@@ -492,7 +511,7 @@ def _details(e):
         args.update(worker=e.x, workers=e.y, implementation="SIMD" if e.panel_simd else "SIMT")
     elif e.stage == "ReduceDp":
         args.update(m_block=e.x, implementation="SIMD" if e.y else "SIMT")
-    elif e.stage == "CastDx":
+    elif e.stage in ("CastDx", "DxReady"):
         args.update(m_block=e.x, shard=e.y)
     elif e.stage in ("PackW1", "PackW2") and e.x == BF16_WEIGHT:
         args.update(implementation="SIMD_BF16", input_format="BF16", tile_lines=64)
@@ -541,7 +560,9 @@ def _details(e):
             )
         elif e.stage in ("PutDx", "PutDp"):
             args.update(assisted=e.assisted, stripe_owner=e.core, joint_dp=int(e.joint_dp),
-                        result_mask=e.result_mask, stripe_rows=e.stripe_rows)
+                        result_mask=e.result_mask, stripe_rows=e.stripe_rows, dx_stream=int(e.dx_stream))
+            if e.dx_stream:
+                args["implementation"] = "SIMD_CAST_SEND_DP" if e.joint_dp else "SIMD_CAST_SEND"
     elif e.stage in ("ReduceDw1", "ReduceDw2"):
         args.update(contributor=e.x)
     return args
@@ -621,7 +642,7 @@ def export_trace(raw, directory, step=1):
         writer = csv.writer(csv_file)
         fields = Event._fields.index("issue")
         details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued",
-                   "cast_open", "joint_dp", "result_mask", "stripe_rows")
+                   "cast_open", "joint_dp", "result_mask", "stripe_rows", "dx_stream")
         writer.writerow((*Event._fields[:fields], "duration_us", "family", "category", *details))
         for e in events:
             args = _details(e)

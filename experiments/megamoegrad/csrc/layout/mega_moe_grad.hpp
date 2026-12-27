@@ -356,6 +356,12 @@ struct Expert {
     {
         return rows - b * B < B ? rows - b * B : B;
     }
+    // C5 writes a private FP32 panel, retained through SyncReturns. Both
+    // potential senders must make exactly the same staging decision.
+    __aicore__ bool stream_dx(uint32_t b) const
+    {
+        return !shared && count(b) == B && workers <= 32 && h <= 8192 && !(h % 256);
+    }
 };
 
 }  // namespace deep_ep::mega_moe_grad::pipeline
