@@ -7,7 +7,7 @@ import torch
 
 pytest.importorskip("torch_npu")
 from experiments.megamoegrad import Layout, SymBuffer, allocate_timer, megamoe_backward, save_metadata
-from experiments.megamoegrad.timer import decode
+from experiments.megamoegrad.timer import BF16_WEIGHT, decode
 from experiments.megamoegrad.tests.device_cases import prepare_random
 from experiments.megamoegrad.tests.reference import mx, ref
 from experiments.megamoegrad.tests.run_megamoegrad import parse_args
@@ -286,15 +286,27 @@ def test_saved_activation_timer(clamp):
     )
     case.check(out, False)
     events = decode(raw.cpu())
+    pairs = [e for e in events if e.stage == "MakePair"]
+    assert sorted(e.x for e in pairs) == list(range(2 * b.cores))
+    assert all(e.panel_simd and not e.issue and e.y == 2 * b.cores for e in pairs)
+    pair_end = max(e.end_cycle for e in pairs)
+    for stage in ("PackW1", "PackW2"):
+        weights = [e for e in events if e.stage == stage and e.slot == -1]
+        assert sorted(e.core for e in weights) == list(range(b.cores))
+        assert all(e.lane == "AIV1" and e.x == BF16_WEIGHT and not e.issue for e in weights)
+        assert all(pair_end <= e.start_cycle for e in weights)
     for slot in (-1, *range(cfg.local)):
         for stage in ("Activation", "ActivationGrad"):
             work = [e for e in events if e.stage == stage and e.slot == slot]
             assert sorted((e.x, e.y) for e in work) == [(r, j) for r in range(2) for j in range(2)]
             assert all(not e.issue and e.panel_simd == (stage == "Activation" and e.x == 0) for e in work)
             assert all(e.saved_full == (stage == "ActivationGrad" and not clamp and e.x == 0) for e in work)
-        tokens = [e for e in events if e.stage == "PackDyTokens" and e.slot == slot]
-        assert sorted((e.x, e.y) for e in tokens) == [(b, s) for b in range(2) for s in range(8)]
-        assert all(not e.issue and e.panel_simd and e.lane == ("AIV1" if slot == -1 else "AIV0") for e in tokens)
+        for stage in ("PackDyTokens", "PackXTokens"):
+            tokens = [e for e in events if e.stage == stage and e.slot == slot]
+            assert sorted((e.x, e.y) for e in tokens) == [(b, s) for b in range(2) for s in range(8)]
+            assert all(not e.issue and e.lane == ("AIV1" if slot == -1 else "AIV0") for e in tokens)
+            assert all(e.panel_simd == (slot != -1 or stage == "PackDyTokens" or e.x == 0) for e in tokens)
+            assert all(pair_end <= e.start_cycle for e in tokens)
 
 
 @pytest.mark.parametrize("topk", [2, 8])

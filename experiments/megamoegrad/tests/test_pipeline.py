@@ -37,25 +37,79 @@ using namespace deep_ep::mega_moe_grad;
 using namespace deep_ep::mega_moe_grad::pipeline;
 
 // Keep each pack busy until the real pipeline flush retires it.
-enum class Format { kPair, kBfloat16 };
+enum class Format { kPair, kBfloat16, kWeight, kWeightTransposed, kBfloat16Transposed };
 bool simd_path;
+uint64_t original_x;
 template<bool Dw, class... T> void pack(T...) { busy = true; simd_path = false; }
 namespace simd {
+    template<class... T> void pack_mx_weight(T...) { busy = simd_path = true; }
+    void pack_bf16_weight(uint16_t* src, uint8_t*, unsigned lines, unsigned depth, unsigned core, unsigned workers) {
+        const bool w1 = lines == 256 || lines == H;
+        assert(uint64_t(src) == (w1 ? 512 : 1024));
+        assert(depth == (lines == H || lines == I ? H : w1 ? 1024 : 256) && core < workers);
+        busy = simd_path = true;
+    }
+    void pack_bf16_tokens(uint16_t* x, uint8_t*, unsigned, unsigned, unsigned) {
+        assert(uint64_t(x) == original_x);
+        busy = simd_path = true;
+    }
     template<class... T> void pack_mx_dy(T...) { busy = simd_path = true; }
     template<unsigned Tile, bool Single = false, class... T> void pack_mx_tokens(T...) { busy = simd_path = true; }
 }
 struct PackTimer {
+    bool full;
     std::vector<unsigned> stages;
     void begin() { assert(!busy); }
     void end(unsigned stage, int slot, unsigned x, unsigned y) {
         assert(!busy && bool(x & timing::kPanelSimd) == simd_path);
         assert((x & ~timing::kPanelSimd) <= 1 && y < kPackShards);
         if (stage == timing::kPackDyTokens || stage == timing::kPackXTokens)
-            assert(simd_path == (slot != -1 || stage == timing::kPackDyTokens));
+            assert(simd_path == (slot != -1 || stage == timing::kPackDyTokens || full));
         stages.push_back(stage);
     }
 };
 // PACK_INPUT
+// PACK_WEIGHT
+
+struct WeightTimer {
+    std::vector<std::pair<unsigned, unsigned>> stages;
+    void begin() { assert(!busy); }
+    void end(unsigned stage, int slot, unsigned path = 0) {
+        assert(!busy && slot == -1 && bool(path) == simd_path);
+        stages.emplace_back(stage, path);
+    }
+};
+
+void check_shared_weights(unsigned workers, unsigned sf, bool recompute, bool full_size = false) {
+    KernelArgs a{};
+    auto& c = a.config;
+    c.hidden = full_size ? H : 256;
+    c.intermediate_hidden = c.shared_intermediate_hidden = full_size ? I : 512;
+    c.num_local_experts = c.num_tokens = c.num_max_tokens_per_rank = c.num_ranks = 1;
+    c.num_aic = workers;
+    a.shared_gate = recompute ? 0 : 512;
+    a.shared_w1 = 512;
+    a.shared_w2 = 1024;
+    a.shared_sf1 = sf & 1 ? 2048 : 0;
+    a.shared_sf2 = sf & 2 ? 4096 : 0;
+    Workspace w(a);
+    std::vector<uint32_t> controls(w.arena.control_bytes / 4);
+    a.scratch = uint64_t(controls.data());
+    Expert e(a, w, 2);
+    for (block_idx = 0; block_idx < workers; ++block_idx) {
+        WeightTimer timer;
+        assert(pack_weight<true>(a, w, e, timer));
+        assert(pack_weight<false>(a, w, e, timer));
+        WeightTimer expected;
+        const unsigned tiles = full_size ? 196 : 4;
+        expected.stages.emplace_back(timing::kPackW2, a.shared_sf2 ? workers <= tiles : workers <= 4 * tiles ? 2 : 0);
+        if (recompute) expected.stages.emplace_back(timing::kPackW1Transposed, 0);
+        expected.stages.emplace_back(timing::kPackW1, a.shared_sf1 ? workers <= 2 * tiles : workers <= 8 * tiles ? 2 : 0);
+        assert(timer.stages == expected.stages);
+    }
+    assert(e.state->packed1 == workers && e.state->packed2 == workers);
+    assert(e.state->transposed == (recompute ? workers : 0));
+}
 
 // Real private return queues, dispatch and DMA replaced by completion words.
 namespace deep_ep::mega_moe_grad::pipeline {
@@ -297,7 +351,8 @@ void check(unsigned h, unsigned i, unsigned local, unsigned rows, unsigned worke
         if (input.dw1) stages.push_back(timing::kPackXTokens);
         for (unsigned b = 0; b < std::min(blocks, 2u); ++b) {
             for (unsigned s = 0; s < kPackShards; ++s) {
-                PackTimer timer;
+                original_x = a.x + uint64_t(b) * B * h * 2;
+                PackTimer timer{e.count(b) == B};
                 pack_input(a, w, input, b, s, timer);
                 assert(timer.stages == stages && !busy);
                 assert(e.block[b].packed == s + 1 && e.state->input == (s + 1 == kPackShards));
@@ -407,7 +462,11 @@ int main() {
         }
         assert(r.can_open_home());
     }
+    for (unsigned workers : {1u, 4u, 8u, 16u, 32u, 64u})
+        for (unsigned sf = 0; sf < 4; ++sf)
+            for (bool recompute : {false, true}) check_shared_weights(workers, sf, recompute);
     check_sparse_layout();
+    check_shared_weights(32, 0, false, true);
     check(3584, 1792, 8, 2048, 32, true, false);
     check(3584, 1792, 8, 4096, 32, true, true);
     for (unsigned workers : {1u, 3u, 32u, 64u}) {
@@ -415,6 +474,7 @@ int main() {
         check(768, 512, 9, 8193, workers, false, false);
         check(256, 768, 3, 16385, workers, false, true);
         check(512, 256, 5, 257, workers, true, false);
+        check(512, 256, 5, 257, workers, true, true);
     }
 }
 """
@@ -429,6 +489,8 @@ class PipelineTest(unittest.TestCase):
             source = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
             start = source.index("template <typename Timer>\n__aicore__ inline void pack_input(")
             pack_input = source[start : source.index("\n}", start) + 2]
+            start = source.index("template <bool kDown, typename Timer>\n__aicore__ inline bool pack_weight(")
+            pack_weight = source[start : source.index("\n}", start) + 2]
             comm = (ROOT / "csrc/comm/mega_moe_grad.hpp").read_text()
             returns = comm[comm.index("struct Returns {") : comm.index("__aicore__ inline bool expired")]
             start = comm.index("template <typename Timer>\n__aicore__ inline void communicate(")
@@ -437,7 +499,7 @@ class PipelineTest(unittest.TestCase):
             exe = root / "queue"
             subprocess.run(
                 ["c++", "-std=c++17", "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
-                input=check.replace("// PACK_INPUT", pack_input),
+                input=check.replace("// PACK_INPUT", pack_input).replace("// PACK_WEIGHT", pack_weight),
                 text=True,
                 check=True,
             )

@@ -3,6 +3,7 @@
 #include <ascend/sync.hpp>
 #include <scheduler/mega_moe_grad.hpp>
 #include <simd/activation.hpp>
+#include <simd/mx_bf16.hpp>
 #include <simd/mx_dy.hpp>
 #include <simd/mx_panel.hpp>
 #include <simd/mx_tokens.hpp>
@@ -607,12 +608,15 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
     }
     if (e.dw1) {
         timer.begin();
-        if (e.shared)
-            pack<true>(a.x + uint64_t(b) * B * e.h * 2, p.xs, Format::kBfloat16, e.h, n, 128, idx, kPackShards);
+        const uint64_t x = a.x + uint64_t(b) * B * e.h * 2;
+        if (e.shared && full)
+            simd::pack_bf16_tokens(get_ptr<uint16_t>(x), get_ptr<uint8_t>(p.xs), e.h, idx, kPackShards);
+        else if (e.shared)
+            pack<true>(x, p.xs, Format::kBfloat16, e.h, n, 128, idx, kPackShards);
         else
             simd::pack_mx_tokens<128>(get_ptr<uint8_t>(pair), get_ptr<uint8_t>(p.xs), e.h, n, pitch, idx, kPackShards);
         flush();
-        timer.end(timing::kPackXTokens, e.trace_slot(), e.shared ? b : b | timing::kPanelSimd, idx);
+        timer.end(timing::kPackXTokens, e.trace_slot(), !e.shared || full ? b | timing::kPanelSimd : b, idx);
     }
     if (last(&e.block[b].packed, kPackShards)) asc_atomic_add(&e.state->input, 1u);
 }
@@ -636,18 +640,22 @@ __aicore__ inline bool pack_weight(const KernelArgs& a, const Workspace& w, cons
     }
     const uint32_t lines = kDown ? e.width : e.h, depth = kDown ? e.h : 2 * e.width;
     const uint64_t dst = kDown ? e.w2 : e.w1;
-    // H and I are multiples of 256. Keep warp striping for small matrices
-    // where assigning whole tiles would leave workers idle.
+    // BF16 splits each tile into four 64-row quarters. Keep warp striping
+    // when assigning whole work units would leave workers idle.
     static_assert(B == 256);
-    const bool use_simd = sf && (lines / B) * (depth / 128) >= e.workers;
+    const uint32_t tiles = (lines / B) * (depth / 128);
+    const bool use_simd = sf && tiles >= e.workers;
+    const bool bf16 = e.shared && !sf && !(lines % B) && !(depth % 128) && tiles * 4 >= e.workers;
     timer.begin();
-    if (use_simd)
+    if (bf16)
+        simd::pack_bf16_weight(get_ptr<uint16_t>(data), get_ptr<uint8_t>(dst), lines, depth, idx, e.workers);
+    else if (use_simd)
         simd::pack_mx_weight(get_ptr<uint8_t>(data), get_ptr<uint8_t>(sf), get_ptr<uint8_t>(dst), lines, depth, idx,
                              e.workers);
     else
         pack<false>(data, dst, sf ? Format::kWeight : Format::kBfloat16, lines, depth, B, idx, e.workers, sf);
     flush();
-    timer.end(kDown ? timing::kPackW2 : timing::kPackW1, e.trace_slot(), use_simd);
+    timer.end(kDown ? timing::kPackW2 : timing::kPackW1, e.trace_slot(), bf16 ? timing::kBf16Weight : use_simd);
     asc_atomic_add(kDown ? &e.state->packed2 : &e.state->packed1, 1u);
     return true;
 }
