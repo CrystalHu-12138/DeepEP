@@ -62,6 +62,8 @@ megamoe_backward(buf, dy, dx, dp, dw1, dw2, meta, gate_up_out=gate_up_out, timer
 
 每组按 AIC、AIV0、AIV1 顺序记录。每个任务保存起止 cycle、任务 ID、专家槽和两个坐标。专家槽 −1 为共享专家，−2 为全局任务。协议 `0x4d470002` 用任务 ID 的第 31 位标记 `ISSUE`。离线工具兼容旧协议 `0x4d470001`，保留旧记录的计时边界。
 
+`Activation` 和 `ActivationGrad` 在完整 256 行块、有 BF16 Gate/Up 留存且未配置截断时使用 `SIMT_saved_full`，其余情况使用通用 `SIMT`。原始 x 的第 31 位标记专用路径。两种路径都在写回完成后结束计时，保留每个线程的八项 dP 累加顺序。
+
 完整 256 行块使用 SIMD 双缓冲，`PackUTokens`、`PackZTokens` 每次处理 128 行 × 64 列，横向 `PackZ` 每次处理 64 行 × 128 列。三者都计到写回完成。尾块走 SIMT 补零，`PackUTokens` 计到写回完成，两个 Z 量化任务记录下发区间。原始 x 的第 31 位标记 SIMD，离线解析后 x 仍为行块号。时间线和逐核 CSV 的 `implementation` 标记实际路径。
 
 路由专家在 AIV0 打包输入，共享专家在 AIV1 打包输入。`PackDy` 按 128 行 × 128 列重排已量化的 256 行满块，尾块用 SIMT 补齐。`PackDy`、重算时的 `PackX` 和所需的 `PackDyTokens`、`PackXTokens` 分别计到写回完成，坐标为行块号和分片号。解析器保留旧版 `ISSUE` 记录的下发语义。

@@ -341,25 +341,42 @@ using simd::Format;
 
 // U1 has no dU dependency. F5 consumes one C3 column, produces both
 // Gate and Up stripes and keeps only its local P1 dot product.
-template <bool kBackward>
+template <bool kBackward, bool kSavedFull = false>
 __simt_vf__ __aicore__ __launch_bounds__(256) void vf_stripe(__gm__ uint16_t* gate, __gm__ float* recomputed,
                                                              __gm__ float* prob, __gm__ float* du,
-                                                             __gm__ float* partial, __gm__ float* temp, uint32_t rows,
-                                                             uint32_t width, uint32_t j, float limit)
+                                                             __gm__ float* partial, __gm__ float* __restrict__ temp,
+                                                             uint32_t rows, uint32_t width, uint32_t j, float limit)
 {
+    if constexpr (kSavedFull) {
+        rows = B;
+        limit = __uint_as_float(0x7f800000u);
+    }
+    // Expose independent BF16 loads and exponentials without changing the
+    // eight ordered FP32 contributions per lane or the final warp reduction.
+    constexpr uint32_t columns_per_lane = B / 32;
+    constexpr uint32_t factor = kSavedFull ? columns_per_lane : 1;
     uint32_t lane = threadIdx.x % 32;
     for (uint32_t r = threadIdx.x / 32; r < rows; r += 8) {
         float p = prob ? prob[r] : 1.0f, sum = 0;
-        for (uint32_t col = lane; col < B; col += 32) {
-            uint32_t idx = r * 2 * width + j * B + col;
-            float g =
-                gate ? simd::load_bf16(gate, idx) : __uint_as_float(uint32_t(simd::round_bf16(recomputed[idx])) << 16);
-            float v = gate ? simd::load_bf16(gate, idx + width)
-                           : __uint_as_float(uint32_t(simd::round_bf16(recomputed[idx + width])) << 16);
+        const uint64_t gate_row = r * 2 * width + j * B + lane;
+        const uint64_t du_row = r * width + j * B + lane;
+#pragma unroll factor
+        for (uint32_t k = 0; k < columns_per_lane; ++k) {
+            const uint32_t col = lane + k * 32;
+            const uint64_t idx = gate_row + k * 32;
+            float g, v;
+            if (kSavedFull || gate) {
+                g = simd::load_bf16(gate, idx);
+                v = simd::load_bf16(gate, idx + width);
+            } else {
+                g = __uint_as_float(uint32_t(simd::round_bf16(recomputed[idx])) << 16);
+                v = __uint_as_float(uint32_t(simd::round_bf16(recomputed[idx + width])) << 16);
+            }
+            // Keep the original min/max semantics even for signaling BF16 NaNs.
             float a = fminf(g, limit), b = fmaxf(-limit, fminf(v, limit));
             float sig = 1.0f / (1.0f + expf(-a)), silu = a * sig;
             if constexpr (kBackward) {
-                float d = du[r * width + j * B + col];
+                float d = du[du_row + k * 32];
                 sum += d * (silu * b);
                 temp[r * B + col] = g <= limit ? d * p * b * sig * (1.0f + a * (1.0f - sig)) : 0;
                 temp[B * B + r * B + col] = fabsf(v) <= limit ? d * p * silu : 0;
@@ -494,14 +511,21 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
     auto tmp = w.arena.temp.get_ptr(a.scratch, block_idx);
     uint32_t n = e.count(b);
     timer.begin();
-    asc_vf_call<vf_stripe<kBackward>>(
-        cce::dim3(B), e.gate ? e.gate + uint64_t(b) * B * 2 * e.width : get_ptr<uint16_t>(0), get_ptr<float>(p.gate),
-        e.shared ? get_ptr<float>(0) : e.prob + b * B, get_ptr<float>(p.du), get_ptr<float>(p.partial), tmp, n, e.width,
-        j, a.config.activation_clamp);
-    flush();
-    timer.end(kBackward ? timing::kActivationGrad : timing::kActivation, e.trace_slot(), b, j);
     static_assert(B == 256);
     const bool full = n == B;
+    auto gate = e.gate ? e.gate + uint64_t(b) * B * 2 * e.width : get_ptr<uint16_t>(0);
+    auto prob = e.shared ? get_ptr<float>(0) : e.prob + b * B;
+    const auto limit = a.config.activation_clamp;
+    const bool saved_full = full && gate && limit == __builtin_inff();
+    if (saved_full)
+        asc_vf_call<vf_stripe<kBackward, true>>(cce::dim3(B), gate, get_ptr<float>(0), prob, get_ptr<float>(p.du),
+                                                get_ptr<float>(p.partial), tmp, n, e.width, j, limit);
+    else
+        asc_vf_call<vf_stripe<kBackward>>(cce::dim3(B), gate, get_ptr<float>(p.gate), prob, get_ptr<float>(p.du),
+                                          get_ptr<float>(p.partial), tmp, n, e.width, j, limit);
+    flush();
+    timer.end(kBackward ? timing::kActivationGrad : timing::kActivation, e.trace_slot(),
+              saved_full ? b | timing::kSavedFull : b, j);
     if constexpr (!kBackward) {
         timer.begin();
         const auto dst = p.us + j * mx_bytes(B * B);
