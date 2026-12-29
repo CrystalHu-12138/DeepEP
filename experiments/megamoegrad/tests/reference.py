@@ -126,6 +126,7 @@ class Batch:
     plan: torch.Tensor
     rows: list
     seed: int
+    planes: list | None = None
 
 
 def make_batch(cfg, world, mode, seed, replicas=True, ids=None):
@@ -141,6 +142,20 @@ def make_batch(cfg, world, mode, seed, replicas=True, ids=None):
     return Batch(x, dy, ids, p, plan, rows, seed)
 
 
+def batch_weights(batch, cfg, rank, slot=None):
+    if batch.planes is None:
+        expert = len(batch.rows) * cfg.local + rank if slot is None else rank * cfg.local + slot
+        return weight_pair(cfg.h, cfg.i, batch.seed + 100 + expert)
+    result = []
+    for data, scale in batch.planes[rank][int(slot is None)]:
+        index = 0 if slot is None else slot
+        q, sf = data[index], scale[index]
+        values = q.view(torch.float8_e4m3fn).float()
+        values.unflatten(0, (-1, 32)).mul_(torch.exp2(sf.float() - 127)[:, None, :])
+        result.append((values, q, sf))
+    return result
+
+
 def slot_inputs(batch, cfg, rank, slot):
     rows = batch.rows[rank]
     src, t, lane = rows[rows[:, 0] == slot, 1:].long().T
@@ -149,7 +164,7 @@ def slot_inputs(batch, cfg, rank, slot):
     g = rank * cfg.local + slot if slot < cfg.local else int(batch.plan[rank, slot - cfg.local])
     if g < 0 or not (batch.ids[src, t, lane] == g).all():
         raise ValueError("physical slot does not match logical route")
-    w1, w2 = weight_pair(cfg.h, cfg.i, batch.seed + 100 + g)
+    w1, w2 = batch_weights(batch, cfg, *divmod(g, cfg.local))
     return g, (src, t, lane), (batch.x[src, t], batch.dy[src, t], w1[0], w2[0], batch.prob[src, t, lane, None])
 
 
@@ -164,7 +179,7 @@ def saved_gate(batch, cfg, rank):
 
 
 def shared_weights(batch, cfg, rank):
-    return weight_pair(cfg.h, cfg.i, batch.seed + 100 + len(batch.rows) * cfg.local + rank)
+    return batch_weights(batch, cfg, rank)
 
 
 def reference(batch, cfg, rank, *, shared, limit, accumulate=False):

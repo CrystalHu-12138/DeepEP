@@ -127,16 +127,41 @@ torchrun --standalone --nproc-per-node=8 "$runner" \
 
 回放使用 `--routes path.npy` 读取 INT32 的 `[world, seq, topk]` 逻辑专家 ID，或用 `--routes path.npz --route-key skew --microbatch 0` 选择 `[microbatch, world, seq, topk]` 中的一批。形状须与命令行匹配，-1 代表丢弃。文件仅替换路由，权重和输入仍由种子生成。各 rank 在启动前核对所选路由的摘要。
 
-## 按 EP 卡数模拟原始专家与副本
+## EP 主用例：回放 FlexBal 设备规划和量化权重
 
-使用 `--case ep` 按 torchrun 的 `WORLD_SIZE` 生成路由和副本表。也可以只传 `--ep N` 选择此用例并核对实际卡数。原有 `--case ep32` 等价于 `--ep 32`。以下命令在两张卡上运行，每卡 8 个原始专家，并从另一张卡拉取 8 个专家。
+`--ep N`、`--case ep` 和 `--case epN` 默认读取 `reports/flexbal-epN`，也可用 `--flexbal-input DIR` 指定。导出与反向分开运行，避免两个版本的 DeepEP 扩展在同一进程加载。缺少快照时会报错，不会自动切换到固定副本。
+
+1. 在 [wanhaozhang/DeepEP 4776adff](https://github.com/wanhaozhang/DeepEP/tree/4776adffea3123eb87b076011b2055a9bbc19699) 对应的 W8A8 FlexBal wheel 环境里导出。以下命令从本 PR 仓库根目录运行，`FLEXBAL_ROOT` 指向该版本源码。使用新目录，多机时所有 rank 需要看到全部文件。
+
+```sh
+tests=experiments/megamoegrad/tests
+torchrun --standalone --nproc-per-node=8 "$tests/export_flexbal.py" \
+  --root "$FLEXBAL_ROOT" --output reports/flexbal-ep8 --routing-mode imbalanced
+```
+
+导出使用上游 `make_inputs`、`regression_routes`、设备 `rank_plan` 和 `prepare_w8a8_weights(weight_quant="2d")`。与 `run_flexbal_training.py --flexbal --flexbal-planner device --fuse-shared-and-redispatch` 对齐。默认 seed 20260825、随机权重、FP32 路由概率，默认路由为 balanced，可能没有副本。支持六种生成路由、`--flexbal-proportional` 和 `--max-recv-tokens`。EP8 默认每卡 8 个原始专家，全局共 64 个。与全局 256 专家的 EP8 对比时，两步都传 `--expert-per-rank 32`。
+
+2. 切回本 PR 的 MegaMoEGrad 环境，使用相同 EP 和尺寸进行精度验证。
+
+```sh
+torchrun --standalone --nproc-per-node=8 experiments/megamoegrad/tests/run_megamoegrad.py \
+  --ep 8 --output reports/ep8.json
+```
+
+每个 rank 文件保存逻辑与物理 ID、副本映射、X、dY、概率和路由/共享专家的 MXFP8 数据与 Scale。回放先检查所有 rank 的批次和物理 ID，再按物理槽、源 rank、token、TopK 位置排列反向元数据。只对实际参与计算的副本分配归主容量。`slot_rows` 给出槽位行数，`replica_experts` 中 -1 为空槽。导出不执行完整训练，Gate/Up 和梯度仍由本 PR 的独立 CPU 参考实现计算，大尺寸需要充足的主机内存和准备时间。快照只从可信来源读取。
+
+CPU 回归可运行 `python -m pytest -q experiments/megamoegrad/tests/test_flexbal_snapshot.py`。
+
+## 旧解析用例（显式指定 --analytical）
+
+使用 `--analytical` 按 torchrun 的 `WORLD_SIZE` 生成固定路由和副本表。以下命令在两张卡上运行，每卡 8 个原始专家，并从另一张卡拉取 8 个专家。
 
 ```sh
 EP=2
 runner=experiments/megamoegrad/tests/run_megamoegrad.py
 export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:19877
 torchrun --standalone --nproc-per-node="$EP" "$runner" \
-  --ep "$EP" --expert-per-rank 8 --output "reports/ep${EP}.json"
+  --ep "$EP" --analytical --expert-per-rank 8 --output "reports/ep${EP}.json"
 ```
 
 - 默认 H=3584、I=1792、4096 个 token、TopK=8、每卡 L=8，启用共享分支并保存两路 BF16 激活。可通过 `--hidden`、`--ffn`、`--seq`、`--topk`、`--expert-per-rank` 调整。要求至少两卡，TopK 不超过 EP × L，每卡路由条数至少为 2L，确保所有原始槽和副本槽均有输入。
@@ -153,7 +178,7 @@ runner=experiments/megamoegrad/tests/run_megamoegrad.py
 export DEEPEP_SHMEM_ENDPOINT="tcp://${MASTER_ADDR}:19877"
 torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
   --master-addr="$MASTER_ADDR" --master-port=19876 "$runner" \
-  --case ep32 --routing-mode rank-balanced-tails --output reports/ep32-tails.json
+  --case ep32 --analytical --routing-mode rank-balanced-tails --output reports/ep32-tails.json
 ```
 
 [check_ep32.py](check_ep32.py) 用每列或每行仅一个非零元素的权重矩阵和按专家变化的二次幂增益，直接推导六项梯度。默认 TopK=8 时首路概率为 0，第二路为 1/4，其余为 1/8。EP32 默认形状的 `rank-balanced-tails` 将前两个物理槽改为 2040 和 2056 行。
@@ -163,7 +188,7 @@ torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 ## 判定与计时
 
 - 每次启动检查 `status` 和 `used_pipeline`。覆盖模式将输出预填 NaN，累加模式将权重梯度预填 1。两种模式均独立启动两次，逐字节比较对应输出。
-- 小规模逐张量检查有限值，路由 dW 逐个原始专家检查。误差要求为 `||actual - ref||₂ ≤ 0.01 × ||ref||₂ + 1e-5`，额外检查被丢弃的 dP 为零，空专家权重梯度保持预期初值。`--case ep` 的 dX 和四项权重梯度要求精确相等，dP 的绝对和相对容差均为 `1e-5`。
+- 小规模和 FlexBal 回放逐张量检查有限值，路由 dW 逐个原始专家检查。误差要求为 `||actual - ref||₂ ≤ 0.01 × ||ref||₂ + 1e-5`，额外检查被丢弃的 dP 为零，空专家权重梯度保持预期初值。`--analytical` 的 dX 和四项权重梯度要求精确相等，dP 的绝对和相对容差均为 `1e-5`。
 - 默认检查精度和确定性。rank 0 打印 JSON，`--output` 另存同一报告。报告包括物理行数、各梯度最大绝对误差和相对 L2 误差。任何状态、路径、精度或重复性检查失败都会使作业异常退出。
 
 ## 单算子性能测试
@@ -172,7 +197,7 @@ torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 ```sh
 runner=experiments/megamoegrad/tests/run_megamoegrad.py
-EP=2
+EP=8
 export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:19877
 torchrun --standalone --nproc-per-node="$EP" "$runner" \
   --ep "$EP" --perf --profile-dir reports/raw --output "reports/ep${EP}-perf.json"

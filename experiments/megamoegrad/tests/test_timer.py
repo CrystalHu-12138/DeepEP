@@ -984,7 +984,8 @@ class TimerTest(unittest.TestCase):
         with patch.dict(sys.modules, modules):
             from experiments.megamoegrad.tests import run_megamoegrad as runner
 
-            def worker(args, cfg, dev, world):
+            def worker(args, cfg, dev, world, batch):
+                self.assertIsNone(batch)
                 self.assertEqual(world, 2)
                 self.assertEqual(cfg.local, 8)
                 group = SimpleNamespace(rank=lambda: 1, size=lambda: 2, barrier=Mock(), all_gather=lambda x, _: [x, x])
@@ -1003,7 +1004,7 @@ class TimerTest(unittest.TestCase):
             with (
                 patch.multiple(runner, torch=torch, run_worker=worker),
                 patch.dict(runner.os.environ, WORLD_SIZE="2", LOCAL_RANK="1", MEGAMOEGRAD_PROFILE_WORKER="1"),
-                patch.object(sys, "argv", ["runner", "--ep", "2", "--perf"]),
+                patch.object(sys, "argv", ["runner", "--ep", "2", "--analytical", "--perf"]),
             ):
                 runner.main()
             self.assertEqual(dist.init_process_group.call_args.args, ("hccl",))

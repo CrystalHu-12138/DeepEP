@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes as ct
+from dataclasses import replace
 from datetime import timedelta
 import hashlib
 import json
@@ -27,7 +28,9 @@ from experiments.megamoegrad.tests.reference import MODES
 
 def parse_args(argv, world):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", metavar="small|ep", help="random reference or one remote replica per expert")
+    parser.add_argument("--case", metavar="small|ep", help="small random reference or FlexBal EP snapshot")
+    parser.add_argument("--flexbal-input", type=Path, help="snapshot directory from export_flexbal.py (selects ep)")
+    parser.add_argument("--analytical", action="store_true", help="legacy fixed-replica EP fixture")
     parser.add_argument("--ep", type=int, help="EP group size, must match torchrun WORLD_SIZE (selects --case ep)")
     parser.add_argument("--routing-mode", choices=MODES, default="balanced")
     for name in ("seq", "hidden", "ffn", "topk", "expert-per-rank"):
@@ -63,7 +66,7 @@ def parse_args(argv, world):
 
     # Keep --case ep32 and other epN spellings as size-checked aliases.
     if args.case is None:
-        args.case = "ep" if args.ep is not None else "small"
+        args.case = "ep" if args.ep is not None or args.flexbal_input or args.analytical else "small"
     if args.case.startswith("ep") and args.case[2:].isdecimal():
         if int(args.case[2:]) != world:
             parser.error("--case epN must match torchrun WORLD_SIZE")
@@ -84,6 +87,16 @@ def parse_args(argv, world):
         args.save_shared_gate_up = full
     if args.shared_expert == "off" and (args.save_shared_gate_up or args.shared_weight != "bf16"):
         parser.error("shared options require --shared-expert fused")
+    if (not full and (args.analytical or args.flexbal_input)) or (args.analytical and args.flexbal_input):
+        parser.error("choose either an EP snapshot or --analytical")
+    if full and not args.analytical:
+        if (world < 2 or args.topk > world * args.expert_per_rank or args.seq * args.topk < 2 * args.expert_per_rank
+                or args.routes or args.shared_expert != "fused" or args.routing_mode != "balanced"):
+            parser.error("use export_flexbal.py to choose EP routing, or --analytical for the legacy fixture")
+        args.flexbal_input = args.flexbal_input or Path(f"reports/flexbal-ep{world}")
+        args.flexbal = True
+        args.shared_weight = "mx"
+        return args, Layout(*shape, replica_returns=args.expert_per_rank)
     if full:
         if (
             world < 2
@@ -109,7 +122,7 @@ def parse_args(argv, world):
     if args.routes and args.routing_mode != "balanced":
         parser.error("use either --routes or a generated routing mode")
     if world == check_ep32.P and shape == (model.h, model.i, model.local, model.capacity, model.topk):
-        parser.error("use --case ep for the full analytical fixture")
+        parser.error("use --case ep --analytical for the full analytical fixture")
     capacity = world - 1 if args.routing_mode == "imbalanced" else args.expert_per_rank
     return args, Layout(*shape, replica_returns=capacity if args.flexbal else 0)
 
@@ -237,7 +250,7 @@ def profile(args, world):
         write_report(report, args.output)
 
 
-def run(args, cfg, dev, group=None, runtime=None):
+def run(args, cfg, dev, group=None, runtime=None, batch=None):
     rank, world = (group.rank(), group.size()) if group else (0, 1)
     barrier = group.barrier if group else lambda: None
     ids = load_routes(args, cfg, world)
@@ -252,12 +265,14 @@ def run(args, cfg, dev, group=None, runtime=None):
         storage = torch.empty(cfg.size, dtype=torch.uint8, device=dev)
         peers = (storage.data_ptr(),)
     storage[:512].zero_()
-    if args.case == "ep":
+    if args.flexbal_input and batch is None:
+        raise ValueError("EP replay requires a loaded FlexBal snapshot")
+    if args.analytical:
         case = check_ep32.prepare_ep32(
             storage, peers, rank, args.routing_mode == "rank-balanced-tails", cfg, skip_precision=args.perf
         )
     else:
-        case = prepare_random(cfg, rank, storage, peers, args, ids)
+        case = prepare_random(cfg, rank, storage, peers, args, ids, batch=batch)
     if args.perf:
         # HCCL and StoreGroup have different roles. No CPU validation,
         # metadata reads or cross-rank reports in the performance worker.
@@ -267,6 +282,7 @@ def run(args, cfg, dev, group=None, runtime=None):
     if args.case == "ep":
         local["replica_experts"] = case.meta.planned_input[rank].cpu().tolist()
         local["slot_rows"] = torch.bincount(case.meta.rows[:, 0].cpu().long(), minlength=2 * cfg.local).tolist()
+        local["active_replicas"] = sum(n > 0 for n in local["slot_rows"][cfg.local:])
     local["precision"] = case.validate(barrier)
     local["bitwise_repeatable"] = True
     results = group.all_gather(local, "results") if group else [local]
@@ -279,7 +295,23 @@ def run(args, cfg, dev, group=None, runtime=None):
 def main():
     world = int(os.environ.get("WORLD_SIZE", 1))
     args, cfg = parse_args(sys.argv[1:], world)
-    if args.perf and os.environ.get("MEGAMOEGRAD_PROFILE_WORKER") != "1":
+    batch = None
+    profiling = args.perf and os.environ.get("MEGAMOEGRAD_PROFILE_WORKER") != "1"
+    if args.flexbal_input:
+        from experiments.megamoegrad.tests.flexbal_snapshot import load_snapshot, snapshot_info
+
+        path = args.flexbal_input / "rank0.pt"
+        if not path.is_file():
+            raise FileNotFoundError(f"{path}: run export_flexbal.py first or select --analytical")
+        if profiling:
+            part = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            info = snapshot_info(part)
+        else:
+            batch, returns, info = load_snapshot(args.flexbal_input, cfg, world)
+            cfg = replace(cfg, replica_returns=returns)
+        args.snapshot = info
+        args.seed, args.routing_mode = info["seed"], info["routing"]
+    if profiling:
         return profile(args, world)
     import torch_npu  # noqa: F401
 
@@ -291,13 +323,13 @@ def main():
         init = dict(store=dist.HashStore(), rank=0, world_size=1) if world == 1 else {}
         dist.init_process_group("hccl", timeout=timedelta(seconds=args.timeout), **init)
     try:
-        _case = run_worker(args, cfg, dev, world)
+        _case = run_worker(args, cfg, dev, world, batch)
     finally:
         if args.perf:
             dist.destroy_process_group()
 
 
-def run_worker(args, cfg, dev, world):
+def run_worker(args, cfg, dev, world, batch=None):
     if world == 1:
         return run(args, cfg, dev)
     from deep_ep._store import StoreGroup
@@ -309,7 +341,7 @@ def run_worker(args, cfg, dev, world):
         capacity = (cfg.size + 511 + unit - 1) // unit * unit
         # bf16=True selects the training MTE window with support for >1 GiB.
         runtime = _MegaRuntime(group, capacity, timeout=args.timeout, bf16=True)
-        case = run(args, cfg, dev, group, runtime)
+        case = run(args, cfg, dev, group, runtime, batch)
         # Resource teardown is separate from the enqueue-only workload. The
         # training runtime owns the current stream and its mapped peer memory.
         if not args.perf:

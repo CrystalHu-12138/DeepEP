@@ -8,7 +8,7 @@ import torch
 from experiments.megamoegrad import SavedMetadata, SymBuffer, allocate_timer, megamoe_backward, save_metadata
 from experiments.megamoegrad.backward import _prepare, _submit
 from experiments.megamoegrad.timer import CAPTURE_STEPS
-from .reference import make_batch, mx, reference, saved_gate, shared_weights, weight_pair
+from .reference import batch_weights, make_batch, mx, reference, saved_gate, shared_weights
 
 
 @dataclass
@@ -142,9 +142,10 @@ def error_metrics(name, actual, target):
     return dict(max_abs=delta.abs().max().item(), rel_l2=(delta.norm() / b.norm().clamp_min(1e-12)).item())
 
 
-def prepare_random(cfg, rank, storage, peers, args, ids=None):
+def prepare_random(cfg, rank, storage, peers, args, ids=None, *, batch=None):
     world, dev = len(peers), storage.device
-    batch = make_batch(cfg, world, args.routing_mode, args.seed, args.flexbal, ids)
+    if batch is None:
+        batch = make_batch(cfg, world, args.routing_mode, args.seed, args.flexbal, ids)
     x = batch.x[rank].to(dev)
     buf = SymBuffer(
         cfg,
@@ -156,7 +157,7 @@ def prepare_random(cfg, rank, storage, peers, args, ids=None):
         peers=peers,
     )
     for slot in range(cfg.local):
-        weights = weight_pair(cfg.h, cfg.i, args.seed + 100 + rank * cfg.local + slot)
+        weights = batch_weights(batch, cfg, rank, slot)
         for (w, sf), (_, data, scale) in zip(((buf.w1, buf.scale_1), (buf.w2, buf.scale_2)), weights):
             w[slot].copy_(data)
             sf[slot].copy_(scale)
