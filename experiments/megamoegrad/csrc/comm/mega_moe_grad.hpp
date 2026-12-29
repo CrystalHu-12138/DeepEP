@@ -178,7 +178,7 @@ __aicore__ inline void post_experts(const KernelArgs& a, const Workspace& w, Tim
     using W = layout::Wire;
     const auto base = a.local_base();
     const auto count = w.num_contributors.load(base);
-    for (uint32_t i = block_idx; i < count; i += 32) {
+    for (uint32_t i = block_idx - w.vectors; i < count; i += 32 - w.vectors) {
         const auto target = w.arena.target.load(a.scratch, i);
         const auto pe = target / 8, j = target % 8, home = w.home_expert.load(base, i);
         const auto src = w.weights.address(base, home);
@@ -203,7 +203,7 @@ __aicore__ inline void post_experts(const KernelArgs& a, const Workspace& w, Tim
         }
     }
     asc_sync_data_barrier(DSB_DDR);
-    if (block_idx < count) {
+    if (block_idx >= w.vectors) {
         release_qps(a, timer);
         w.arena.qp_ready.store(a.scratch, 1u, block_idx);
     }
@@ -1244,7 +1244,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
 #if MEGAMOEGRAD_DATA_FLAG
         opened = all(count);
         pending = initial;
-        bool qp_owned = block_idx >= w.num_contributors.load(a.local_base());
+        bool qp_owned = block_idx < w.vectors;
 #endif
         // Include unopened replicas until complete() has initialized them
         // or certified an empty slot. A diversion can retire another bit.

@@ -31,21 +31,26 @@ def audit(rank, ranks, directory, output, step):
         timer.check_dw_returns(ev, 3584, 1792, replicas)
         timer.validate_dx_returns(ev, rows=rows, workers=32, hidden=3584, stride=True)
         assert sum(e.y for e in ev if e.stage == "DxPrefix") == 1
-        expected = Counter((h, t, part, i % 32) for i, (h, t) in enumerate(outgoing) for part in range(2))
+        plans = [e.y for e in ev if e.stage == "PullPlan"]
+        vectors = plans[0]
+        assert len(plans) == 96 and set(plans) == {vectors}
+        assert vectors in (32, 32 - min(8, len(outgoing)))
+        first = vectors % 32
+        expected = Counter((h, t, part, first + i % (32 - first)) for i, (h, t) in enumerate(outgoing) for part in range(2))
         for stage in ("WeightStage", "WeightPost", "WeightConfirm"):
             assert Counter((e.slot, e.x, e.y, e.core) for e in ev if e.stage == stage) == expected
         release = {(e.lane, e.core): e for e in ev if e.stage == "QpRelease"}
-        assert {c for lane, c in release if lane == "AIV0"} == set(range(min(32, len(outgoing))))
+        assert {c for lane, c in release if lane == "AIV0"} == set(range(first, min(32, first + len(outgoing))))
         assert {c for lane, c in release if lane == "AIV1"} == set(range(32))
         for e in ev:
             if e.stage == "WeightConfirm":
                 assert e.end_cycle <= release["AIV0", e.core].start_cycle
             elif e.stage in ("DwStage", "PutDx", "DxSubmit", "UrmaDwQuiet"):
                 assert e.end_cycle <= release["AIV1", e.core].start_cycle
-                if e.core < len(outgoing):
+                if ("AIV0", e.core) in release:
                     assert e.start_cycle >= release["AIV0", e.core].end_cycle
         assert Counter((e.slot, e.x) for e in ev if e.stage == "WeightProbe" and e.y) == Counter(
-            {(s, p): 32 for s in replicas for p in range(2)})
+            {(s, p): vectors for s in replicas for p in range(2)})
         assert Counter((e.slot, e.x) for e in ev if e.stage == "DwStage") == Counter(
             (s, k) for s in replicas for k in range(224))
         assert sum(e.stage == "DwConfirm" for e in ev) == 224 * len(replicas)

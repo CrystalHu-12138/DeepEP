@@ -465,7 +465,9 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
     for (uint32_t j = 0; j < config.num_local_experts; ++j)
         if (workspace.replica_request.load(base, j)) workspace.pull_mask |= 1u << j;
 #if MEGAMOEGRAD_DATA_FLAG
-    workspace.vectors = config.num_aic;
+    // Keep blocking SQ completions off the vector pack critical path.
+    const uint32_t sends = workspace.num_contributors.load(base);
+    workspace.vectors = config.num_aic - (sends < 8 ? sends : 8);
 #else
     workspace.vectors = config.num_aic - __builtin_popcount(workspace.pull_mask);
 #endif

@@ -468,7 +468,7 @@ def decode(raw):
                 if not pull or lanes != 96 or rank >= 8 or issue:
                     raise ValueError("invalid expert pull protocol")
                 if stage == "PullPlan":
-                    if slot != -2 or x >= 256 or y != (32 if version == FLAG_PROTOCOL else 32-x.bit_count()):
+                    if slot != -2 or x >= 256 or (not 24 <= y <= 32 if version == FLAG_PROTOCOL else y != 32-x.bit_count()):
                         raise ValueError("invalid pull worker plan")
                     vectors = y
                 elif stage == "DxPrefix":

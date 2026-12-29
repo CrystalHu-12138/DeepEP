@@ -145,8 +145,9 @@ __aicore__ inline void run(const KernelArgs& a, const Workspace& w, Timer& timer
         if (asc_get_sub_block_id()) {
             communicate(a, w, timer);
 #if MEGAMOEGRAD_DATA_FLAG
-        } else {
+        } else if (block_idx >= w.vectors) {
             post_experts(a, w, timer);
+        } else {
             compute<VectorQueue>(a, w, timer);
 #else
         } else if (block_idx >= w.vectors) {
