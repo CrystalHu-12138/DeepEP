@@ -1,5 +1,16 @@
 # MegaMoEGrad · Ascend 950 DT
 
+## EP8 整专家拉取实验
+
+在已配置 CANN 和 SHMEM_HOME 的环境执行 `MEGAMOEGRAD_URMA=1 MEGAMOEGRAD_EXPERT_PULL=1 bash build.sh`。仅支持 EP8、每卡 8 个原始专家、32 个核组。默认关闭实验，后文的 AIV 分工描述默认路径。两种路径本地 MX 权重打包都使用单个 UB 缓冲，避免第二个缓冲影响后续 SIMT 尾块。远端发布路径保留双缓冲。
+
+* 元数据确定 R 个有行的副本后，最后 R 个 AIV0 各拉取一个专家，按 W2 和 W1 的顺序分别搬入权重和 Scale，写完一层就发布该层就绪。其余 AIV0 处理向量任务，AIC 保持 32 核。调度扫描共享、副本、原始槽，跳过未就绪任务。
+* AIV1 轮转 Dispatch，处理输入打包、dX/dP 和 dW 回传。dW2 保留 14 个 128 行窗口，每窗 8 核，dW1 保留 28 个 128 行窗口，每窗 4 核。
+* dX 区分源缓冲回收与接收端可读。各 AIV1 确认发送完成后计数，最后一核发布本轮 dX 就绪，不等待 dW 发布。专家行序与 token 序不同，4096 token 作为一个完整窗口。保留本卡汇合，随后 AIV1 等待所需来源并执行 Gather 和 Combine，AIV0 规约 dW。
+* 独立运行 EP8 精度用例时可将参数换为 `--timer-dir <新目录>` 采集单独的 30 步 Timer 批次，不能与 `--perf` 同时使用。用 `timer.export_trace(np.load(path, mmap_mode="r")[18], directory, step=19)` 导出第 19 步。协议 v3 新增 PullPlan、PullW2、PullW1 和 DxPrefix，解析器按物理核标识时间轴。
+
+## 默认执行路径
+
 每次 [megamoe_backward](backward.py) 只启动一次 [mega_moe_grad_impl 混合核](csrc/backward.asc)。Host 检查张量、申请一块临时空间并传入地址和形状。设备端处理[行映射与副本](csrc/comm/metadata.hpp)、[工作区划分](csrc/layout/mega_moe_grad.hpp)、[任务选择](csrc/scheduler/mega_moe_grad.hpp)和[跨 rank 同步](csrc/comm/mega_moe_grad.hpp)。接口沿用 [api.md](api.md)，调用方预分配输出。
 
 [主流程](csrc/mega_moe_grad.hpp)将设备任务分给 AIC、AIV0 和 AIV1。目录组织参考 [DeepGEMM MegaMoE](https://github.com/baimangmang3/DeepGEMM-Ascend-public/tree/5b92e1354ea343784a65ec564bdd7ff173cd4ca8/deep_gemm/include/deep_gemm)，实现位于 `deep_ep::mega_moe_grad`，编译时无需安装 DeepGEMM。

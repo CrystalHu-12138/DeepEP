@@ -12,6 +12,10 @@ queue=${MEGAMOEGRAD_DW_QUEUE:-1}
 [[ $queue =~ ^[01]$ ]] || { echo "MEGAMOEGRAD_DW_QUEUE must be 0 or 1" >&2; exit 1; }
 pull=${MEGAMOEGRAD_EXPERT_PULL:-0}
 [[ $pull =~ ^[01]$ ]] || { echo "MEGAMOEGRAD_EXPERT_PULL must be 0 or 1" >&2; exit 1; }
+if [[ $pull == 1 && ${MEGAMOEGRAD_URMA:-0} != 1 ]]; then
+  echo "MEGAMOEGRAD_EXPERT_PULL requires MEGAMOEGRAD_URMA=1" >&2
+  exit 1
+fi
 extra=()
 if [[ ${MEGAMOEGRAD_URMA:-0} == 1 ]]; then
   s=${SHMEM_HOME:?set SHMEM_HOME to the runtime-matched SHMEM source root}
