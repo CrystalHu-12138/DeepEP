@@ -245,10 +245,12 @@ __aicore__ inline void dispatch(const KernelArgs& a, const Workspace& w, const E
 struct DwPipe {
     uint32_t next = 2;
 #if MEGAMOEGRAD_URMA
-    // At most one outstanding WQE per remote peer between scheduler turns.
-    // A second post immediately retires both. Shared SQs keep a single AIV0
-    // owner across peers, and a quiet may conservatively retire other CQEs.
+    // One communication lane owns each SQ. In pull mode dW reads immutable
+    // GM, so local input packing and MTE dispatch may overlap its completion.
     uint32_t pending_peers = 0;
+#if MEGAMOEGRAD_EXPERT_PULL
+    uint32_t credits = 0, outstanding = 0; // four bits per peer, four WQEs total
+#endif
 
     template <typename Timer>
     __aicore__ void retire(uint32_t peer, uint32_t count, Timer& timer)
@@ -257,20 +259,37 @@ struct DwPipe {
         finish_writes(peer);
         timer.end(timing::kUrmaDwQuiet, timing::kGlobal, peer, count);
         pending_peers &= ~(1u << peer);
+#if MEGAMOEGRAD_EXPERT_PULL
+        credits &= ~(15u << (4 * peer));
+        outstanding -= count;
+#endif
     }
 
     template <typename Timer>
     __aicore__ void posted(uint32_t peer, Timer& timer)
     {
         const uint32_t bit = 1u << peer;
+#if MEGAMOEGRAD_EXPERT_PULL
+        pending_peers |= bit;
+        credits += 1u << (4 * peer);
+        if (++outstanding == 4) retire(peer, (credits >> (4 * peer)) & 15u, timer);
+#else
         if (pending_peers & bit) retire(peer, 2, timer);
         else pending_peers |= bit;
+#endif
     }
 
     template <typename Timer>
     __aicore__ void finish_pending(Timer& timer)
     {
-        while (pending_peers) retire(__builtin_ctz(pending_peers), 1, timer);
+        while (pending_peers) {
+            const auto peer = __builtin_ctz(pending_peers);
+#if MEGAMOEGRAD_EXPERT_PULL
+            retire(peer, (credits >> (4 * peer)) & 15u, timer);
+#else
+            retire(peer, 1, timer);
+#endif
+        }
     }
 #endif
 
@@ -1059,17 +1078,7 @@ template <typename Timer>
 __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Timer& timer)
 {
     const uint32_t local = a.config.num_local_experts;
-#if MEGAMOEGRAD_EXPERT_PULL
-    // Feed every active replica's first panel before issuing the next wave.
-    for (uint32_t b = 0, mask = w.pull_mask; mask; ++b) {
-        for (uint32_t todo = mask; todo; todo &= todo - 1) {
-            const uint32_t j = __builtin_ctz(todo);
-            Expert e(a, w, local + j);
-            dispatch(a, w, e, b, timer);
-            if (b + 1 == e.blocks) mask &= ~(1u << j);
-        }
-    }
-#else
+#if !MEGAMOEGRAD_EXPERT_PULL
     for (uint32_t ordinal = 0; ordinal < local; ++ordinal) {
         // Opposite issue orders for neighboring replica weight destinations.
         // Keep dispatch and physical DMA ownership fixed. The last worker
@@ -1087,6 +1096,24 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
         Returns queue[2 * kSlotsPerWindow]{};
         DwOrder order;
         DwPipe pipe;
+#if MEGAMOEGRAD_EXPERT_PULL
+        // Each wave advances one panel per active replica. Probe the oldest
+        // owned shard after dispatch, without waiting for the other 31 lanes.
+        // The same queues retain late shards for the ordinary ready scan.
+        static_assert(kSlotsPerWindow == 8);
+        for (uint32_t b = 0, mask = w.pull_mask; mask; ++b) {
+            for (uint32_t todo = mask; todo; todo &= todo - 1) {
+                const uint32_t j = __builtin_ctz(todo);
+                Expert e(a, w, local + j);
+                dispatch(a, w, e, b, timer);
+                auto& q = queue[j];
+                if (!b) q.complete(a, w, e);
+                if (q.inputs.bits && q.inputs.at(q.inputs.bits, e.workers) / kPackShards <= b)
+                    q.issue_input(a, w, e, timer, &pipe);
+                if (b + 1 == e.blocks) mask &= ~(1u << j);
+            }
+        }
+#endif
         uint32_t done = 0, opened = 0;
         uint32_t diverted = 0;
         // Only replicas are unlocked initially. Drop exhausted inputs from the
@@ -1125,7 +1152,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                     Expert replica(a, w, local + first + i);
                     if (queue[i].casts_ready(a, replica)) {
                         Expert home(a, w, first + i);
-#if MEGAMOEGRAD_URMA
+#if MEGAMOEGRAD_URMA && !MEGAMOEGRAD_EXPERT_PULL
                         if (home.blocks) pipe.finish_pending(timer);
 #endif
                         if (home.blocks) pipe.drain();
@@ -1142,7 +1169,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                 const bool complete = queue[i].complete(a, w, e);
                 if (i < count && !(opened & (1u << i)) && queue[i].can_open_home()) {
                     Expert home(a, w, first + i);
-#if MEGAMOEGRAD_URMA
+#if MEGAMOEGRAD_URMA && !MEGAMOEGRAD_EXPERT_PULL
                     if (home.blocks) pipe.finish_pending(timer);
 #endif
                     if (home.blocks) pipe.drain();
@@ -1178,8 +1205,13 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                 if (!order.count && count > 1 && opened == all(count)) order.open(queue, count);
             }
 #if MEGAMOEGRAD_URMA
-            // Never wait for C4/C6 to fill a pair or carry debt into ack.
+            // In pull mode drain at the credit limit, before row sends,
+            // before the final ack or on exit. Never wait for future posts.
+#if MEGAMOEGRAD_EXPERT_PULL
+            if (!pending_dw) pipe.finish_pending(timer);
+#else
             if (!progress || !pending_dw) pipe.finish_pending(timer);
+#endif
 #if MEGAMOEGRAD_EXPERT_PULL
             // A full 4K destination is one 16x256-token completion window.
             // Out-of-order expert rows cannot certify a smaller dense prefix.

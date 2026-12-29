@@ -548,7 +548,7 @@ def decode(raw):
                 )
             if transport_stage:
                 if stage == "UrmaDwQuiet":
-                    if slot != -2 or x >= 8 or x == rank or y not in (1, 2):
+                    if slot != -2 or x >= 8 or x == rank or not 1 <= y <= (4 if pull else 2):
                         raise ValueError("invalid URMA quiet")
                 elif (slot < 0 or event.dw_continued or
                         (stage in DW_PUTS and (not 0 <= event.dw_peer < 8 or event.dw_peer == rank)) or

@@ -24,6 +24,21 @@ else:
 
 
 class TimerTest(unittest.TestCase):
+    def test_pull_deferred_dw_completion(self):
+        raw = np.zeros((96, 4, 4), dtype=np.int64)
+        raw[:, 0] = timer.PULL_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(96)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 1
+        for count in range(1, 6):
+            raw[2, 2] = 120, 160, (-2 << 32) | 0x10177, (count << 32) | 1
+            if count == 5:
+                with self.assertRaises(ValueError):
+                    timer.decode(raw)
+            else:
+                event, = (e for e in timer.decode(raw) if e.stage == "UrmaDwQuiet")
+                self.assertEqual((event.lane, event.x, event.y), ("AIV1", 1, count))
+
     def test_pull_protocol(self):
         raw = np.zeros((96, 6, 4), dtype=np.int64)
         raw[:,0] = timer.PULL_PROTOCOL,0,100,900

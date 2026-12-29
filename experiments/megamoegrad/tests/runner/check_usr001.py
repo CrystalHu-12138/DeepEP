@@ -26,28 +26,31 @@ def check_depth(events):
     pending = [{} for _ in range(32)]
     counts = [0] * 8
     quiets = pairs = peak = cycles = 0
+    pull = any(e.stage == "PullPlan" for e in events)
+    owner = "AIV1" if pull else "AIV0"
     for e in events:
-        if e.lane != "AIV0":
+        if e.lane != owner:
             if e.stage in (*timer.DW_PUTS, "UrmaDwQuiet"):
                 raise ValueError("unexpected QP owner")
             continue
         active = pending[e.core]
         if e.stage in timer.DW_PUTS:
             if (not e.issue or e.dw_peer == e.rank or not 0 <= e.dw_peer < 8 or
-                    e.transport_stage != "Urma" + e.stage[3:] or 2 in active.values()):
+                    e.transport_stage != "Urma" + e.stage[3:] or
+                    (sum(active.values()) >= 4 if pull else 2 in active.values())):
                 raise ValueError(f"bad dW submission {e}")
             active[e.dw_peer] = active.get(e.dw_peer, 0) + 1
             peak = max(peak, sum(active.values()))
         elif e.stage == "UrmaDwQuiet":
-            if (e.issue or e.y not in (1, 2) or active.get(e.x) != e.y or
-                    (e.y == 1 and 2 in active.values())):
+            if (e.issue or not 1 <= e.y <= (4 if pull else 2) or active.get(e.x) != e.y or
+                    (not pull and e.y == 1 and 2 in active.values())):
                 raise ValueError(f"unexpected dW completion {e}")
             del active[e.x]
             counts[e.x] += e.y
             quiets += 1
             pairs += e.y == 2
             cycles += e.end_cycle - e.start_cycle
-        elif active:
+        elif active and (not pull or e.stage in ("PutDx", "PutDp", "DxSubmit", "SyncReturns")):
             raise ValueError(f"dW crossed task boundary {e}")
     if any(pending):
         raise ValueError("incomplete dW retirement")

@@ -666,7 +666,7 @@ __aicore__ inline bool issue_routed_input(Window& inputs, const KernelArgs& a, c
         // Readiness probes and lost claims use no UB. Only the winning AIV0
         // needs both dW credits back before reusing the banks for packing.
         if constexpr (!__is_same(Pipe, void)) {
-#if MEGAMOEGRAD_URMA
+#if MEGAMOEGRAD_URMA && !MEGAMOEGRAD_EXPERT_PULL
             if (pipe) pipe->finish_pending(timer);
 #endif
             if (pipe) pipe->drain();
