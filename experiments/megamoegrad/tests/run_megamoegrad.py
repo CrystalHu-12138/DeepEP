@@ -148,6 +148,28 @@ def load_routes(args, cfg, world):
     return torch.from_numpy(array[args.microbatch].copy())
 
 
+def create_runtime(group, cfg, timeout):
+    from deep_ep._native import require_native
+    from deep_ep_experimental.megamoe.api import _MegaRuntime
+    from experiments.megamoegrad.backward import window_plan
+
+    plan = window_plan(cfg, group.size())
+    qps = plan.qps
+    if qps:
+        native = require_native("USR-001")
+        if (cfg.h, cfg.i, cfg.local, cfg.topk) != (3584, 1792, 8, 8):
+            raise ValueError("USR-001 targets H3584 I1792 L8 K8, rebuild without URMA for other shapes")
+        if group.size() != 8 or native.next_instance_id() != 0:
+            raise RuntimeError("USR-001 requires a fresh EP8 process and SHMEM instance zero")
+    options = dict(udma_qps=qps) if qps else {}
+    runtime = _MegaRuntime(group, plan.capacity, timeout=timeout, bf16=True, **options)
+    if qps and getattr(runtime, "_megamoe_udma_qps", None) != qps:
+        runtime.close()
+        raise RuntimeError("training wheel did not accept the requested QP count")
+    runtime._usr001_window = plan
+    return runtime
+
+
 def mapped_window(runtime, group, dev, size):
     from deep_ep._native import require_native
 
@@ -158,6 +180,11 @@ def mapped_window(runtime, group, dev, size):
     pad = -base % 512
     if len(set(group.all_gather(pad, "alignment"))) != 1:
         raise RuntimeError("different SHMEM alignment on different ranks")
+    plan = getattr(runtime, "_usr001_window", None)
+    if plan is not None:
+        size = plan.mapped_length(base, size)
+    if pad + size > runtime.native.capacity:
+        raise ValueError("native workspace does not cover the aligned window")
     addr = base + pad
     resolve = ct.CDLL(native.shmem_library_path()).aclshmem_ptr
     resolve.argtypes, resolve.restype = (ct.c_void_p, ct.c_int32), ct.c_void_p
@@ -169,6 +196,8 @@ def mapped_window(runtime, group, dev, size):
     storage = torch.empty(0, dtype=torch.uint8, device=dev).set_(raw, 0, (size,), (1,))
     if storage.data_ptr() != addr:
         raise RuntimeError("torch_npu did not preserve the SHMEM base address")
+    if plan is not None:
+        storage._usr001_window = (addr, plan.qps, size)
     return storage, peers
 
 
@@ -333,14 +362,10 @@ def run_worker(args, cfg, dev, world, batch=None):
     if world == 1:
         return run(args, cfg, dev)
     from deep_ep._store import StoreGroup
-    from deep_ep_experimental.megamoe.api import _MegaRuntime
 
     group = StoreGroup.from_env(timeout=args.timeout, bf16=True)
     try:
-        unit = 2 << 20
-        capacity = (cfg.size + 511 + unit - 1) // unit * unit
-        # bf16=True selects the training MTE window with support for >1 GiB.
-        runtime = _MegaRuntime(group, capacity, timeout=args.timeout, bf16=True)
+        runtime = create_runtime(group, cfg, args.timeout)
         case = run(args, cfg, dev, group, runtime, batch)
         # Resource teardown is separate from the enqueue-only workload. The
         # training runtime owns the current stream and its mapped peer memory.

@@ -29,8 +29,8 @@ def check_tail(events, outgoing, replicas, dw_queue):
         raise ValueError("missing C4/C6 producer")
     issued = {key: max(col.values()) for key, col in columns.items()}
     for key, group in returns.items():
-        if (len(group) != 8 or len(columns[key]) != 14 or max(columns[key].values()) > min(e.start_cycle for e in group)
-                or any(e.lane != "AIV0" or e.issue for e in group)):
+        if (len(group) != (4 if key[0]=="PutDw1" else 8) or len(columns[key]) != 14 or max(columns[key].values()) > min(e.start_cycle for e in group)
+                or any(e.lane != "AIV0" or not e.issue for e in group)):
             raise ValueError(f"invalid grouped transfer {key}")
     expected = [(stage, home, idx) for idx, home in enumerate(sorted(outgoing, key=outgoing.get))
                 for stage in ("ReduceDw1", "ReduceDw2")]
@@ -50,7 +50,9 @@ def check_tail(events, outgoing, replicas, dw_queue):
         if len(homes) != 64 or {(e.slot, e.x) for e in homes} != {(s, b) for s in range(8) for b in range(8)}:
             raise ValueError("missing home dispatch before dW rotation")
         decision = timer.check_dw_queue(dw, replicas, max(e.end_cycle for e in homes), dw_queue, issued)
-        last = dw[-1].end_cycle
+        last = max(e.end_cycle for e in seq if e.stage=="UrmaDwQuiet")
+        if last < dw[-1].end_cycle:
+            raise ValueError("unconfirmed dW tail")
         rows = [e for e in seq if e.stage in ("PutDx", "PutDp") and e.start_cycle >= last]
         if last > sync.start_cycle or any(e.end_cycle > sync.start_cycle for e in rows):
             raise ValueError("late return")
@@ -67,14 +69,21 @@ def return_profile(events, rank):
     """Source-local completion milestones for the balanced forward_fixture."""
     start = min(e.start_cycle for e in events)
     writes = []
+    pending = defaultdict(list)
     for e in events:
         if e.stage in timer.DW_PUTS:
-            writes.append((e, e.dw_peer, 229376))
+            pending[e.core,e.dw_peer].append(e)
+        elif e.stage == "UrmaDwQuiet":
+            batch = pending.pop((e.core,e.x),[])
+            if len(batch)!=e.y:
+                raise ValueError("dW quiet without matching requests")
+            for post in batch:
+                writes.append((post._replace(end_cycle=e.end_cycle), e.x, 1792*1024//post.dw_workers))
         elif e.stage in ("PutDx", "PutDp") and e.x:
             # Sorted by source distance, one block per source on this fixture.
             writes.append((e, (rank-e.x) % 8, 57344 + 32*e.joint_dp if e.stage == "PutDx" else 32))
     total = sum(n for _, _, n in writes)
-    if total != 822198272:
+    if pending or total != 822198272:
         raise ValueError("unexpected remote return bytes")
     position = {}
     done = 0
@@ -133,7 +142,7 @@ def check(rank, stride=False, home_ack=False, dw_queue=False):
             if (t["tiles"], t["bytes_sent"], t["drains"], t["publications"], t["accepted"]) != (
                     4704,158957568,512,16,512):
                 raise ValueError(f"bad owner totals {t}")
-            timer.check_dw_returns(ev,3584,1792,replicas,expected_groups=4)
+            timer.check_dw_returns(ev,3584,1792,replicas,expected_groups={"PutDw1":8,"PutDw2":4})
             t["tail"] = check_tail(ev, outgoing, replicas, dw_queue)
             t["return_profile"] = return_profile(ev, rank)
             t["queue"] = {key: sum(item["queue"][key] for item in t["tail"]) for key in t["tail"][0]["queue"]}
@@ -168,7 +177,7 @@ def check(rank, stride=False, home_ack=False, dw_queue=False):
             service = [0]*32
             for e in ev:
                 if e.lane=="AIV0" and (e.stage.startswith("Owner") or e.stage in (
-                        "GetPair","PackDy","PackDyTokens","PackXTokens","PutDx","PutDp",*timer.DW_PUTS)):
+                        "GetPair","PackDy","PackDyTokens","PackXTokens","PutDx","PutDp","DxPrepare","DxSubmit","UrmaDwQuiet","UrmaW1","UrmaW2",*timer.DW_PUTS)):
                     service[e.core] += e.duration_us
             t.update(step=step,first_replica_c3_us=us(min(e.end_cycle for e in ev
                      if e.stage=="DownDgrad" and e.slot>=8)),

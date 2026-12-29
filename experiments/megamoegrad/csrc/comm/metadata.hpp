@@ -50,21 +50,59 @@ __simt_vf__ __aicore__ __launch_bounds__(simd::kNumThreads) void vf_find_expert_
 __simt_vf__ __aicore__ __launch_bounds__(simd::kNumThreads) void vf_bind_rows(
     __gm__ layout::SourceRow* rows, __gm__ float* prob, __gm__ float* aligned, __gm__ uint32_t* lengths,
     __gm__ uint32_t* error, uint32_t n, uint32_t num_local_experts, uint32_t num_topk, uint32_t num_ranks,
-    uint32_t core_idx, uint32_t num_aic, __gm__ uint32_t* visited, uint32_t num_max_tokens_per_rank)
+    uint32_t core_idx, uint32_t num_aic, __gm__ uint32_t* visited, uint32_t num_max_tokens_per_rank,
+    __gm__ uint32_t* destinations
+#if MEGAMOEGRAD_ADMIT
+    , __gm__ layout::Admission* seal
+#endif
+    )
 {
     for (uint32_t i = core_idx * simd::kNumThreads + threadIdx.x; i < n; i += num_aic * simd::kNumThreads) {
         auto& r = rows[i];
         if (r.slot >= 2 * num_local_experts || (i && r.slot < rows[i - 1].slot) || r.src_rank_idx >= num_ranks ||
+#if MEGAMOEGRAD_ADMIT
+            r.token_idx >= num_max_tokens_per_rank || r.topk_idx >= num_topk) {
+#else
             r.token_idx >= lengths[r.src_rank_idx] || r.topk_idx >= num_topk) {
+#endif
             asc_atomic_or(error, layout::kInvalidRoute);
         } else {
+#if MEGAMOEGRAD_URMA
+            // First row in each source run, including unsorted/repeated runs.
+            if (num_ranks == 8 && (!i || rows[i-1].src_rank_idx != r.src_rank_idx))
+                asc_atomic_or(destinations, 1u << r.src_rank_idx);
+#endif
             uint32_t bit = 1u << r.topk_idx;
-            if (asc_atomic_or(visited + r.src_rank_idx * num_max_tokens_per_rank + r.token_idx, bit) & bit)
-                asc_atomic_or(error, layout::kDuplicateRoute);
+            auto prior = asc_atomic_or(visited + r.src_rank_idx * num_max_tokens_per_rank + r.token_idx, bit);
+#if MEGAMOEGRAD_ADMIT
+            // Apply the real length only after the single plan rendezvous.
+            // Out-of-length duplicates must never produce kDuplicateRoute.
+            if (prior & bit) asc_atomic_min(seal->duplicate + r.src_rank_idx, r.token_idx);
+#else
+            if (prior & bit) asc_atomic_or(error, layout::kDuplicateRoute);
             if (aligned) aligned[i] = prob[uint64_t(r.token_idx) * num_topk + r.topk_idx];
+#endif
         }
     }
 }
+
+#if MEGAMOEGRAD_ADMIT
+// Exactly one warp owns each source. The first occupied token in each
+// descending residue class is its maximum, even with gaps or dropped rows.
+__simt_vf__ __aicore__ __launch_bounds__(32) void vf_seal_limit(
+    __gm__ uint32_t* visited, uint32_t capacity, __gm__ uint32_t* limit)
+{
+    uint32_t bound = 0;
+    for (uint32_t i = threadIdx.x; i < capacity; i += 32) {
+        if (visited[capacity - 1 - i]) {
+            bound = capacity - i;
+            break;
+        }
+    }
+    const auto value = asc_reduce_max(bound);
+    if (!threadIdx.x) *limit = value;
+}
+#endif
 
 __simt_vf__ __aicore__ __launch_bounds__(simd::kNumThreads) void vf_zero_empty(__gm__ uint32_t* starts,
                                                                                __gm__ float* w1, __gm__ float* w2,
@@ -80,6 +118,68 @@ __simt_vf__ __aicore__ __launch_bounds__(simd::kNumThreads) void vf_zero_empty(_
         }
     }
 }
+
+#if MEGAMOEGRAD_URMA
+// EP8-only header cells. The consumer alone owns its release stamp.
+// A source never posts a late acknowledgment into another rank's next call.
+constexpr uint32_t kPlanInbox = 24, kReleased = 32, kStaleConsumer = 64;
+
+template <typename Timer>
+__aicore__ inline void snapshot_plan(const KernelArgs& a, const Workspace& w, Timer& timer)
+{
+    const auto base = a.local_base();
+    const auto rank = a.config.rank_idx;
+    timer.begin();
+    asc_sync_data_barrier(DSB_DDR);
+    // SyncRoutes already advanced the sender by one. Previous local
+    // reductions must have released each destination before its next use.
+    const auto previous = w.generations.load(base, rank) - 1;
+    const auto dx = w.return_masks.load(base);
+    const auto local = a.config.num_local_experts;
+    uint32_t destinations = dx | (1u << rank);
+    uint32_t status = w.error.load(base);
+    if (!status) {
+        for (uint32_t j = 0; j < local; ++j) {
+            const auto g = w.replica_request.load(base, j);
+            if (g) destinations |= 1u << ((g - 1) / local);
+        }
+        const auto count = w.num_contributors.load(base);
+        for (uint32_t i = 0; i < count; ++i)
+            destinations |= 1u << (w.arena.target.load(a.scratch, i) / local);
+    }
+    // Single check, never spin here. Stale state joins the normal
+    // pre-launch error OR, so no rank can begin remote data writes.
+    for (uint32_t mask = destinations; mask; mask &= mask - 1)
+        if (w.generations.load(a.peers[__builtin_ctz(mask)], kReleased) != previous)
+            status |= kStaleConsumer;
+    timer.end(timing::kCheckReuse, timing::kGlobal, destinations, uint32_t(previous));
+
+    timer.begin();
+    const uint64_t vote = !status && w.owner_vote.load(base);
+    const uint64_t packet = status | (vote << 32) | (uint64_t(dx) << 33);
+    for (uint32_t p = 0; p < 8; ++p)
+        w.generations.store(a.peers[p], packet, kPlanInbox + rank);
+    asc_sync_data_barrier(DSB_DDR);
+    timer.end(timing::kPlanSnapshot, timing::kGlobal, dx, status);
+}
+
+template <typename Timer>
+__aicore__ inline void release_local(const KernelArgs& a, const Workspace& w, Timer& timer)
+{
+    timer.begin();
+    const auto base = a.local_base();
+    const auto epoch = w.generations.load(base, a.config.rank_idx);
+    const auto status = w.status.load(base);
+    // A timeout/stale generation poisons this workspace until reinitialization.
+    // Ordinary rejected plans performed no data exchange and may advance.
+    if (!(status & (layout::kPeerTimeout | kStaleConsumer))) {
+        asc_sync_data_barrier(DSB_DDR);
+        w.generations.store(base, epoch, kReleased);
+        asc_sync_data_barrier(DSB_DDR);
+    }
+    timer.end(timing::kReleaseLocal, timing::kGlobal, status, uint32_t(epoch));
+}
+#endif
 
 // Owner scans active requests in rank/replica order. Unused plan entries
 // cannot consume a return slot. The plan barrier publishes both endpoints.
@@ -127,18 +227,42 @@ __aicore__ inline bool make_pair(__gm__ uint16_t* x, __gm__ uint16_t* dy, __gm__
     return use_simd;
 }
 
+#if MEGAMOEGRAD_ADMIT
+#include "admission.hpp"
+#endif
+
 template <typename Timer>
 __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspace, Timer& timer)
 {
     const auto& config = workspace.config;
     const auto base = args.local_base();
     const uint32_t core_idx = block_idx;
+#if MEGAMOEGRAD_ADMIT
+    auto visited = get_ptr<uint32_t>(workspace.arena.temp.address(args.scratch));
+    const auto previous = workspace.generations.load(base, config.rank_idx);
+    const uint32_t bank = previous & 1;
+    auto seal = workspace.seals.get_ptr(base, bank);
+    // A slow peer can still be reading our preceding MakePair payload.
+    if (bank) workspace.pair.offset = workspace.pair_alt.offset;
+#else
+    auto visited = get_ptr<uint32_t>(args.scratch);
+#endif
     if ASC_IS_AIV {
         if (core_idx == 0 && asc_get_sub_block_id() == 0) {
             timer.begin();
             workspace.status.store(base, 0);
+#if MEGAMOEGRAD_ADMIT
+            for (uint32_t p = 0; p < 8; ++p) {
+                asc_store_dev(seal->duplicate + p, ~0u);
+            }
+#endif
             workspace.num_tokens.store(base, config.num_tokens);
+#if MEGAMOEGRAD_URMA
+            workspace.return_masks.store(base, 0);
+            workspace.error.store(base, pipeline::connected(config) ? 0u : 32u);
+#else
             workspace.error.store(base, 0);
+#endif
             workspace.num_contributors.store(base, 0);
             workspace.pipelined.store(base, 0);
             for (uint32_t i = 0; i < 2 * config.num_local_experts; ++i) workspace.weight_ready.store(base, 0, i);
@@ -155,7 +279,7 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
                                              workspace.replica_request.get_ptr(base), workspace.error.get_ptr(base),
                                              config.num_rows, config.num_local_experts, config.rank_idx,
                                              config.num_ranks, core_idx, config.num_aic,
-                                             get_ptr<uint32_t>(args.scratch), config.num_max_tokens_per_rank);
+                                             visited, config.num_max_tokens_per_rank);
             timer.issue(timing::kFindRuns);
         }
         timer.begin();
@@ -164,17 +288,23 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
             uint64_t(config.num_tokens) * config.num_topk, config.hidden, 2 * core_idx + asc_get_sub_block_id(), 2 * config.num_aic);
         timer.issue(timing::kClearReturns);
     }
+#if MEGAMOEGRAD_ADMIT
+    sync_groups();
+#else
     if (!sync_peers(args, workspace, timer, timing::kSyncRoutes)) return false;
+#endif
     const uint32_t workers = 2 * config.num_aic;
     uint32_t worker = 0;
     bool pair_simd = false;
     if ASC_IS_AIV {
+#if !MEGAMOEGRAD_ADMIT
         if (core_idx == 0 && !asc_get_sub_block_id()) {
             timer.begin();
             for (uint32_t i = 0; i < config.num_ranks; ++i)
                 workspace.peer_tokens.store(base, workspace.num_tokens.load(args.peers[i]), i);
             timer.end(timing::kExchangeLengths);
         }
+#endif
         worker = 2 * core_idx + asc_get_sub_block_id();
         timer.begin();
         pair_simd = make_pair(get_ptr<uint16_t>(args.x), get_ptr<uint16_t>(args.dy), workspace.pair.get_ptr(base),
@@ -194,12 +324,40 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
                 get_ptr<float>(args.row_prob ? 0 : workspace.arena.probs.address(args.scratch)),
                 workspace.peer_tokens.get_ptr(base), workspace.error.get_ptr(base), config.num_rows,
                 config.num_local_experts, config.num_topk, config.num_ranks, core_idx, config.num_aic,
-                get_ptr<uint32_t>(args.scratch), config.num_max_tokens_per_rank);
+                visited, config.num_max_tokens_per_rank,
+                workspace.return_masks.get_ptr(base)
+#if MEGAMOEGRAD_ADMIT
+                , seal
+#endif
+                );
+#if !MEGAMOEGRAD_ADMIT
             timer.issue(timing::kBindRows);
+#endif
         }
     }
-    // The visited bitmap aliases the control area until all row checks finish.
+#if MEGAMOEGRAD_ADMIT
+    asc_sync();
+    if ASC_IS_AIV {
+        if (asc_get_sub_block_id()) timer.end(timing::kBindRows, timing::kGlobal, core_idx, config.num_aic);
+    }
+    sync_groups<true>();
+    if ASC_IS_AIV {
+        if (!asc_get_sub_block_id()) {
+            for (uint32_t p = core_idx; p < config.num_ranks; p += config.num_aic) {
+                timer.begin();
+                asc_vf_call<vf_seal_limit>(cce::dim3(32), visited + uint64_t(p) * config.num_max_tokens_per_rank,
+                                           config.num_rows ? config.num_max_tokens_per_rank : 0, seal->limit + p);
+                if constexpr (Timer::kEnabled) {
+                    asc_sync();
+                    asc_sync_data_barrier(DSB_DDR);
+                    timer.end(timing::kSealLimit, timing::kGlobal, p, asc_load_dev(seal->limit + p));
+                }
+            }
+        }
+    }
+#else
     sync_groups();
+#endif
     if ASC_IS_AIV {
         if (asc_get_sub_block_id()) {
             timer.begin();
@@ -209,11 +367,17 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
         }
     }
     sync_groups();
+#if MEGAMOEGRAD_ADMIT
+    if (!admit(args, workspace, timer, previous, bank)) return false;
+#else
     if ASC_IS_AIV {
         if (!core_idx && asc_get_sub_block_id()) {
             timer.begin();
             bind_plan(args, workspace);
             timer.end(timing::kBindPlan);
+#if MEGAMOEGRAD_URMA
+            if (config.num_ranks == 8) snapshot_plan(args, workspace, timer);
+#endif
         }
     }
     // All ranks agree on the error path before using addresses derived from rows.
@@ -223,7 +387,20 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
             timer.begin();
             uint32_t status = 0;
             uint32_t agreed = 1;
+#if MEGAMOEGRAD_URMA
+            uint32_t dx_from = 0;
+#endif
             for (uint32_t peer_idx = 0; peer_idx < config.num_ranks; ++peer_idx) {
+#if MEGAMOEGRAD_URMA
+                if (config.num_ranks == 8) {
+                    auto packet = workspace.generations.load(base, kPlanInbox + peer_idx);
+                    status |= uint32_t(packet);
+                    agreed &= uint32_t(packet >> 32) & 1u;
+                    if (peer_idx != config.rank_idx && ((packet >> 33) & (1u << config.rank_idx)))
+                        dx_from |= 1u << peer_idx;
+                    continue;
+                }
+#endif
                 status |= workspace.error.load(args.peers[peer_idx]);
                 agreed &= workspace.owner_vote.load(args.peers[peer_idx]);
             }
@@ -231,11 +408,37 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
             workspace.status.store(base, status);
             workspace.pipelined.store(base, !status);
             timer.end(timing::kExchangeStatus);
+#if MEGAMOEGRAD_URMA
+            if (!status) {
+                timer.begin();
+                uint32_t dw_to = 0;
+                for (uint32_t j = 0; j < config.num_local_experts; ++j) {
+                    auto g = workspace.replica_request.load(base, j);
+                    if (g) dw_to |= 1u << ((g - 1) / config.num_local_experts);
+                }
+                workspace.return_masks.store(base, dx_from, 1);
+                workspace.return_masks.store(base, dw_to, 2);
+                timer.end(timing::kReturnPlan, timing::kGlobal, dx_from, dw_to);
+            }
+#endif
         }
     }
     sync_groups();
+#endif
     if (workspace.status.load(base)) return false;
+#if MEGAMOEGRAD_ADMIT
+    if constexpr (Timer::kEnabled) timer.begin();
+#endif
     workspace.owner_pack = workspace.owner_vote.load(base, 1) != 0;
+#if MEGAMOEGRAD_ADMIT
+    // Observe the actual workspace each AIC/AIV takes into pipeline::run.
+    // Pair starts at a 512-byte boundary; bits 0 and 1 encode mode and bank.
+    if constexpr (Timer::kEnabled) {
+        const auto offset = workspace.pair.offset;
+        const uint32_t flags = uint32_t(workspace.owner_pack) | (uint32_t(offset == workspace.pair_alt.offset) << 1);
+        timer.end(timing::kUsePlan, timing::kGlobal, uint32_t(offset) | flags, uint32_t(offset >> 32));
+    }
+#endif
     if ASC_IS_AIV {
         if (!config.accumulate_weight_grad && asc_get_sub_block_id()) {
             timer.begin();

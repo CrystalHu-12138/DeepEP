@@ -400,7 +400,8 @@ class TimerTest(unittest.TestCase):
         self.assertEqual([(e.stage, e.slot, e.x, e.y) for e in decoded],
                          [(stage, slot, x & ~timer.PANEL_SIMD, y) for stage, slot, x, y in events])
         for e in decoded:
-            self.assertEqual((e.lane, timer._track(e), timer._family(e)[1]), ("AIV0", 1, "completion"))
+            track = 5 if e.stage in ("PutDw1", "PutDw2") else 1
+            self.assertEqual((e.lane, timer._track(e), timer._family(e)[1]), ("AIV0", track, "completion"))
 
     def test_shared_x_tokens(self):
         raw = np.zeros((3, 4, 4), dtype=np.int64)
@@ -862,7 +863,10 @@ class TimerTest(unittest.TestCase):
         for lane, track in (("AIV0", 1), ("AIV1", 4)):
             for stage in ("ClearReturns", "GatherDp", "Combine", "AddDw1", "AddDw2", "ReduceDw1", "ReduceDw2"):
                 event = timer.Event(0, "pipeline", 0, lane, 1, stage, 0, 0, 0, 100, 150, True)
-                self.assertEqual(timer._track(event), 2 if stage == "ClearReturns" and lane == "AIV1" else track)
+                expected = 2 if stage == "ClearReturns" and lane == "AIV1" else track
+                if stage.startswith(("ReduceDw", "AddDw")):
+                    expected = 5 if lane == "AIV0" else 6
+                self.assertEqual(timer._track(event), expected)
                 self.assertEqual(timer._family(event)[1], "issue")
                 if stage == "GatherDp":
                     drained = event._replace(issue=False)
@@ -899,7 +903,12 @@ class TimerTest(unittest.TestCase):
             zeros=lambda shape, **kw: log.append(shape),
             exp=lambda *a, **kw: log.append("exp"),
         )
-        with patch.dict(sys.modules, {"torch": torch, "torch.distributed": dist}):
+        # FlexBal tests may have already bound the real @torch.no_grad decorator.
+        # Keep its module intact while mocking the collective and device operations.
+        module = sys.modules.get("torch", torch)
+        with patch.dict(sys.modules, {"torch": module, "torch.distributed": dist}), patch.object(
+            module, "distributed", dist, create=True
+        ):
             from experiments.megamoegrad.tests import device_cases
 
             case = device_cases.DeviceCase(
@@ -1106,6 +1115,8 @@ class TimerTest(unittest.TestCase):
         self.assertIn("kDwRoute = 1u << 29", header)
         self.assertIn("kDwContinue = 1u << 28", header)
         self.assertIn("kDwQueue = 1u << 27", header)
+        self.assertEqual(timer.DW_WIDE, 1 << 31)
+        self.assertIn("kDwWide = 1u << 31", header)
         self.assertIn("kDwForced = 1u << 26", header)
         self.assertEqual((timer.DW_QUEUE, timer.DW_FORCED), (1 << 27, 1 << 26))
         self.assertEqual(set(timer.FAMILIES) - {"PrefetchPair", "PutWeightGrad"}, set(timer.NAMES.values()))
@@ -1114,7 +1125,7 @@ class TimerTest(unittest.TestCase):
             set(re.findall(r"timing::k(\w+)", source)),
             set(timer.NAMES.values())
             | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight"}
-            | {"DwGroup", "DwRoute", "DwContinue", "DwQueue", "DwForced"}
+            | {"DwWide", "DwGroup", "DwRoute", "DwContinue", "DwQueue", "DwForced"}
             | {"PackAssist", "DxAssist", "CastOpen", "JointDp", "DxStream", "DxStride"},
         )
 
@@ -1207,7 +1218,7 @@ int main() {
                 [f"group_{core:02d}_{track}" for core in range(2) for track in timer.TRACKS],
             )
             self.assertEqual(
-                [e["args"]["sort_index"] for e in trace if e["name"] == "thread_sort_index"], list(range(10))
+                [e["args"]["sort_index"] for e in trace if e["name"] == "thread_sort_index"], list(range(14))
             )
             self.assertTrue(all(e["pid"] == 2 for e in trace))
             markers = [e for e in trace if e["ph"] == "i"]
@@ -1215,8 +1226,8 @@ int main() {
             self.assertTrue(
                 all(e["name"] == "KERNEL_TIMING" and e["s"] == "t" and "duration_us" in e["args"] for e in markers)
             )
-            self.assertEqual([e["tid"] for e in trace if e["name"] == "AIC_SHARED_GMM2_DGRAD_ISSUE_0"], [0, 5])
-            self.assertEqual([e["tid"] for e in trace if e["name"] == "AIV_SHARED_SWIGLU_TILE_0"], [3, 8])
+            self.assertEqual([e["tid"] for e in trace if e["name"] == "AIC_SHARED_GMM2_DGRAD_ISSUE_0"], [0, 7])
+            self.assertEqual([e["tid"] for e in trace if e["name"] == "AIV_SHARED_SWIGLU_TILE_0"], [3, 10])
             for coord, value, reason in (
                 ((0, 1, 2), 0, "header"),
                 ((0, 0, 0), 0, "header"),
@@ -1317,6 +1328,26 @@ int main() {
                 rows = [r for r in csv.DictReader(stream) if r["stage"] != "Kernel"]
             self.assertEqual([r["implementation"] for r in rows], ["SIMT", "SIMD", "SIMD_BF16"] * 2)
 
+    def test_weight_dw_tracks_keep_physical_lane(self):
+        events = [
+            timer.Event(5, "pipeline", 1, lane, 0, "ReduceDw1", 0, 0, 0, 120, 170, True)
+            for lane in ("AIV0", "AIV1")
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.json"
+            timer._write_trace(path, events, timer.PROTOCOL, 100, 0.1)
+            trace = json.loads(path.read_text())["traceEvents"]
+        labels = {e["tid"]: e["args"]["name"] for e in trace if e["name"] == "thread_name"}
+        spans = [e for e in trace if e["ph"] == "X"]
+        self.assertEqual(len(spans), 2)
+        for i, span in enumerate(spans):
+            self.assertEqual(labels[span["tid"]], f"group_01_AIV_{i}_Weight_dW")
+            self.assertEqual((span["args"]["lane"], span["ts"], span["dur"]), (f"AIV{i}", 0.02, 0.05))
+            for stage in ("OwnerTileW1", "SendW2", "AcceptW1", "UrmaW2", "PutDw1",
+                          "UrmaDwQuiet", "PublishDw", "WaitDw", "StreamDw", "DwTicket", "AddDw2"):
+                event = events[i]._replace(stage=stage)
+                self.assertEqual(timer.TRACKS[timer._track(event)], f"AIV_{i}_Weight_dW")
+
     def test_weight_pack_tracks(self):
         for stage, name in (
             ("PackW1", "GMM1_PROLOGUE_W1"),
@@ -1326,7 +1357,8 @@ int main() {
             for slot, prefix in ((-1, "AIV_SHARED_"), (0, "AIV_")):
                 event = timer.Event(0, "pipeline", 0, "AIV1", 0, stage, slot, 0, 0, 100, 150)
                 self.assertEqual(timer._family(event), (prefix + name, "completion"))
-                self.assertEqual(timer.TRACKS[timer._track(event)], "AIV_1_Dispatch")
+                expected = "AIV_1_Dispatch" if slot == -1 else "AIV_1_Weight_dW"
+                self.assertEqual(timer.TRACKS[timer._track(event)], expected)
                 self.assertEqual(timer._details(event)["implementation"], "SIMT")
                 if stage != "PackW1Transposed":
                     self.assertEqual(timer._details(event._replace(x=1))["implementation"], "SIMD")
@@ -1342,7 +1374,7 @@ int main() {
             data = json.loads(timer.export_worker(path, path.parent, 19).read_text())
             self.assertNotIn("kernel_span_us", data["metadata"])
             events = [e for e in data["traceEvents"] if e["ph"] == "X"]
-            self.assertEqual([e["tid"] for e in events], [0, 5, 1, 6, 3, 8])
+            self.assertEqual([e["tid"] for e in events], [0, 7, 1, 8, 3, 10])
             self.assertTrue(
                 all(e["dur"] == 0.2 and e["pid"] == 1 and e["args"]["joined_cycles"] == 500 for e in events)
             )

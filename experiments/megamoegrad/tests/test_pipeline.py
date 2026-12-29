@@ -202,7 +202,8 @@ void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned
     if (e.replica) std::fill_n(e.dw_done, 6 * e.q * e.j, 1u);
     timer.end(timing::kGetPair, e.slot, b, e.count(b));
 }
-void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i,
+template<bool Timed = true>
+uint32_t send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i,
           unsigned, unsigned shift, unsigned* next, bool joint = false) {
     if (next) {
         assert((part == kDw1 || part == kDw2) && shift == 2 && e.replica && (*next != 2) == pipe_live);
@@ -213,12 +214,13 @@ void send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned par
     if (shift) {
         assert(shift == 2 && e.replica);
         if (e.blocks > 1 && part == kDw2) e.block[0].dp = 1;
-        return;
+        return 0;
     }
     if (e.slot == e.local && part == kDw2 && i == 0)
         Expert(a, w, e.local + 1).block[0].arrived = e.workers;
     if (e.slot == e.local + 1 && part == kDw1 && i == 0)
         e.block[0].dx = kDxShards;
+    return 0;
 }
 unsigned idle_scans;
 bool force_timeout;

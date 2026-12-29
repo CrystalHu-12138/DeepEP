@@ -27,6 +27,7 @@ PANEL_STAGES = (*INPUT_PACKS, "PackUTokens", "PackZTokens", "PackZ")
 SAVED_FULL = 1 << 31  # In the x coordinate of Activation and ActivationGrad.
 ACTIVATIONS = ("Activation", "ActivationGrad")
 BF16_WEIGHT = 2  # PackW1/2 x. Legacy traces use 0 for SIMT and 1 for MXFP8 SIMD.
+DW_WIDE = 1 << 31
 DW_ROUTE = 1 << 29  # PutDw y contains a target rank and a row count.
 DW_GROUP = 1 << 30  # Four physical groups instead of full-grid striping.
 DW_CONTINUE = 1 << 28  # Reuse DMA credits from the previous grouped transfer.
@@ -37,7 +38,19 @@ CAPTURE_STEPS = 30
 DISCARD_STEPS = 5
 CYCLES_PER_US = 1000  # Ascend 950 DT system counter, independent of the Cube clock.
 LANES = ("AIC", "AIV0", "AIV1")
-TRACKS = ("AIC_0", "AIV_0", "AIV_1_Dispatch", "AIV_1_SwiGLU", "AIV_1_Combine")
+TRACKS = (
+    "AIC_0", "AIV_0", "AIV_1_Dispatch", "AIV_1_SwiGLU", "AIV_1_Combine",
+    "AIV_0_Weight_dW", "AIV_1_Weight_dW",
+)
+WEIGHT_DW_TRACK = {lane: TRACKS.index(f"AIV_{i}_Weight_dW") for i, lane in enumerate(LANES[1:])}
+WEIGHT_DW_STAGES = {
+    "OwnerTileW1", "OwnerTileW2", "OwnerDrainW1", "OwnerDrainW2",
+    "OwnerPublishW1", "OwnerPublishW2", "SendW1", "SendW2", "AcceptW1", "AcceptW2",
+    "UrmaW1", "UrmaW2", "UrmaRawW1", "UrmaRawW2",
+    *DW_PUTS, "PutWeightGrad", "UrmaDw1", "UrmaDw2", "UrmaDwQuiet",
+    "PublishDw", "WaitDw", "DwTicket", "StreamDw",
+    "ReduceDw1", "ReduceDw2", "AddDw1", "AddDw2",
+}
 NAMES = {
     0x1: "GetPair",
     0x4: "PutDp",
@@ -83,6 +96,20 @@ NAMES = {
     0x10016: "SyncRoutes",
     0x10017: "SyncPlan",
     0x10018: "SyncReturns",
+    0x10186: "CheckReuse",
+    0x10187: "PlanSnapshot",
+    0x10188: "ReleaseLocal",
+    0x10189: "SealRoutes",
+    0x1018A: "GetSeal",
+    0x1018B: "Admit",
+    0x1018C: "UsePlan",
+    0x1018D: "SealLimit",
+    0x10180: "ReturnPlan",
+    0x10181: "PublishDw",
+    0x10182: "PublishDx",
+    0x10183: "WaitDw",
+    0x10184: "WaitDx",
+    0x10185: "JoinReturns",
     0x10019: "SyncRetire",
     0x1001A: "InitMetadata",
     0x1001B: "Metadata",
@@ -96,6 +123,17 @@ NAMES = {
     0x10023: "OwnerPublishW1",
     0x10024: "AcceptW2",
     0x10025: "AcceptW1",
+    0x10170: "UrmaW2",
+    0x10171: "UrmaW1",
+    0x10172: "UrmaDx",
+    0x10173: "UrmaDw1",
+    0x10174: "UrmaDw2",
+    0x10175: "UrmaRawW1",
+    0x10176: "UrmaRawW2",
+    0x10177: "UrmaDwQuiet",
+    0x10178: "DxPrepare",
+    0x10179: "DxSubmit",
+    0x1017A: "DxPrecast",
     0x10166: "AckEarly",
     0x10167: "AckHome",
     0x10168: "AckSkip",
@@ -146,6 +184,17 @@ COMBINE = {
     "ReduceDw2": "COMBINE_REDUCE_DW2",
 }
 TRANSFERS = {
+    "UrmaW2": "URMA_WRITE_W2",
+    "UrmaW1": "URMA_WRITE_W1",
+    "UrmaDx": "URMA_WRITE_DX",
+    "UrmaDwQuiet": "URMA_DW_QUIET",
+    "UrmaDw1": "URMA_WRITE_DW1",
+    "UrmaDw2": "URMA_WRITE_DW2",
+    "UrmaRawW1": "URMA_WRITE_RAW_W1",
+    "UrmaRawW2": "URMA_WRITE_RAW_W2",
+    "DxPrepare": "DX_CAST_STAGE",
+    "DxSubmit": "URMA_DX_SUBMIT",
+    "DxPrecast": "DX_PRECAST",
     "OwnerTileW2": "DISPATCH_PACK_SEND_W2",
     "OwnerTileW1": "DISPATCH_PACK_SEND_W1",
     "OwnerDrainW2": "DISPATCH_DRAIN_W2",
@@ -166,6 +215,11 @@ SYNC = {
     "SyncRoutes": "ROUTES_SYNC",
     "SyncPlan": "PLAN_SYNC",
     "SyncReturns": "RETURNS_SYNC",
+    "PublishDw": "PUBLISH_DW",
+    "PublishDx": "PUBLISH_DX_DP",
+    "WaitDw": "WAIT_DW",
+    "WaitDx": "WAIT_DX_DP",
+    "JoinReturns": "LOCAL_JOIN_RETURNS",
     "SyncRetire": "RETIRE_SYNC",
 }
 METADATA = {
@@ -175,6 +229,15 @@ METADATA = {
     "BindRows": "METADATA_BIND_ROWS",
     "BindPlan": "METADATA_BIND_PLAN",
     "ExchangeLengths": "METADATA_EXCHANGE_LENGTHS",
+    "CheckReuse": "CHECK_CONSUMER_EPOCH",
+    "PlanSnapshot": "PUBLISH_PLAN_SNAPSHOT",
+    "ReleaseLocal": "RELEASE_LOCAL",
+    "SealRoutes": "SEAL_ROUTES",
+    "GetSeal": "GET_SEAL",
+    "Admit": "ADMIT",
+    "UsePlan": "USE_PLAN",
+    "SealLimit": "SEAL_LIMIT",
+    "ReturnPlan": "RETURN_PLAN",
     "ExchangeStatus": "METADATA_EXCHANGE_STATUS",
     "ClearQueues": "METADATA_CLEAR_QUEUES",
     "ClearReturns": "METADATA_CLEAR_RETURNS",
@@ -217,6 +280,13 @@ class Event(NamedTuple):
     dw_visits: int = 0
     dw_forced: bool = False
     dw_select_cycles: int = 0
+    transport_stage: str = ""
+    remote_rows: int = 0
+    peer_mask: int = 0
+    dx_batch: bool = False
+    dx_submits: int = 0
+    dx_bank: int = -1
+    dx_precast: bool = False
 
     @property
     def dw_hit(self):
@@ -279,6 +349,33 @@ def decode(raw):
             start, end, tag, coords = data[pos : pos + 4]
             issue = bool(tag & ISSUE)
             stage = NAMES.get(tag & (ISSUE - 1))
+            transport_stage, remote_rows, peer_mask = "", 0, 0
+            dx_batch, dx_submits = False, 0
+            bank = -1
+            if stage and stage.startswith("Urma"):
+                if (lane % 3 != 1 or lanes != 96 or rank >= 8
+                        or (issue and stage not in ("UrmaDw1", "UrmaDw2"))):
+                    raise ValueError("invalid URMA QP owner")
+                transport_stage = stage
+                if stage == "UrmaDx":
+                    peer_mask = coords >> 56
+                    remote_rows = (coords >> 48) & 255
+                    dx_batch = bool(coords & (1 << 45))
+                    dx_submits = (coords >> 41) & 15 if dx_batch else remote_rows
+                    if coords & (1 << 46):
+                        bank = (coords >> 47) & 1
+                    if ((bank < 0 and coords >> 47 & 1) or (not dx_batch and coords >> 41 & 15)
+                            or not peer_mask.bit_count() <= dx_submits <= remote_rows):
+                        raise ValueError("invalid URMA dX submissions")
+                    coords &= (1 << 41) - 1
+                    if not 1 <= coords >> 32 <= 256:
+                        raise ValueError("invalid URMA dX panel size")
+                    rows = ((coords >> 32) + 31 - lane // 3) // 32
+                    if (peer_mask & (1 << rank) or peer_mask.bit_count() > remote_rows
+                            or bool(peer_mask) != bool(remote_rows) or remote_rows > rows):
+                        raise ValueError("invalid URMA dX coverage")
+                stage = {"UrmaDx": "PutDx", "UrmaDw1": "PutDw1", "UrmaDw2": "PutDw2",
+                         "UrmaRawW1": "SendW1", "UrmaRawW2": "SendW2"}.get(stage, stage)
             slot = (tag >> 32) - ((tag >> 63) << 32)
             valid = previous <= start <= end <= last
             if stage == "Metadata":
@@ -331,6 +428,31 @@ def decode(raw):
                 x &= 0x7FFFFFFF
             y = coords >> 32
             event = Event(*prefix, index, stage, slot, x, y, start, end, issue, panel_simd, saved_full, grad8, assisted)
+            if stage == "SealLimit" and (lanes!=96 or rank>=8 or issue or slot!=-2
+                                         or x>=8 or lane!=3*x+1 or y>=1<<31):
+                raise ValueError("invalid source token bound")
+            if stage == "UsePlan" and (lanes!=96 or rank>=8 or issue or slot!=-2
+                                       or x & 0x1fc or not (coords & ~511)):
+                raise ValueError("invalid weight mode or Pair offset")
+            if stage in ("SealRoutes","GetSeal","Admit"):
+                if (lanes!=96 or rank>=8 or issue or slot!=-2
+                        or (stage=="SealRoutes" and (lane!=2 or x!=((y-1)&1)))
+                        or (stage=="GetSeal" and (x>=8 or lane!=3*x+1 or y>1))
+                        or (stage=="Admit" and (lane!=1 or x>127 or y>1 or (x and y)))):
+                    raise ValueError("invalid plan admission")
+            if stage in ("CheckReuse","PlanSnapshot","ReleaseLocal"):
+                if (lanes!=96 or rank>=8 or issue or slot!=-2 or lane!=(1 if stage=="ReleaseLocal" else 2)
+                        or x & ~255 or (stage=="CheckReuse" and not x & (1<<rank))):
+                    raise ValueError("invalid consumer release")
+            if stage in ("ReturnPlan","PublishDw","PublishDx","WaitDw","WaitDx","JoinReturns"):
+                if (lanes != 96 or rank >= 8 or issue or (slot < 0 if stage=="WaitDw" else slot!=-2)
+                        or (stage in ("ReturnPlan","PublishDw","PublishDx") and lane!=1)
+                        or (stage in ("WaitDw","WaitDx") and lane%3==0)
+                        or x & ~255 or x & (1<<rank)
+                        or (stage=="WaitDw" and x.bit_count()!=1)
+                        or (stage=="ReturnPlan" and (y & ~255 or y & (1<<rank)))
+                        or (stage=="JoinReturns" and (x or y))):
+                    raise ValueError("invalid typed return dependency")
             if stage in ACK and (lane % 3 != 1 or issue or slot < 0 or
                                  (stage in ("AckEarly", "AckHome") and y & ~x) or
                                  (stage in ("AckScans", "AckDrain") and slot % 8) or
@@ -347,6 +469,15 @@ def decode(raw):
                 if issue or slot < 0 or y != 256 or lanes//3 > 32 or x & PANEL_SIMD or not x & DX_STREAM:
                     raise ValueError("invalid streaming PutDx")
                 event = event._replace(x=x & ~(DX_STREAM | DX_STRIDE), dx_stream=True, dx_stride=bool(x & DX_STRIDE))
+            if stage == "DxPrecast":
+                if issue or lanes != 96 or lane%3 != 2 or slot < 0 or y > 1 or x >= 62:
+                    raise ValueError("invalid dX precast stage")
+                event = event._replace(dx_precast=bool(y))
+            if stage in ("DxPrepare", "DxSubmit"):
+                if (issue or lanes != 96 or lane%3 != 1 or slot < 0 or y & ~1287
+                        or y & 7 == rank or x & PANEL_SIMD):
+                    raise ValueError("invalid buffered dX stage")
+                event = event._replace(dx_bank=(y >> 8) & 1, peer_mask=1 << (y & 7), dx_precast=bool(y & 1024))
             if stage == "DxReady" and (lane%3 != 2 or issue or slot < 0 or y >= 4 or lanes//3 > 32
                                         or (4*x+y) % (lanes//3) != lane//3):
                 raise ValueError("invalid DxReady shard")
@@ -356,14 +487,18 @@ def decode(raw):
                 event = event._replace(x=x & ~CAST_OPEN, cast_open=True)
             if stage in ("PutDx", "PutDp"):
                 event = event._replace(joint_dp=joint, stripe_rows=(y + lanes // 3 - 1 - event.core) // (lanes // 3))
-            if stage in DW_PUTS and y & (DW_ROUTE | DW_CONTINUE | DW_QUEUE):
-                groups = 4 if y & DW_GROUP else 1
+            if stage in DW_PUTS and y & (DW_ROUTE | DW_CONTINUE | DW_QUEUE | DW_WIDE):
+                wide = bool(y & DW_WIDE)
+                if wide and (transport_stage != "UrmaDw1" or lanes != 96 or not y & DW_GROUP):
+                    raise ValueError("invalid wide dW1 route")
+                groups = 8 if wide else 4 if y & DW_GROUP else 1
+                y &= ~DW_WIDE
                 continued = bool(y & DW_CONTINUE)
                 if y & DW_QUEUE:
                     primary, probe, visits = (y >> 14) & 63, (y >> 20) & 7, (y >> 23) & 7
                     forced = bool(y & DW_FORCED)
                     hit = primary != ((y >> 8) & 63)
-                    if (groups != 4 or (forced and (visits or probe)) or (probe and not visits)
+                    if (groups not in (4, 8) or (forced and (visits or probe)) or (probe and not visits)
                             or (hit and (not probe or slot < probe))):
                         raise ValueError("invalid dW queue decision")
                     cycles, x = (x >> 25) * 32, x & ((1 << 25) - 1)
@@ -375,17 +510,31 @@ def decode(raw):
                     not y & DW_ROUTE
                     or lane % 3 != 1
                     or slot < 0
-                    or issue
+                    or (issue and not transport_stage)
                     or (continued and (groups != 4 or events[-1].dw_groups != 4))
                     or y & 255 != 128
                     or not 0 <= peer < 64
                     or (lanes // 3) % groups
-                    or event.core % groups != (peer + 2 * slot + x) % groups
+                    or event.core % groups != ((4 * slot if wide else peer + 2 * slot) + x) % groups
                 ):
                     raise ValueError(f"invalid dW ownership on rank {rank} lane {lane} index {index}")
                 event = event._replace(
                     y=128, dw_peer=peer, dw_groups=groups, dw_workers=lanes // 3 // groups, dw_continued=continued
                 )
+            if transport_stage:
+                if stage == "UrmaDwQuiet":
+                    if slot != -2 or x >= 8 or x == rank or y not in (1, 2):
+                        raise ValueError("invalid URMA quiet")
+                elif (slot < 0 or event.dw_continued or
+                        (stage in DW_PUTS and (not 0 <= event.dw_peer < 8 or event.dw_peer == rank)) or
+                        (stage in ("UrmaW1", "UrmaW2", "SendW1", "SendW2") and
+                         (not 0 <= x < 8 or x == rank or y >= 8))):
+                    raise ValueError("invalid URMA route")
+                event = event._replace(transport_stage=transport_stage, remote_rows=remote_rows, peer_mask=peer_mask,
+                                       dx_batch=dx_batch, dx_submits=dx_submits, dx_bank=bank)
+                if bank >= 0 and (not event.joint_dp or not event.dx_stride or not dx_batch or
+                                  dx_submits != 1 or remote_rows != 8 or peer_mask.bit_count() != 1 or slot >= 8):
+                    raise ValueError("invalid buffered dX confirmation")
             events.append(event)
             previous = end
     return events
@@ -397,8 +546,16 @@ def check_ownerpack(events, *, local, workers, hidden, intermediate, outgoing, i
     shards, drained, published, accepted, first = {}, {}, {}, {}, {}
     costs = [0]*workers
     issued = 0
+    transmitted = {}
     for e in events:
         part = e.stage[-2:]
+        if e.stage in ("UrmaW1", "UrmaW2"):
+            key = e.slot, part, e.core
+            if (key in transmitted or key not in drained or drained[key] > e.start_cycle
+                    or outgoing[e.slot] != (e.x, e.y) or e.transport_stage != e.stage):
+                raise ValueError(f"invalid URMA weight stripe {e}")
+            transmitted[key] = e.end_cycle
+            costs[e.core] += e.end_cycle - e.start_cycle
         if e.stage in ("SendW1", "SendW2") or (e.stage in ("PackW1","PackW2","PackW1Transposed")
                                              and (e.slot >= local or e.slot in outgoing)):
             raise ValueError(f"duplicate legacy weight path {e}")
@@ -434,6 +591,10 @@ def check_ownerpack(events, *, local, workers, hidden, intermediate, outgoing, i
             if e.slot-local not in incoming or key in accepted or e.lane != "AIV1" or e.issue:
                 raise ValueError(f"invalid replica acceptance {e}")
             accepted[key] = e.end_cycle
+    if transmitted:
+        if transmitted.keys() != drained.keys():
+            raise ValueError("missing URMA weight completion")
+        drained = transmitted
     for slot, table in [(s,drained) for s in outgoing]+[(local+j,accepted) for j in incoming]:
         for part in tiles:
             key = slot,part
@@ -451,7 +612,7 @@ def check_ownerpack(events, *, local, workers, hidden, intermediate, outgoing, i
 def check_dw_returns(events, hidden, intermediate, replicas, expected_groups=None):
     """Check a decoded launch against its active physical replica slot -> target rank map."""
     seen = set()
-    workers = set()
+    workers = defaultdict(set)
     for e in events:
         if e.stage not in DW_PUTS:
             continue
@@ -459,18 +620,23 @@ def check_dw_returns(events, hidden, intermediate, replicas, expected_groups=Non
         if not e.dw_groups or replicas.get(e.slot) != e.dw_peer or key in seen:
             raise ValueError(f"invalid or duplicate dW transfer {key}")
         seen.add(key)
-        workers.add((e.dw_groups, e.dw_workers))
+        workers[e.stage].add((e.dw_groups, e.dw_workers))
     if not replicas:
         return
-    if len(workers) != 1:
+    if any(len(workers[s]) != 1 for s in DW_PUTS):
         raise ValueError("missing or inconsistent dW transfer path")
-    groups, size = workers.pop()
-    if expected_groups is not None and groups != expected_groups:
-        raise ValueError(f"expected {expected_groups} dW groups, observed {groups}")
+    layouts = {s: next(iter(workers[s])) for s in DW_PUTS}
+    if layouts["PutDw1"] != layouts["PutDw2"] and layouts != {"PutDw1":(8,4), "PutDw2":(4,8)}:
+        raise ValueError("inconsistent dW layer geometry")
+    for stage, (groups, size) in layouts.items():
+        want = expected_groups[stage] if isinstance(expected_groups, dict) else expected_groups
+        if want is not None and groups != want:
+            raise ValueError(f"expected {want} dW groups, observed {groups}")
     for slot, peer in replicas.items():
         for stage, rows in zip(DW_PUTS, (hidden, intermediate)):
+            groups, size = layouts[stage]
             for x in range(rows // 128):
-                group = (peer + 2 * slot + x) % groups
+                group = ((4 * slot if groups == 8 else peer + 2 * slot) + x) % groups
                 for worker in range(size):
                     key = stage, slot, x, group + worker * groups
                     if key not in seen:
@@ -493,7 +659,7 @@ def check_dw_queue(dw, replicas, opened, enabled, issued):
     budgets = {0, 1, 2}
     marked = []
     for e in dw:
-        active = enabled and e.start_cycle >= opened and len(slots) > 1 and e.dw_groups == 4
+        active = enabled and e.start_cycle >= opened and len(slots) > 1 and e.dw_groups in (4,8)
         if active != (e.dw_primary >= 0):
             raise ValueError(f"dW queue enable boundary {e}")
         if active:
@@ -571,6 +737,8 @@ def check_home_ack(events, *, rows, workers):
                 raise ValueError("invalid acknowledgement scan counters")
             dw = [e for e in lane if e.stage in DW_PUTS and first <= e.slot-local < first+count]
             last = max((e.end_cycle for e in dw), default=0)
+            if local == 8 and any(e.dw_groups == 8 for e in dw):
+                last = max(last, max((e.end_cycle for e in lane if e.stage == "UrmaDwQuiet"), default=0))
             if last > initial[0].start_cycle:
                 raise ValueError("acknowledgement precedes final dW")
             if any(e.end_cycle > batch[0].start_cycle for e in lane
@@ -773,11 +941,16 @@ def dx_stride_stats(events, hidden):
 def _track(e):
     if e.lane == "AIC":
         return 0
+    # Both vector lanes can reduce concurrently. Shared packing is local to the shared expert.
+    if e.stage in WEIGHT_DW_STAGES or (
+        e.slot != -1 and e.stage in ("PackW1", "PackW2", "PackW1Transposed")
+    ):
+        return WEIGHT_DW_TRACK[e.lane]
     if e.lane == "AIV0":
         return 1
     if e.stage in SWIGLU:
         return 3
-    if e.stage in COMBINE or e.stage in ("PutDx", "SyncReturns", "SyncRetire"):
+    if e.stage in COMBINE or e.stage in ("PutDx", "SyncReturns", "SyncRetire", "WaitDx", "JoinReturns"):
         return 4
     return 2
 
@@ -794,7 +967,9 @@ def _family(e):
         return f"{prefix}_{SYNC[e.stage]}", "native_sync"
     if e.slot == -1 and e.stage != "PrefetchPair":
         prefix += "_SHARED"
-    family = f"{prefix}_{FAMILIES[e.stage]}"
+    if e.stage == "PutDx" and e.dx_bank >= 0:
+        return "AIV_URMA_DX_QUIET", "completion"
+    family = f"{prefix}_{FAMILIES[e.transport_stage or e.stage]}"
     if e.issue:
         return family + "_ISSUE", "issue"
     return family, "scalar_envelope" if e.stage in METADATA else "completion"
@@ -805,6 +980,14 @@ def _details(e):
     if e.path == "waves":
         return dict(args, wave=e.index + 1, offset=e.x, joined_cycles=e.y)
     args.update(x=e.x, y=e.y)
+    if e.stage in ("DxPrepare", "DxSubmit", "DxPrecast"):
+        args.update(dx_precast=e.dx_precast)
+    if e.dx_bank >= 0:
+        args.update(dx_bank=e.dx_bank, qp=e.core, peer_mask=e.peer_mask, target_rank=e.peer_mask.bit_length()-1)
+    if e.transport_stage:
+        args.update(transport_stage=e.transport_stage, qp=e.core, peer_mask=e.peer_mask, remote_rows=e.remote_rows)
+        if e.stage == "PutDx":
+            args.update(dx_batch=e.dx_batch, dx_submits=e.dx_submits)
     if e.stage in ACK:
         if e.stage in ("AckHome", "AckEarly"):
             args.update(pending_mask=e.x, dual_mask=e.y, pending=e.x.bit_count(), available=e.y.bit_count(),
@@ -816,6 +999,22 @@ def _details(e):
         else:
             args.update(home_attempts=e.x, live_credits=e.y)
         return args
+    if e.stage == "SealRoutes":
+        args.update(bank=e.x, epoch_low=e.y)
+    if e.stage == "GetSeal":
+        args.update(source_rank=e.x, bank=e.y)
+    if e.stage == "SealLimit":
+        args.update(source_rank=e.x, token_limit=e.y)
+    if e.stage == "UsePlan":
+        args.update(owner_pack=bool(e.x&1), bank=(e.x>>1)&1, pair_offset=(e.y<<32)|(e.x&~511))
+    if e.stage == "Admit":
+        args.update(global_error=e.x, owner_pack=bool(e.y))
+    if e.stage in ("CheckReuse","ReleaseLocal"):
+        args.update(epoch_low=e.y)
+    if e.stage in ("PublishDw","PublishDx","WaitDw","WaitDx"):
+        args.update(peer_mask=e.x, epoch_low=e.y)
+    if e.stage == "UrmaDwQuiet":
+        args.update(target_rank=e.x, completed_windows=e.y)
     if e.stage == "GetPair":
         args.update(cast_open=int(e.cast_open))
     if e.stage == "MakePair" and not e.issue and e.y:
@@ -860,13 +1059,13 @@ def _details(e):
         args.update(implementation="MX_OWNER_DUAL_STORE", tile=e.x, target_slot=e.y, tile_bytes=33792)
     elif e.stage in ("AcceptW1", "AcceptW2"):
         args.update(implementation="MX_REPLICA_VIEW")
-    elif e.stage.startswith(("OwnerDrain", "OwnerPublish")) or e.stage in ("SendW1", "SendW2"):
+    elif e.stage.startswith(("OwnerDrain", "OwnerPublish", "UrmaW")) or e.stage in ("SendW1", "SendW2"):
         args.update(target_rank=e.x, replica=e.y)
     elif e.stage in TRANSFERS:
         args.update(m_block=e.x, rows=e.y)
         if e.dw_groups:
             args.update(
-                implementation="group4" if e.dw_groups == 4 else "all_cores",
+                implementation="group8" if e.dw_groups == 8 else "group4" if e.dw_groups == 4 else "all_cores",
                 target_rank=e.dw_peer,
                 dw_group=e.core % e.dw_groups,
                 dw_worker=e.core // e.dw_groups,
@@ -963,7 +1162,8 @@ def export_trace(raw, directory, step=1):
     with stem.with_suffix(".csv").open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
         fields = Event._fields.index("issue")
-        details = ("implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued",
+        details = ("epoch_low", "completed_windows", "transport_stage", "qp", "peer_mask", "remote_rows", "dx_batch", "dx_submits", "dx_bank", "dx_precast",
+                   "implementation", "assisted", "target_rank", "dw_group", "dw_worker", "dw_workers", "dw_continued",
                    "cast_open", "joint_dp", "result_mask", "stripe_rows", "dx_stream", "dx_stride", "tile", "target_slot", "tile_bytes", "replica",
                    "pending_mask", "dual_mask", "pending", "available", "confirmed", "remaining_dx", "remaining_dp",
                    "passes", "failed_attempts", "home_attempts", "live_credits",

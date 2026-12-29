@@ -2,6 +2,7 @@
 import ctypes as ct
 import functools
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 
@@ -30,6 +31,55 @@ class _KernelArgs(ct.Structure):
             "shared_dw2", "scratch",
         )
     ] + [("peers", ct.c_uint64 * MAX_RANKS), ("config", _Config)]
+
+
+@functools.lru_cache(maxsize=1)
+def transport():
+    lib = ct.CDLL(str(Path(__file__).with_name("libmegamoegrad.so")))
+    qps = lib.megamoegrad_urma_qps()
+    window = lib.megamoegrad_window_bytes
+    window.argtypes, window.restype = [ct.POINTER(_KernelArgs)], ct.c_uint64
+    return qps, window
+
+
+class WindowPlan(NamedTuple):
+    layout_bytes: int
+    qps: int
+    length: int
+    capacity: int
+
+    def mapped_length(self, base, layout_bytes):
+        if layout_bytes != self.layout_bytes or self.length + (-base % 512) > self.capacity:
+            raise ValueError("mapped_window layout or allocation does not cover the aligned window")
+        return self.length
+
+
+def window_plan(cfg, world):
+    """Query the loaded kernel before creating a runtime. No device calls."""
+    qps, window = transport()
+    if qps and world != 8:
+        raise ValueError("USR-001 requires EP8")
+    args = _KernelArgs()
+    args.config = _Config(cfg.h, cfg.i, cfg.local, cfg.capacity, cfg.topk,
+                          cfg.replica_returns, 0, world, qps)
+    required = window(ct.byref(args))
+    length = max(cfg.size, required)
+    unit = 2 << 20
+    capacity = (length + 511 + unit - 1) // unit * unit
+    if not required or capacity >= 2**63:
+        raise OverflowError("invalid symmetric window size")
+    return WindowPlan(cfg.size, qps, length, capacity)
+
+
+def _check_window(storage, args):
+    qps, window = transport()
+    required = window(ct.byref(args))
+    length = storage.numel()
+    if length < required:
+        raise ValueError(f"mapped window is too small: {length} bytes, kernel requires {required}")
+    if qps and (args.config.num_ranks != 8 or args.config.num_aic != qps or
+                getattr(storage, "_usr001_window", None) != (storage.data_ptr(), qps, length)):
+        raise ValueError("USR-001 requires a mapped EP8 training window and one QP per AIV0")
 
 
 @functools.lru_cache(maxsize=None)
@@ -142,6 +192,7 @@ def _prepare(symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, saved_metad
             *(x.data_ptr() if x is not None else 0 for x in tensors), 0,
             (ct.c_uint64 * MAX_RANKS)(*b.peers), config,
         )
+        _check_window(b.storage, args)
         size = workspace_bytes(ct.byref(args))
         workspace = torch.empty(size, dtype=torch.uint8, device=dev)
         args.scratch = workspace.data_ptr()

@@ -27,6 +27,15 @@ struct SourceRow {
     uint32_t slot, src_rank_idx, token_idx, topk_idx;
 };
 
+#if MEGAMOEGRAD_ADMIT
+// EP8, followed by one request word per local expert. No remote writer.
+struct Admission {
+    uint64_t epoch, released;
+    uint32_t tokens, error, eligible, capacity;
+    uint32_t limit[8], duplicate[8];
+};
+#endif
+
 struct KernelArgs {
     uint64_t x, dy, dx, dp, dw1, dw2, rows, row_prob, prob, plan, gate, shared_gate;
     uint64_t shared_w1, shared_w2, shared_sf1, shared_sf2, shared_dw1, shared_dw2, scratch;
@@ -115,6 +124,8 @@ struct Workspace {
     // Former padding before byte 672. Vote stays immutable after SyncPlan.
     Buffer<uint32_t> owner_vote{next_offset, 2, 4, 32};
     Buffer<uint32_t> pipelined{next_offset, 1, 4, 32};
+    // EP8 return dependency masks in header padding. Header offsets stay fixed.
+    Buffer<uint32_t> return_masks{next_offset, 3, 4, 32};
     Buffer<uint32_t> peer_tokens{next_offset, kNumMaxRanks, 4, 256};
     uint64_t weight_elements = uint64_t(config.hidden) * config.intermediate_hidden;
     ExpertWeights expert{weight_elements};
@@ -133,6 +144,18 @@ struct Workspace {
     Buffer<uint32_t> home_expert{next_offset, config.num_return_slots};
     Buffer<uint32_t> weight_ready{next_offset, 2 * config.num_local_experts, 4, 32};
 
+#if MEGAMOEGRAD_URMA
+    // Registered send buffers. No remote access to private Arena.
+    Buffer<float> tx_dw{next_offset, config.num_local_experts, 12 * weight_elements};
+    Buffer<uint8_t> tx_weight{next_offset, config.num_local_experts, 3 * mx_bytes(weight_elements)};
+    Buffer<uint8_t> tx_dx{next_offset, 2 * config.num_aic, 256ull * config.hidden * 2};
+#if MEGAMOEGRAD_ADMIT
+    Buffer<uint8_t> pair_alt{next_offset, config.num_max_tokens_per_rank, pair.stride_bytes};
+    Buffer<Admission> seals{next_offset, 2, aligned(sizeof(Admission) + 4ull * config.num_local_experts, 32)};
+    Buffer<Admission> gathered{next_offset, 8, seals.stride_bytes};
+#endif
+#endif
+
     __host__ __aicore__ constexpr explicit Workspace(const Config& config) : config(config) {}
 };
 
@@ -140,6 +163,8 @@ struct Workspace {
 static_assert(Workspace(Config{}).generations.offset == 0);
 static_assert(Workspace(Config{}).status.offset == 512);
 static_assert(Workspace(Config{}).pipelined.offset == 672);
+static_assert(Workspace(Config{}).return_masks.offset == 704);
+static_assert(Workspace(Config{}).peer_tokens.offset == 768);
 static_assert(Workspace(Config{}).weights.offset == 1024);
 
 }  // namespace deep_ep::mega_moe_grad::layout
@@ -195,6 +220,9 @@ struct Block {
     uint32_t claimed[kPackShards];  // AIV0 and its idle AIV1 each try a shard at most once.
     // Each 16-core bank packs dX ownership and standalone dP reservations.
     uint32_t row_claim[2], row_sent[2];
+#if MEGAMOEGRAD_PREP_DX && MEGAMOEGRAD_URMA_DX_BATCH
+    uint32_t prepared;  // One bit per worker, cleared by ClearQueues before SyncPlan.
+#endif
 };
 
 // All panels in a slot share the same physical stride. Each Wgrad stripe
@@ -222,8 +250,8 @@ struct Panel {
 };
 
 // Only capacities are needed on the host. Device-side expert_start determines
-// the panel offsets and all routing decisions. The visited bitmap is retired
-// before the control area is cleared, so those two allocations can overlap.
+// the panel offsets and all routing decisions. Single admission scans the
+// visited bitmap during queue clearing and retires it before temp is used.
 struct Arena {
     uint64_t next = 0;
     uint64_t h, i, local, shared, width, slots, routed, panels, n;
@@ -263,10 +291,15 @@ struct Arena {
           probs(next, a.row_prob ? 0 : c.num_rows)
     {
         const uint64_t visited = uint64_t(c.num_max_tokens_per_rank) * c.num_ranks * sizeof(uint32_t);
+#if MEGAMOEGRAD_ADMIT
+        // Keep the bitmap outside [0,control_bytes) for the limit readers.
+        if (next < temp.offset + visited) next = aligned(temp.offset + visited);
+#else
         if (probs.offset < visited) {
             probs.offset = aligned(visited);
             next = probs.offset + (a.row_prob ? 0 : uint64_t(c.num_rows) * sizeof(float));
         }
+#endif
     }
 };
 
@@ -338,7 +371,12 @@ struct Expert {
         gate = saved ? get_ptr<uint16_t>(saved + uint64_t(first) * 4 * width) : nullptr;
         prob = shared ? nullptr : get_ptr<float>(a.row_prob ? a.row_prob : r.probs.address(base)) + first;
         if (replica || a.config.accumulate_weight_grad) {
-            dw1 = replica  ? r.replica.get_ptr(base, s - local)
+            dw1 = replica
+#if MEGAMOEGRAD_URMA
+                  ? w.tx_dw.get_ptr(a.local_base(), s - local)
+#else
+                  ? r.replica.get_ptr(base, s - local)
+#endif
                   : shared ? r.partial_shared.get_ptr(base)
                            : r.partial.get_ptr(base, s);
             dw2 = dw1 + 2 * n;

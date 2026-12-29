@@ -65,6 +65,11 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
             else if (expired(a, w, start))
                 return;
         }
+#if MEGAMOEGRAD_URMA && MEGAMOEGRAD_URMA_DX_BATCH && MEGAMOEGRAD_PREP_DX
+        if constexpr (__is_same(Queue, VectorQueue)) {
+            if (first + count == local) precast_homes(a, w, timer);
+        }
+#endif
     }
 }
 
@@ -117,6 +122,12 @@ __aicore__ inline void reduce(const KernelArgs& a, const Workspace& w, Timer& ti
             timer.issue(timing::kCombine);
         }
     }
+}
+
+template <typename Timer>
+__aicore__ inline void accumulate(const KernelArgs& a, const Workspace& w, Timer& timer, uint32_t core, uint32_t workers)
+{
+    const auto local = a.config.num_local_experts;
     if (a.config.accumulate_weight_grad) {
         for (uint32_t j = 0; j <= local; ++j) {
             Expert e(a, w, j == local ? 2 * local : j);
@@ -142,15 +153,68 @@ __aicore__ inline void reduce(const KernelArgs& a, const Workspace& w, Timer& ti
 
 namespace deep_ep::mega_moe_grad {
 
+#if MEGAMOEGRAD_URMA
+// EP8 only. The generation vector is zeroed at runtime creation. Cells
+// 0..7 retain the barrier protocol. Each typed cell has one source rank.
+constexpr uint32_t kDwBase = 8, kDxBase = 16;
+
+template <typename Timer>
+__aicore__ inline void publish_returns(const KernelArgs& a, const Workspace& w, Timer& timer)
+{
+    const auto base = a.local_base();
+    const auto rank = a.config.rank_idx;
+    const auto epoch = w.generations.load(base, rank);
+    const uint32_t dx = w.return_masks.load(base) & ~(1u << rank);
+    const uint32_t dw = w.return_masks.load(base, 2);
+    // SyncReturns now drains local groups only. Every QP owner has already
+    // quieted; neither store below certifies an unconfirmed WQE.
+    timer.begin();
+    for (uint32_t p = 0; p < 8; ++p)
+        if (dw & (1u << p)) w.generations.store(a.peers[p], epoch, kDwBase + rank);
+    asc_sync_data_barrier(DSB_DDR);
+    timer.end(timing::kPublishDw, timing::kGlobal, dw, uint32_t(epoch));
+    timer.begin();
+    for (uint32_t p = 0; p < 8; ++p)
+        if (dx & (1u << p)) w.generations.store(a.peers[p], epoch, kDxBase + rank);
+    asc_sync_data_barrier(DSB_DDR);
+    timer.end(timing::kPublishDx, timing::kGlobal, dx, uint32_t(epoch));
+}
+
+template <typename Timer>
+__aicore__ inline bool await_returns(const KernelArgs& a, const Workspace& w, Timer& timer,
+                                     uint32_t channel, uint32_t sources, int32_t slot)
+{
+    timer.begin();
+    const auto base = a.local_base();
+    const auto epoch = w.generations.load(base, a.config.rank_idx);
+    const auto start = asc_get_system_cycle();
+    bool ok = true;
+    for (uint32_t mask = sources; mask && ok; mask &= mask - 1) {
+        const auto index = channel + __builtin_ctz(mask);
+        while (w.generations.load(base, index) != epoch) {
+            if (uint64_t(asc_get_system_cycle()) - start > comm::kPeerTimeoutCycles) {
+                asc_atomic_or(w.status.get_ptr(base), layout::kPeerTimeout);
+                ok = false;
+                break;
+            }
+        }
+    }
+    asc_sync_data_barrier(DSB_DDR);
+    timer.end(channel == kDwBase ? timing::kWaitDw : timing::kWaitDx, slot, sources, uint32_t(epoch));
+    return ok;
+}
+#endif
+
 template <typename Timer>
 __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace& workspace, Timer& timer)
 {
     const auto& config = workspace.config;
     const auto base = args.local_base();
-    // All return DMAs have retired at SyncReturns. Use both AIV lanes,
+    // Both AIV lanes own disjoint stripes,
     // preserving one writer per FP32 stripe through every partial sum.
     const uint32_t core_idx = block_idx * 2 + asc_get_sub_block_id();
     const uint32_t workers = 2 * config.num_aic;
+#if !MEGAMOEGRAD_URMA
     timer.begin();
     asc_vf_call<simd::vf_gather_prob_grad>(cce::dim3(simd::kNumThreads), workspace.dp.get_ptr(base),
                                            get_ptr<float>(args.dp), uint64_t(config.num_tokens) * config.num_topk,
@@ -158,12 +222,18 @@ __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace&
     pipeline::flush();
     timer.end(timing::kGatherDp);
     pipeline::reduce(args, workspace, timer, core_idx, workers);
+#endif
+    pipeline::accumulate(args, workspace, timer, core_idx, workers);
     const uint32_t count = workspace.num_contributors.load(base);
     const uint64_t n = workspace.weight_elements;
     // Each core owns the same FP32 stripes throughout the reduction.
     // Slots are ordered by (compute rank, replica index), never arrival time.
     for (uint32_t idx = 0; idx < count; ++idx) {
         const uint32_t home = workspace.home_expert.load(base, idx);
+#if MEGAMOEGRAD_URMA
+        const auto writer = workspace.arena.target.load(args.scratch, idx) / config.num_local_experts;
+        if (!await_returns(args, workspace, timer, kDwBase, 1u << writer, home)) return;
+#endif
         auto grad = workspace.dw.get_ptr(base, idx);
         timer.begin();
         simd::add_weight(get_ptr<float>(args.dw1) + home * 2 * n, grad, 2 * n, core_idx, workers);
@@ -172,6 +242,17 @@ __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace&
         simd::add_weight(get_ptr<float>(args.dw2) + home * n, grad + 2 * n, n, core_idx, workers);
         timer.issue(timing::kReduceDw2, home, idx);
     }
+#if MEGAMOEGRAD_URMA
+    if (!await_returns(args, workspace, timer, kDxBase, workspace.return_masks.load(base, 1), timing::kGlobal))
+        return;
+    timer.begin();
+    asc_vf_call<simd::vf_gather_prob_grad>(cce::dim3(simd::kNumThreads), workspace.dp.get_ptr(base),
+                                           get_ptr<float>(args.dp), uint64_t(config.num_tokens) * config.num_topk,
+                                           core_idx, workers);
+    pipeline::flush();
+    timer.end(timing::kGatherDp);
+    pipeline::reduce(args, workspace, timer, core_idx, workers);
+#endif
 }
 
 }  // namespace deep_ep::mega_moe_grad

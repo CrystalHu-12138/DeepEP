@@ -146,7 +146,7 @@ class StreamTest(unittest.TestCase):
         helpers = source[source.index("__simt_callee__") : source.index("// Smallest power")]
         convert = source[source.index("__simd_vf__ inline void vf_dx_block") : source.index("// AIV1 owns this UB")]
         comm = (ROOT / "csrc/comm/mega_moe_grad.hpp").read_text()
-        body = comm[comm.index("template <uint32_t Rows,") : comm.index("__aicore__ inline void send(")]
+        body = comm[comm.index("template <uint32_t Rows,") : comm.index("template <bool Timed = true>")]
         body = body.replace("*>(16384 + slot", "*>(ub + 16384 + slot")
         code = MOCK + "namespace simd {\n" + helpers + "}\n" + TYPES + convert + body + CHECK
         with tempfile.TemporaryDirectory() as tmp:

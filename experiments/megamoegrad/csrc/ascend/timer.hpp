@@ -51,6 +51,20 @@ enum Stage : uint32_t {
     kSyncRoutes = 0x10016,
     kSyncPlan = 0x10017,
     kSyncReturns = 0x10018,
+    kCheckReuse = 0x10186,
+    kPlanSnapshot = 0x10187,
+    kReleaseLocal = 0x10188,
+    kSealRoutes = 0x10189,
+    kGetSeal = 0x1018a,
+    kAdmit = 0x1018b,
+    kUsePlan = 0x1018c,
+    kSealLimit = 0x1018d,
+    kReturnPlan = 0x10180,
+    kPublishDw = 0x10181,
+    kPublishDx = 0x10182,
+    kWaitDw = 0x10183,
+    kWaitDx = 0x10184,
+    kJoinReturns = 0x10185,
     kSyncRetire = 0x10019,
     kInitMetadata = 0x1001a,
     kMetadata = 0x1001b,
@@ -64,6 +78,17 @@ enum Stage : uint32_t {
     kOwnerPublishW1 = 0x10023,
     kAcceptW2 = 0x10024,
     kAcceptW1 = 0x10025,
+    kUrmaW2 = 0x10170,
+    kUrmaW1 = 0x10171,
+    kUrmaDx = 0x10172,
+    kUrmaDw1 = 0x10173,
+    kUrmaDw2 = 0x10174,
+    kUrmaRawW1 = 0x10175,
+    kUrmaRawW2 = 0x10176,
+    kUrmaDwQuiet = 0x10177,
+    kDxPrepare = 0x10178,
+    kDxSubmit = 0x10179,
+    kDxPrecast = 0x1017a,
     kAckEarly = 0x10166,  // First observation before input/home gates, no consumption.
     kAckHome = 0x10167,   // Pending and jointly acknowledged block masks.
     kAckSkip = 0x10168,   // Unsupported slot, remaining dX and dP counts.
@@ -89,6 +114,7 @@ constexpr uint32_t kSavedFull = 1u << 31;
 // PackW1/2 x values 0 and 1 retain SIMT and MXFP8 SIMD semantics.
 constexpr uint32_t kBf16Weight = 2;
 // PutDw y holds rows in bits 0..7 and the target rank in bits 8..13.
+constexpr uint32_t kDwWide = 1u << 31;  // dW1: eight groups, four workers each.
 constexpr uint32_t kDwRoute = 1u << 29;
 constexpr uint32_t kDwGroup = 1u << 30;
 constexpr uint32_t kDwContinue = 1u << 28;  // Reuse the preceding dW task's DMA credits.

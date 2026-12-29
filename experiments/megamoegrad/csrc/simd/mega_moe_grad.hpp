@@ -662,6 +662,9 @@ __aicore__ inline bool issue_routed_input(Window& inputs, const KernelArgs& a, c
         // Readiness probes and lost claims use no UB. Only the winning AIV0
         // needs both dW credits back before reusing the banks for packing.
         if constexpr (!__is_same(Pipe, void)) {
+#if MEGAMOEGRAD_URMA
+            if (pipe) pipe->finish_pending(timer);
+#endif
             if (pipe) pipe->drain();
         }
         asc_sync_data_barrier(DSB_DDR);
@@ -748,7 +751,9 @@ struct VectorQueue {
             if (e.shared) inputs.split(e.blocks * kPackShards, e.workers);
             if (!e.shared) {
                 if (help_pack(a, e)) inputs.split(e.rows / B * kPackShards, e.workers);
+#if !MEGAMOEGRAD_URMA
                 if (help_dx(a, e)) dx_help.init(e.rows / B);
+#endif
                 dp.split(e.blocks, e.workers);
                 dx.split(e.blocks * kDxShards, e.workers);
             }
