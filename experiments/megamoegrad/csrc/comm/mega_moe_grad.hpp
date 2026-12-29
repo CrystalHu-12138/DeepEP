@@ -14,7 +14,7 @@ namespace deep_ep::mega_moe_grad::comm {
 
 constexpr uint32_t kCopyStageBytes = 32 * 1024;
 constexpr uint64_t kPeerTimeoutCycles = 30'000'000'000ull;
-enum class Transfer : uint32_t { kWindow, kGetPair, kPutDx };
+enum class Transfer : uint32_t { kWindow, kGetPair, kPutDx, kPull };
 
 // AIV0 stripes contiguous weight windows across groups. For A12 and
 // A7 each group owns entire rows and resolves the forward route on device.
@@ -23,10 +23,11 @@ __aicore__ inline void transfer(const KernelArgs& args, const Workspace& workspa
                                 uint64_t num_bytes, uint32_t row_begin = 0, uint32_t num_rows = 1, uint32_t shift = 0,
                                 uint32_t* next = nullptr, uint64_t dp = 0)
 {
-    constexpr bool kWindow = kOp == Transfer::kWindow;
+    constexpr bool pull = kOp == Transfer::kPull;
+    constexpr bool kWindow = kOp == Transfer::kWindow || pull;
     const auto& config = workspace.config;
-    const uint32_t core_idx = kWindow ? uint32_t(block_idx) >> shift : block_idx;
-    const uint32_t step = kWindow ? (config.num_aic >> shift) * kCopyStageBytes : kCopyStageBytes;
+    const uint32_t core_idx = pull ? 0 : kWindow ? uint32_t(block_idx) >> shift : block_idx;
+    const uint32_t step = kWindow && !pull ? (config.num_aic >> shift) * kCopyStageBytes : kCopyStageBytes;
     uint32_t stage_idx = next ? *next : 2;
     if (stage_idx == 2) {
         kUbEmpty.notify(0);
@@ -1026,10 +1027,49 @@ __aicore__ inline bool ack_homes(const KernelArgs& a, const Workspace& w, Timer&
     return progress;
 }
 
+#if MEGAMOEGRAD_EXPERT_PULL
+// One physical AIV0 per active replica, including plans with holes. Pull
+// immutable ND planes from the owner. Publish each layer only after scale
+// and data MTE3 completion. The last R AIV0s never own a compute shard.
+template <typename Timer>
+__aicore__ inline void pull_expert(const KernelArgs& a, const Workspace& w, Timer& timer)
+{
+    auto mask = w.pull_mask;
+    for (uint32_t i = w.vectors; i < block_idx; ++i) mask &= mask - 1;
+    const uint32_t j = __builtin_ctz(mask), local = a.config.num_local_experts;
+    const auto base = a.local_base();
+    const auto g = w.replica_request.load(base, j) - 1;
+    const auto src = w.weights.address(a.peers[g / local], g % local);
+    const auto dst = w.weights.address(base, local + j);
+    for (uint32_t part = 0; part < 2; ++part) {
+        timer.begin();
+        const auto offset = part ? 0 : w.expert.w2;
+        const auto sf = part ? w.expert.sf1 : w.expert.sf2;
+        const auto bytes = part ? 2 * w.weight_elements : w.weight_elements;
+        transfer<Transfer::kPull>(a, w, src + offset, dst + offset, bytes);
+        transfer<Transfer::kPull>(a, w, src + sf, dst + sf, bytes / 32);
+        flush();
+        w.weight_ready.store(base, 1, 2*j + part);
+        timer.end(part ? timing::kPullW1 : timing::kPullW2, local+j, g / local, g % local);
+    }
+}
+#endif
+
 template <typename Timer>
 __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Timer& timer)
 {
     const uint32_t local = a.config.num_local_experts;
+#if MEGAMOEGRAD_EXPERT_PULL
+    // Feed every active replica's first panel before issuing the next wave.
+    for (uint32_t b = 0, mask = w.pull_mask; mask; ++b) {
+        for (uint32_t todo = mask; todo; todo &= todo - 1) {
+            const uint32_t j = __builtin_ctz(todo);
+            Expert e(a, w, local + j);
+            dispatch(a, w, e, b, timer);
+            if (b + 1 == e.blocks) mask &= ~(1u << j);
+        }
+    }
+#else
     for (uint32_t ordinal = 0; ordinal < local; ++ordinal) {
         // Opposite issue orders for neighboring replica weight destinations.
         // Keep dispatch and physical DMA ownership fixed. The last worker
@@ -1041,6 +1081,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
         send_weight(a, w, j, 1, timer);
         for (uint32_t b = 1; b < e.blocks; ++b) dispatch(a, w, e, b, timer);
     }
+#endif
     for (uint32_t first = 0; first < local; first += kSlotsPerWindow) {
         const uint32_t count = local - first < kSlotsPerWindow ? local - first : kSlotsPerWindow;
         Returns queue[2 * kSlotsPerWindow]{};
@@ -1055,8 +1096,15 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
         // or certified an empty slot. A diversion can retire another bit.
         uint32_t pending_dw = all(count), passes = 0, attempts = 0, misses = 0;
         bool sampled = false, batched = false, timed_out = false;
+#if MEGAMOEGRAD_EXPERT_PULL && MEGAMOEGRAD_URMA
+        bool dx_drained = false;
+#endif
         uint64_t start = asc_get_system_cycle();
+#if MEGAMOEGRAD_EXPERT_PULL && MEGAMOEGRAD_URMA
+        while (done != all(2 * count) || !dx_drained) {
+#else
         while (done != all(2 * count)) {
+#endif
             if constexpr (Timer::kEnabled && kHomeAck) passes += !pending_dw;
             bool progress = false;
             // After two preferred packs allow one pass in original slot order.
@@ -1132,6 +1180,37 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
 #if MEGAMOEGRAD_URMA
             // Never wait for C4/C6 to fill a pair or carry debt into ack.
             if (!progress || !pending_dw) pipe.finish_pending(timer);
+#if MEGAMOEGRAD_EXPERT_PULL
+            // A full 4K destination is one 16x256-token completion window.
+            // Out-of-order expert rows cannot certify a smaller dense prefix.
+            // Count all AIV1s, even owners without remote rows. Row jobs pop
+            // after quiet/MTE completion; dW may still have work in flight.
+            if (!dx_drained && opened == all(count) && (!pending || done == all(2*count))) {
+                bool ready = true;
+                for (uint32_t i = 0; i < 2*count && ready; ++i)
+                    ready = (done & (1u << i)) || (queue[i].initialized && queue[i].can_open_home());
+                if (ready) {
+                    timer.begin();
+                    flush();
+                    const auto base = a.local_base();
+                    auto shared = w.arena.slot.get_ptr(a.scratch, 2*local);
+                    const bool publish = last(&shared->owner, a.config.num_aic);
+                    timer.end(timing::kDxPrefix, timing::kGlobal, a.config.num_tokens, publish);
+                    if (publish) {
+                        timer.begin();
+                        const auto rank = a.config.rank_idx;
+                        const auto epoch = w.generations.load(base, rank);
+                        const auto peers = w.return_masks.load(base) & ~(1u << rank);
+                        asc_sync_data_barrier(DSB_DDR);
+                        for (uint32_t p = 0; p < 8; ++p)
+                            if (peers & (1u << p)) w.generations.store(a.peers[p], epoch, 16 + rank);
+                        asc_sync_data_barrier(DSB_DDR);
+                        timer.end(timing::kPublishDx, timing::kGlobal, peers, uint32_t(epoch));
+                    }
+                    dx_drained = true;
+                }
+            }
+#endif
 #endif
             if (kHomeAck && !pending_dw && !batched) {
                 if (!pending && opened == all(count)) {

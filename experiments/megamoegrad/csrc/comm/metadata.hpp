@@ -206,6 +206,9 @@ __aicore__ inline void bind_plan(const KernelArgs& a, const Workspace& w)
             w.arena.target.store(a.scratch, peer * local + j, count++);
         }
     }
+#if MEGAMOEGRAD_EXPERT_PULL
+    eligible = false;
+#endif
     w.owner_vote.store(base, uint32_t(eligible));
     w.num_contributors.store(base, count);
 }
@@ -429,7 +432,16 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
 #if MEGAMOEGRAD_ADMIT
     if constexpr (Timer::kEnabled) timer.begin();
 #endif
+#if MEGAMOEGRAD_EXPERT_PULL
+    timer.begin();
+    workspace.owner_pack = false;
+    for (uint32_t j = 0; j < config.num_local_experts; ++j)
+        if (workspace.replica_request.load(base, j)) workspace.pull_mask |= 1u << j;
+    workspace.vectors = config.num_aic - __builtin_popcount(workspace.pull_mask);
+    timer.end(timing::kPullPlan, timing::kGlobal, workspace.pull_mask, workspace.vectors);
+#else
     workspace.owner_pack = workspace.owner_vote.load(base, 1) != 0;
+#endif
 #if MEGAMOEGRAD_ADMIT
     // Observe the actual workspace each AIC/AIV takes into pipeline::run.
     // Pair starts at a 512-byte boundary; bits 0 and 1 encode mode and bank.

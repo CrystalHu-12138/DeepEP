@@ -24,6 +24,9 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
             for (uint32_t i = 0; i <= 2 * count; ++i) {
                 if (done & (1u << i)) continue;
                 Expert e(a, w, i ? first + (i <= count ? local + i - 1 : i - count - 1) : 2 * local);
+#if MEGAMOEGRAD_EXPERT_PULL
+                if constexpr (__is_same(Queue, VectorQueue)) e.workers = w.vectors;
+#endif
                 auto s = e.state;
                 if (!e.blocks) {
                     done |= 1u << i;
@@ -42,6 +45,7 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
             }
             // AIV0 keeps all original jobs. Help only when no regular vector
             // task can issue, and never wait for a particular block.
+#if !MEGAMOEGRAD_EXPERT_PULL
             if constexpr (__is_same(Queue, VectorQueue)) {
                 for (uint32_t i = 1; !progress && i <= 2 * count; ++i) {
                     auto& inputs = queues[i].inputs;
@@ -60,6 +64,7 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
                     progress = helped;
                 }
             }
+#endif
             if (progress)
                 start = asc_get_system_cycle();
             else if (expired(a, w, start))
@@ -80,10 +85,20 @@ __aicore__ inline void run(const KernelArgs& a, const Workspace& w, Timer& timer
         compute<CubeQueue>(a, w, timer);
     }
     if ASC_IS_AIV {
+#if MEGAMOEGRAD_EXPERT_PULL
+        if (asc_get_sub_block_id()) {
+            communicate(a, w, timer);
+        } else if (block_idx >= w.vectors) {
+            pull_expert(a, w, timer);
+        } else {
+            compute<VectorQueue>(a, w, timer);
+        }
+#else
         if (asc_get_sub_block_id())
             compute<VectorQueue>(a, w, timer);
         else
             communicate(a, w, timer);
+#endif
     }
 }
 
@@ -164,7 +179,9 @@ __aicore__ inline void publish_returns(const KernelArgs& a, const Workspace& w, 
     const auto base = a.local_base();
     const auto rank = a.config.rank_idx;
     const auto epoch = w.generations.load(base, rank);
+#if !MEGAMOEGRAD_EXPERT_PULL
     const uint32_t dx = w.return_masks.load(base) & ~(1u << rank);
+#endif
     const uint32_t dw = w.return_masks.load(base, 2);
     // SyncReturns now drains local groups only. Every QP owner has already
     // quieted; neither store below certifies an unconfirmed WQE.
@@ -173,11 +190,13 @@ __aicore__ inline void publish_returns(const KernelArgs& a, const Workspace& w, 
         if (dw & (1u << p)) w.generations.store(a.peers[p], epoch, kDwBase + rank);
     asc_sync_data_barrier(DSB_DDR);
     timer.end(timing::kPublishDw, timing::kGlobal, dw, uint32_t(epoch));
+#if !MEGAMOEGRAD_EXPERT_PULL
     timer.begin();
     for (uint32_t p = 0; p < 8; ++p)
         if (dx & (1u << p)) w.generations.store(a.peers[p], epoch, kDxBase + rank);
     asc_sync_data_barrier(DSB_DDR);
     timer.end(timing::kPublishDx, timing::kGlobal, dx, uint32_t(epoch));
+#endif
 }
 
 template <typename Timer>
@@ -210,8 +229,23 @@ __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace&
 {
     const auto& config = workspace.config;
     const auto base = args.local_base();
-    // Both AIV lanes own disjoint stripes,
-    // preserving one writer per FP32 stripe through every partial sum.
+#if MEGAMOEGRAD_EXPERT_PULL
+    const uint32_t core_idx = block_idx, workers = config.num_aic;
+    if (asc_get_sub_block_id()) {
+#if MEGAMOEGRAD_URMA
+        if (!await_returns(args, workspace, timer, kDxBase, workspace.return_masks.load(base, 1), timing::kGlobal))
+            return;
+#endif
+        timer.begin();
+        asc_vf_call<simd::vf_gather_prob_grad>(cce::dim3(simd::kNumThreads), workspace.dp.get_ptr(base),
+                                               get_ptr<float>(args.dp), uint64_t(config.num_tokens) * config.num_topk,
+                                               core_idx, workers);
+        pipeline::flush();
+        timer.end(timing::kGatherDp);
+        pipeline::reduce(args, workspace, timer, core_idx, workers);
+        return;
+    }
+#else
     const uint32_t core_idx = block_idx * 2 + asc_get_sub_block_id();
     const uint32_t workers = 2 * config.num_aic;
 #if !MEGAMOEGRAD_URMA
@@ -222,6 +256,7 @@ __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace&
     pipeline::flush();
     timer.end(timing::kGatherDp);
     pipeline::reduce(args, workspace, timer, core_idx, workers);
+#endif
 #endif
     pipeline::accumulate(args, workspace, timer, core_idx, workers);
     const uint32_t count = workspace.num_contributors.load(base);
@@ -242,7 +277,7 @@ __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace&
         simd::add_weight(get_ptr<float>(args.dw2) + home * n, grad + 2 * n, n, core_idx, workers);
         timer.issue(timing::kReduceDw2, home, idx);
     }
-#if MEGAMOEGRAD_URMA
+#if MEGAMOEGRAD_URMA && !MEGAMOEGRAD_EXPERT_PULL
     if (!await_returns(args, workspace, timer, kDxBase, workspace.return_masks.load(base, 1), timing::kGlobal))
         return;
     timer.begin();

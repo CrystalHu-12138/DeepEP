@@ -598,7 +598,11 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
     uint64_t d = pair + mx_bytes(e.h);
     static_assert(B == 256);
     const bool full = n == B && !(e.h % 128);
+#if MEGAMOEGRAD_EXPERT_PULL
+    constexpr bool assist = false;
+#else
     const bool assist = !e.shared && asc_get_sub_block_id();
+#endif
     const uint32_t block = assist ? b | timing::kPackAssist : b;
     timer.begin();
     if (full)
@@ -750,9 +754,11 @@ struct VectorQueue {
             grad.init((e.blocks * e.j + e.workers - 1 - grad_owner) / e.workers);
             if (e.shared) inputs.split(e.blocks * kPackShards, e.workers);
             if (!e.shared) {
+#if !MEGAMOEGRAD_EXPERT_PULL
                 if (help_pack(a, e)) inputs.split(e.rows / B * kPackShards, e.workers);
 #if !MEGAMOEGRAD_URMA
                 if (help_dx(a, e)) dx_help.init(e.rows / B);
+#endif
 #endif
                 dp.split(e.blocks, e.workers);
                 dx.split(e.blocks * kDxShards, e.workers);

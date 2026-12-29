@@ -308,6 +308,10 @@ struct Arena {
 namespace deep_ep::mega_moe_grad {
 struct Workspace : layout::Workspace {
     pipeline::Arena arena;
+#if MEGAMOEGRAD_EXPERT_PULL
+    uint32_t pull_mask = 0;
+    uint32_t vectors = 0;
+#endif
     bool owner_pack = false;
     __aicore__ explicit Workspace(const KernelArgs& a) : layout::Workspace(a.config), arena(a, a.config) {}
 };
@@ -322,6 +326,9 @@ __aicore__ inline uint64_t addr(__gm__ T* p)
 }
 
 struct Expert {
+#if MEGAMOEGRAD_EXPERT_PULL
+    uint32_t vectors;
+#endif
     uint32_t slot, local, first, rows, blocks, workers, h, width, j, q;
     bool shared, replica, recompute;
     uint64_t panels, stride, w2, w1, wt, flags, flag_stride;
@@ -340,6 +347,9 @@ struct Expert {
           replica(s >= local && s < 2 * local)
     {
         const auto& r = w.arena;
+#if MEGAMOEGRAD_EXPERT_PULL
+        vectors = w.vectors;
+#endif
         const auto base = a.scratch;
         width = shared ? a.config.shared_intermediate_hidden : a.config.intermediate_hidden;
         j = width / B;

@@ -215,7 +215,12 @@ struct CubeQueue {
         }
         for (uint32_t op = 0; op < 3; ++op) {
             auto& range = op == 0 ? c3 : op == 1 ? gate : c5;
-            if (!range.bits || load(op == 0 ? &s->packed2 : op == 1 ? &s->transposed : &s->packed1) != e.workers)
+#if MEGAMOEGRAD_EXPERT_PULL
+            const auto packers = e.vectors;
+#else
+            const auto packers = e.workers;
+#endif
+            if (!range.bits || load(op == 0 ? &s->packed2 : op == 1 ? &s->transposed : &s->packed1) != packers)
                 continue;
             uint32_t cols = op == 0 ? j : op == 1 ? 2 * j : q;
             for (uint32_t mask = range.bits; mask; mask &= mask - 1) {

@@ -79,6 +79,10 @@ enum Stage : uint32_t {
     kAcceptW2 = 0x10024,
     kAcceptW1 = 0x10025,
     kUrmaW2 = 0x10170,
+    kPullW2 = 0x10180,
+    kPullW1 = 0x10181,
+    kPullPlan = 0x10182,
+    kDxPrefix = 0x10183,
     kUrmaW1 = 0x10171,
     kUrmaDx = 0x10172,
     kUrmaDw1 = 0x10173,
@@ -97,7 +101,11 @@ enum Stage : uint32_t {
     kAckEarlySkip = 0x1016b,
 };
 
+#if MEGAMOEGRAD_EXPERT_PULL
+constexpr uint64_t kProtocol = 0x4d470003;
+#else
 constexpr uint64_t kProtocol = 0x4d470002;
+#endif
 constexpr uint32_t kIssue = 1u << 31;
 // Input and U/Z packs store the block index in x. MakePair stores its worker. Bit 31 flags SIMD.
 constexpr uint32_t kPanelSimd = 1u << 31;
