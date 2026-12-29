@@ -1,0 +1,3167 @@
+{
+  "winner": {
+    "p": {
+      "order": "long",
+      "vector": "up",
+      "cube": "grad",
+      "comm": "input",
+      "scan": "slot"
+    },
+    "us": 5539.074,
+    "slowest": 7,
+    "second": 6,
+    "mean": 5539.074,
+    "computeEnd": 4772.111,
+    "dx": 4772.111,
+    "dw": 2551.831,
+    "bound": 5158.959,
+    "ranks": [
+      {
+        "rank": 0,
+        "workers": 31,
+        "duration": 4157.599,
+        "dx": 4102.212,
+        "dw": 1402.876,
+        "bound": [
+          3010.497,
+          3265.267,
+          4081.699
+        ],
+        "ranking": [
+          16,
+          8,
+          5,
+          6,
+          7,
+          4,
+          3
+        ],
+        "chain": {
+          "C6": 227.841,
+          "C4": 131.504,
+          "C5": 100.408,
+          "Z": 289.555,
+          "cast": 0.062,
+          "U": 78.674,
+          "C3": 43.056,
+          "input": 930.465,
+          "dispatch": 972.892,
+          "dx": 1187.424,
+          "dw": 195.719
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4157.599,
+          4089.843,
+          4102.212
+        ],
+        "combineEnd": 5039.087,
+        "reduceEnd": 4824.179,
+        "finish": 5539.074
+      },
+      {
+        "rank": 1,
+        "workers": 32,
+        "duration": 3982.67,
+        "dx": 3917.273,
+        "dw": 0,
+        "bound": [
+          3020.772,
+          3059.475,
+          3894.852
+        ],
+        "ranking": [
+          16,
+          4,
+          5,
+          6,
+          7,
+          3,
+          2
+        ],
+        "chain": {
+          "C6": 97.646,
+          "C5": 14.344,
+          "Z": 202.689,
+          "C3": 28.704,
+          "input": 1139.018,
+          "dx": 1459.542,
+          "cast": 0.031,
+          "U": 17.483,
+          "dispatch": 1023.214
+        },
+        "pullEnd": 0,
+        "end": [
+          3982.67,
+          3904.904,
+          3917.273
+        ],
+        "combineEnd": 5039.087,
+        "reduceEnd": 4649.25,
+        "finish": 5539.074
+      },
+      {
+        "rank": 2,
+        "workers": 31,
+        "duration": 4146.422,
+        "dx": 4108.066,
+        "dw": 1276.858,
+        "bound": [
+          3059.735,
+          3260.325,
+          4060.943
+        ],
+        "ranking": [
+          16,
+          8,
+          3,
+          4,
+          5,
+          6,
+          2,
+          7,
+          1
+        ],
+        "chain": {
+          "C6": 91.137,
+          "C5": 14.344,
+          "Z": 202.689,
+          "C3": 14.352,
+          "input": 1090.89,
+          "dx": 1459.542,
+          "cast": 0.031,
+          "U": 34.966,
+          "dispatch": 1014.827,
+          "dw": 223.645
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4146.422,
+          4095.697,
+          4108.066
+        ],
+        "combineEnd": 5039.087,
+        "reduceEnd": 4546.37,
+        "finish": 5539.074
+      },
+      {
+        "rank": 3,
+        "workers": 31,
+        "duration": 4248.161,
+        "dx": 4185.874,
+        "dw": 1302.884,
+        "bound": [
+          3051.573,
+          3500.351,
+          4155.296
+        ],
+        "ranking": [
+          16,
+          8,
+          0,
+          1,
+          2,
+          3,
+          5,
+          4,
+          6,
+          7
+        ],
+        "chain": {
+          "C6": 195.292,
+          "C5": 28.688,
+          "Z": 347.466,
+          "U": 61.191,
+          "cast": 0.031,
+          "C3": 28.704,
+          "input": 1058.805,
+          "dx": 1348.221,
+          "dispatch": 956.118,
+          "dw": 223.645
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4248.161,
+          4170.395,
+          4185.874
+        ],
+        "combineEnd": 5039.087,
+        "reduceEnd": 4248.161,
+        "finish": 5539.074
+      },
+      {
+        "rank": 4,
+        "workers": 30,
+        "duration": 4510.286,
+        "dx": 4468.925,
+        "dw": 1747.224,
+        "bound": [
+          3147.703,
+          3717.611,
+          4412.669
+        ],
+        "ranking": [
+          16,
+          8,
+          9,
+          0,
+          1,
+          2,
+          3,
+          4,
+          6,
+          5,
+          7
+        ],
+        "chain": {
+          "C6": 162.243,
+          "C5": 43.032,
+          "Z": 289.555,
+          "C3": 43.056,
+          "U": 26.225,
+          "input": 240.638,
+          "dispatch": 226.449,
+          "dx": 593.712,
+          "cast": 0.031,
+          "w1": 67.314,
+          "pull1": 1878.688,
+          "pull2": 939.344
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4510.286,
+          4456.556,
+          4468.925
+        ],
+        "combineEnd": 5039.087,
+        "reduceEnd": 4510.286,
+        "finish": 5539.074
+      },
+      {
+        "rank": 5,
+        "workers": 30,
+        "duration": 4433.549,
+        "dx": 4433.549,
+        "dw": 1958.755,
+        "bound": [
+          3049.468,
+          3559.74,
+          4398.528
+        ],
+        "ranking": [
+          16,
+          8,
+          9,
+          0,
+          2,
+          1,
+          3,
+          4,
+          5,
+          7,
+          6
+        ],
+        "chain": {
+          "dx": 1385.328,
+          "cast": 12.4,
+          "C5": 43.032,
+          "C6": 97.646,
+          "C4": 35.425,
+          "U": 43.707,
+          "Z": 115.822,
+          "dispatch": 1073.536,
+          "input": 1235.273,
+          "dw": 391.379
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4431.344,
+          4421.18,
+          4433.549
+        ],
+        "combineEnd": 5039.087,
+        "reduceEnd": 4433.549,
+        "finish": 5539.074
+      },
+      {
+        "rank": 6,
+        "workers": 29,
+        "duration": 4730.431,
+        "dx": 4715.109,
+        "dw": 2226.562,
+        "bound": [
+          2973.507,
+          3824.758,
+          4578.76
+        ],
+        "ranking": [
+          16,
+          8,
+          9,
+          10,
+          0,
+          1,
+          2,
+          4,
+          3,
+          6,
+          5,
+          7
+        ],
+        "chain": {
+          "C6": 52.078,
+          "C5": 28.688,
+          "Z": 144.778,
+          "C3": 28.704,
+          "input": 288.765,
+          "dispatch": 184.514,
+          "dx": 1076.103,
+          "cast": 0.031,
+          "w1": 108.738,
+          "pull1": 1878.688,
+          "pull2": 939.344
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4730.431,
+          4702.74,
+          4715.109
+        ],
+        "combineEnd": 5039.087,
+        "reduceEnd": 4730.431,
+        "finish": 5539.074
+      },
+      {
+        "rank": 7,
+        "workers": 29,
+        "duration": 4772.111,
+        "dx": 4772.111,
+        "dw": 2551.831,
+        "bound": [
+          3145.815,
+          3712.608,
+          4658.972
+        ],
+        "ranking": [
+          16,
+          8,
+          9,
+          10,
+          0,
+          1,
+          2,
+          5,
+          3,
+          4,
+          6,
+          7
+        ],
+        "chain": {
+          "dx": 1410.066,
+          "input": 412.693,
+          "dispatch": 176.127,
+          "cast": 0.124,
+          "w1": 253.722,
+          "Z": 1798.04,
+          "U": 550.008,
+          "dp": 8.35,
+          "w2": 162.981
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4754.024,
+          4727.836,
+          4772.111
+        ],
+        "combineEnd": 5039.087,
+        "reduceEnd": 4772.111,
+        "finish": 5539.074
+      }
+    ]
+  },
+  "ref": {
+    "p": {
+      "order": "slot",
+      "vector": "grad",
+      "cube": "wgrad",
+      "comm": "input",
+      "scan": "slot"
+    },
+    "us": 5552.079,
+    "slowest": 7,
+    "second": 6,
+    "mean": 5552.079,
+    "computeEnd": 4785.116,
+    "dx": 4785.116,
+    "dw": 2523.111,
+    "bound": 5158.959,
+    "ranks": [
+      {
+        "rank": 0,
+        "workers": 31,
+        "duration": 4148.59,
+        "dx": 4081.699,
+        "dw": 1398.684,
+        "bound": [
+          3010.497,
+          3265.267,
+          4081.699
+        ],
+        "ranking": [
+          16,
+          8,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "chain": {
+          "C6": 188.783,
+          "C4": 108.96,
+          "U": 87.415,
+          "cast": 0.093,
+          "Z": 347.466,
+          "C3": 14.352,
+          "C5": 14.344,
+          "dispatch": 939.344,
+          "input": 962.55,
+          "dx": 1261.638,
+          "dw": 223.645
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4148.59,
+          3970.955,
+          4081.699
+        ],
+        "combineEnd": 5052.092,
+        "reduceEnd": 4815.17,
+        "finish": 5552.079
+      },
+      {
+        "rank": 1,
+        "workers": 32,
+        "duration": 4022.812,
+        "dx": 3894.852,
+        "dw": 0,
+        "bound": [
+          3020.772,
+          3059.475,
+          3894.852
+        ],
+        "ranking": [
+          16,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "chain": {
+          "C6": 149.724,
+          "C4": 86.417,
+          "C5": 14.344,
+          "Z": 318.511,
+          "U": 61.191,
+          "cast": 0.062,
+          "C3": 28.704,
+          "input": 946.508,
+          "dx": 1360.59,
+          "dispatch": 1056.762
+        },
+        "pullEnd": 0,
+        "end": [
+          4022.812,
+          3813.733,
+          3894.852
+        ],
+        "combineEnd": 5052.092,
+        "reduceEnd": 4689.392,
+        "finish": 5552.079
+      },
+      {
+        "rank": 2,
+        "workers": 31,
+        "duration": 4180.914,
+        "dx": 4068.056,
+        "dw": 1291.555,
+        "bound": [
+          3059.735,
+          3260.325,
+          4060.943
+        ],
+        "ranking": [
+          16,
+          8,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "chain": {
+          "C6": 729.593,
+          "C4": 411.687,
+          "Z": 2087.595,
+          "C3": 86.112,
+          "input": 217.857,
+          "dx": 49.476,
+          "cast": 0.372,
+          "U": 331.47,
+          "C5": 71.72,
+          "dp": 3.516,
+          "w2": 90.545,
+          "w1": 100.971
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4180.914,
+          4063.168,
+          4068.056
+        ],
+        "combineEnd": 5052.092,
+        "reduceEnd": 4580.862,
+        "finish": 5552.079
+      },
+      {
+        "rank": 3,
+        "workers": 31,
+        "duration": 4284.628,
+        "dx": 4224.817,
+        "dw": 1309.045,
+        "bound": [
+          3051.573,
+          3500.351,
+          4155.296
+        ],
+        "ranking": [
+          16,
+          8,
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "chain": {
+          "C6": 97.646,
+          "C4": 48.307,
+          "C5": 14.344,
+          "Z": 202.689,
+          "cast": 0.031,
+          "U": 17.483,
+          "dispatch": 1081.923,
+          "dx": 1459.542,
+          "input": 1139.018,
+          "dw": 223.645
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4284.628,
+          4212.448,
+          4224.817
+        ],
+        "combineEnd": 5052.092,
+        "reduceEnd": 4284.628,
+        "finish": 5552.079
+      },
+      {
+        "rank": 4,
+        "workers": 30,
+        "duration": 4544.694,
+        "dx": 4491.315,
+        "dw": 1747.224,
+        "bound": [
+          3147.703,
+          3717.611,
+          4412.669
+        ],
+        "ranking": [
+          16,
+          8,
+          9,
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "chain": {
+          "C6": 78.117,
+          "C5": 14.344,
+          "Z": 86.867,
+          "C3": 14.352,
+          "C4": 38.646,
+          "input": 1267.358,
+          "dispatch": 1132.245,
+          "dx": 1521.387,
+          "dw": 391.379
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4544.694,
+          4478.946,
+          4491.315
+        ],
+        "combineEnd": 5052.092,
+        "reduceEnd": 4544.694,
+        "finish": 5552.079
+      },
+      {
+        "rank": 5,
+        "workers": 30,
+        "duration": 4398.528,
+        "dx": 4398.528,
+        "dw": 1958.755,
+        "bound": [
+          3049.468,
+          3559.74,
+          4398.528
+        ],
+        "ranking": [
+          16,
+          8,
+          9,
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "chain": {
+          "dx": 1632.708,
+          "dispatch": 1107.084,
+          "input": 1267.358,
+          "dw": 391.379
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4381.554,
+          4333.333,
+          4398.528
+        ],
+        "combineEnd": 5052.092,
+        "reduceEnd": 4398.528,
+        "finish": 5552.079
+      },
+      {
+        "rank": 6,
+        "workers": 29,
+        "duration": 4739.393,
+        "dx": 4724.071,
+        "dw": 2226.562,
+        "bound": [
+          2973.507,
+          3824.758,
+          4578.76
+        ],
+        "ranking": [
+          16,
+          8,
+          9,
+          10,
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "chain": {
+          "C6": 52.078,
+          "C5": 28.688,
+          "Z": 1855.951,
+          "C3": 43.056,
+          "input": 458.494,
+          "dispatch": 184.514,
+          "dx": 1088.472,
+          "cast": 12.524,
+          "w1": 326.214,
+          "U": 523.784,
+          "dp": 2.637,
+          "w2": 162.981
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4739.393,
+          4711.702,
+          4724.071
+        ],
+        "combineEnd": 5052.092,
+        "reduceEnd": 4739.393,
+        "finish": 5552.079
+      },
+      {
+        "rank": 7,
+        "workers": 29,
+        "duration": 4785.116,
+        "dx": 4785.116,
+        "dw": 2523.111,
+        "bound": [
+          3145.815,
+          3712.608,
+          4658.972
+        ],
+        "ranking": [
+          16,
+          8,
+          9,
+          10,
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "chain": {
+          "dx": 1422.435,
+          "input": 412.693,
+          "dispatch": 176.127,
+          "cast": 0.062,
+          "w1": 253.722,
+          "Z": 1682.218,
+          "C3": 14.352,
+          "C4": 57.969,
+          "C6": 63.095,
+          "C5": 57.376,
+          "U": 497.559,
+          "dp": 2.637,
+          "w2": 144.872
+        },
+        "pullEnd": 2818.032,
+        "end": [
+          4722.912,
+          4700.228,
+          4785.116
+        ],
+        "combineEnd": 5052.092,
+        "reduceEnd": 4785.116,
+        "finish": 5552.079
+      }
+    ]
+  },
+  "changes": {
+    "castOnly": {
+      "fixed": {
+        "p": {
+          "order": "long",
+          "vector": "up",
+          "cube": "grad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5539.074,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5539.074,
+        "computeEnd": 4772.111,
+        "dx": 4772.111,
+        "dw": 2551.831,
+        "bound": 5158.959
+      },
+      "ref": {
+        "p": {
+          "order": "slot",
+          "vector": "grad",
+          "cube": "wgrad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5552.079,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5552.079,
+        "computeEnd": 4785.116,
+        "dx": 4785.116,
+        "dw": 2523.111,
+        "bound": 5158.959
+      }
+    },
+    "interleave": {
+      "fixed": {
+        "p": {
+          "order": "long",
+          "vector": "up",
+          "cube": "grad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5560.44,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5560.44,
+        "computeEnd": 4793.477,
+        "dx": 4793.477,
+        "dw": 2753.539,
+        "bound": 5158.959
+      },
+      "ref": {
+        "p": {
+          "order": "slot",
+          "vector": "grad",
+          "cube": "wgrad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5595.82,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5595.82,
+        "computeEnd": 4828.857,
+        "dx": 4828.857,
+        "dw": 2850.716,
+        "bound": 5158.959
+      }
+    },
+    "static": {
+      "fixed": {
+        "p": {
+          "order": "long",
+          "vector": "up",
+          "cube": "grad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 7275.627,
+        "slowest": 0,
+        "second": 2,
+        "mean": 7045.742,
+        "computeEnd": 6265.429,
+        "dx": 6233.91,
+        "dw": 5151.872,
+        "bound": 6667.237
+      },
+      "ref": {
+        "p": {
+          "order": "slot",
+          "vector": "grad",
+          "cube": "wgrad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 7306.388,
+        "slowest": 0,
+        "second": 4,
+        "mean": 7110.812,
+        "computeEnd": 6325.883,
+        "dx": 6314.247,
+        "dw": 5248.644,
+        "bound": 6667.237
+      }
+    },
+    "fastPull": {
+      "fixed": {
+        "p": {
+          "order": "long",
+          "vector": "up",
+          "cube": "grad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5506.342,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5503.676,
+        "computeEnd": 4739.379,
+        "dx": 4736.332,
+        "dw": 3038.929,
+        "bound": 5158.959
+      },
+      "ref": {
+        "p": {
+          "order": "slot",
+          "vector": "grad",
+          "cube": "wgrad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5493.973,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5491.307,
+        "computeEnd": 4727.01,
+        "dx": 4723.963,
+        "dw": 3038.929,
+        "bound": 5158.959
+      },
+      "minimum": 5493.973
+    },
+    "slowPull": {
+      "fixed": {
+        "p": {
+          "order": "long",
+          "vector": "up",
+          "cube": "grad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 8266.81,
+        "slowest": 6,
+        "second": 7,
+        "mean": 8253.404,
+        "computeEnd": 7499.847,
+        "dx": 7484.525,
+        "dw": 3636.718,
+        "bound": 6136.051
+      },
+      "ref": {
+        "p": {
+          "order": "slot",
+          "vector": "grad",
+          "cube": "wgrad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 8266.81,
+        "slowest": 6,
+        "second": 7,
+        "mean": 8253.404,
+        "computeEnd": 7499.847,
+        "dx": 7484.525,
+        "dw": 3414.353,
+        "bound": 6136.051
+      },
+      "minimum": 8166.321
+    },
+    "tail1": {
+      "fixed": {
+        "p": {
+          "order": "long",
+          "vector": "up",
+          "cube": "grad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5463.494,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5450.611,
+        "computeEnd": 4696.531,
+        "dx": 4681.808,
+        "dw": 2441.435,
+        "bound": 5094.789
+      },
+      "ref": {
+        "p": {
+          "order": "slot",
+          "vector": "grad",
+          "cube": "wgrad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5489.138,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5489.138,
+        "computeEnd": 4722.175,
+        "dx": 4722.175,
+        "dw": 2515.455,
+        "bound": 5094.789
+      },
+      "minimum": 5426.588
+    },
+    "tail3": {
+      "fixed": {
+        "p": {
+          "order": "long",
+          "vector": "up",
+          "cube": "grad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5863.566,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5863.566,
+        "computeEnd": 5096.603,
+        "dx": 5096.603,
+        "dw": 2606.459,
+        "bound": 5447.724
+      },
+      "ref": {
+        "p": {
+          "order": "slot",
+          "vector": "grad",
+          "cube": "wgrad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5884.305,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5882.29,
+        "computeEnd": 5117.342,
+        "dx": 5115.039,
+        "dw": 2599.729,
+        "bound": 5447.724
+      },
+      "minimum": 5817.879
+    },
+    "fastDx": {
+      "fixed": {
+        "p": {
+          "order": "long",
+          "vector": "up",
+          "cube": "grad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5177.103,
+        "slowest": 6,
+        "second": 7,
+        "mean": 5153.439,
+        "computeEnd": 4410.14,
+        "dx": 4383.095,
+        "dw": 2546.261,
+        "bound": 4665.436
+      },
+      "ref": {
+        "p": {
+          "order": "slot",
+          "vector": "grad",
+          "cube": "wgrad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5208.511,
+        "slowest": 6,
+        "second": 7,
+        "mean": 5181.342,
+        "computeEnd": 4441.548,
+        "dx": 4410.498,
+        "dw": 2523.111,
+        "bound": 4665.436
+      },
+      "minimum": 5158.715
+    },
+    "slowDx": {
+      "fixed": {
+        "p": {
+          "order": "long",
+          "vector": "up",
+          "cube": "grad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5973.105,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5973.105,
+        "computeEnd": 5206.142,
+        "dx": 5206.142,
+        "dw": 2539.265,
+        "bound": 5652.482
+      },
+      "ref": {
+        "p": {
+          "order": "slot",
+          "vector": "grad",
+          "cube": "wgrad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5978.809,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5978.809,
+        "computeEnd": 5211.846,
+        "dx": 5211.846,
+        "dw": 2523.111,
+        "bound": 5652.482
+      },
+      "minimum": 5969.502
+    },
+    "slowPack": {
+      "fixed": {
+        "p": {
+          "order": "long",
+          "vector": "up",
+          "cube": "grad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5655.426,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5655.426,
+        "computeEnd": 4888.463,
+        "dx": 4888.463,
+        "dw": 2761.926,
+        "bound": 5158.959
+      },
+      "ref": {
+        "p": {
+          "order": "slot",
+          "vector": "grad",
+          "cube": "wgrad",
+          "comm": "input",
+          "scan": "slot"
+        },
+        "us": 5613.236,
+        "slowest": 7,
+        "second": 6,
+        "mean": 5613.236,
+        "computeEnd": 4846.273,
+        "dx": 4846.273,
+        "dw": 2528.673,
+        "bound": 5158.959
+      },
+      "minimum": 5613.236
+    }
+  },
+  "robust": {
+    "p": {
+      "order": "long",
+      "vector": "up",
+      "cube": "grad",
+      "comm": "input",
+      "scan": "slot"
+    },
+    "us": 5539.074,
+    "slowest": 7,
+    "second": 6,
+    "mean": 5539.074,
+    "computeEnd": 4772.111,
+    "dx": 4772.111,
+    "dw": 2551.831,
+    "bound": 5158.959
+  },
+  "results": [
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5539.074,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5539.074,
+      "computeEnd": 4772.111,
+      "dx": 4772.111,
+      "dw": 2551.831,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5539.074,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5539.074,
+      "computeEnd": 4772.111,
+      "dx": 4772.111,
+      "dw": 2551.831,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5539.074,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5539.074,
+      "computeEnd": 4772.111,
+      "dx": 4772.111,
+      "dw": 2551.831,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5542.772,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5542.772,
+      "computeEnd": 4775.809,
+      "dx": 4775.809,
+      "dw": 2502.972,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5542.828,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5542.828,
+      "computeEnd": 4775.865,
+      "dx": 4775.865,
+      "dw": 2515.764,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5542.828,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5542.828,
+      "computeEnd": 4775.865,
+      "dx": 4775.865,
+      "dw": 2515.764,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5542.828,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5542.828,
+      "computeEnd": 4775.865,
+      "dx": 4775.865,
+      "dw": 2515.764,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5548.133,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5548.133,
+      "computeEnd": 4781.17,
+      "dx": 4781.17,
+      "dw": 2486.929,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5552.079,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5552.079,
+      "computeEnd": 4785.116,
+      "dx": 4785.116,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5555.197,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5555.197,
+      "computeEnd": 4788.234,
+      "dx": 4788.234,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5555.197,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5555.197,
+      "computeEnd": 4788.234,
+      "dx": 4788.234,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5555.197,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5555.197,
+      "computeEnd": 4788.234,
+      "dx": 4788.234,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5555.331,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5549.032,
+      "computeEnd": 4781.17,
+      "dx": 4781.17,
+      "dw": 2486.929,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5555.331,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5549.032,
+      "computeEnd": 4781.17,
+      "dx": 4781.17,
+      "dw": 2486.929,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5555.331,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5544.341,
+      "computeEnd": 4775.809,
+      "dx": 4775.809,
+      "dw": 2502.972,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5555.331,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5544.341,
+      "computeEnd": 4775.809,
+      "dx": 4775.809,
+      "dw": 2502.972,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5562.271,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5562.271,
+      "computeEnd": 4795.308,
+      "dx": 4795.308,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5563.731,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5563.731,
+      "computeEnd": 4796.768,
+      "dx": 4796.768,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5563.731,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5563.731,
+      "computeEnd": 4796.768,
+      "dx": 4796.768,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5563.731,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5563.731,
+      "computeEnd": 4796.768,
+      "dx": 4796.768,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5572.459,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5558.046,
+      "computeEnd": 4805.496,
+      "dx": 4789.024,
+      "dw": 3598.594,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5578.32,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5566.637,
+      "computeEnd": 4811.357,
+      "dx": 4798.005,
+      "dw": 3099.978,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5578.871,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5563.712,
+      "computeEnd": 4811.908,
+      "dx": 4794.583,
+      "dw": 3106.022,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5580.846,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5555.824,
+      "computeEnd": 4813.883,
+      "dx": 4785.286,
+      "dw": 3592.871,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5580.917,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5562.691,
+      "computeEnd": 4813.954,
+      "dx": 4793.124,
+      "dw": 4075.262,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5581.811,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5563.584,
+      "computeEnd": 4814.848,
+      "dx": 4794.018,
+      "dw": 4290.963,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5581.811,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5563.584,
+      "computeEnd": 4814.848,
+      "dx": 4794.018,
+      "dw": 3746.727,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5584.828,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5560.026,
+      "computeEnd": 4817.865,
+      "dx": 4789.52,
+      "dw": 4068.616,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5593.887,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5584.862,
+      "computeEnd": 4826.924,
+      "dx": 4816.61,
+      "dw": 4073.7,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5597.402,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5588.377,
+      "computeEnd": 4830.439,
+      "dx": 4820.125,
+      "dw": 4077.129,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5604.354,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5586.128,
+      "computeEnd": 4837.391,
+      "dx": 4816.561,
+      "dw": 3148.481,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5614.978,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5596.752,
+      "computeEnd": 4848.015,
+      "dx": 4827.185,
+      "dw": 3848.829,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5625.436,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5607.21,
+      "computeEnd": 4858.473,
+      "dx": 4837.643,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5626.639,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5570.317,
+      "computeEnd": 4795.308,
+      "dx": 4795.308,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5626.639,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5570.317,
+      "computeEnd": 4795.308,
+      "dx": 4795.308,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5637.805,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5619.579,
+      "computeEnd": 4870.842,
+      "dx": 4850.012,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5637.805,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5619.579,
+      "computeEnd": 4870.842,
+      "dx": 4850.012,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5639.008,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5562.945,
+      "computeEnd": 4785.116,
+      "dx": 4785.116,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5639.008,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5562.945,
+      "computeEnd": 4785.116,
+      "dx": 4785.116,
+      "dw": 2523.111,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5650.174,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5631.948,
+      "computeEnd": 4883.211,
+      "dx": 4862.381,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5662.543,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5644.317,
+      "computeEnd": 4895.58,
+      "dx": 4874.75,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5662.543,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5644.317,
+      "computeEnd": 4895.58,
+      "dx": 4874.75,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5666.756,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5645.559,
+      "computeEnd": 4893.422,
+      "dx": 4872.592,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5666.756,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5645.559,
+      "computeEnd": 4893.422,
+      "dx": 4872.592,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5684.184,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5665.957,
+      "computeEnd": 4917.221,
+      "dx": 4896.391,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "us": 5685.432,
+      "slowest": 7,
+      "second": 6,
+      "mean": 5667.205,
+      "computeEnd": 4918.469,
+      "dx": 4897.639,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "us": 5691.494,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5649.743,
+      "computeEnd": 4894.67,
+      "dx": 4873.84,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "us": 5691.494,
+      "slowest": 0,
+      "second": 7,
+      "mean": 5649.743,
+      "computeEnd": 4894.67,
+      "dx": 4873.84,
+      "dw": 2520.286,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5871.342,
+      "slowest": 0,
+      "second": 1,
+      "mean": 5546.283,
+      "computeEnd": 4704.775,
+      "dx": 4620.82,
+      "dw": 4704.775,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5871.342,
+      "slowest": 0,
+      "second": 1,
+      "mean": 5532.29,
+      "computeEnd": 4704.775,
+      "dx": 4592.835,
+      "dw": 4704.775,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5911.696,
+      "slowest": 0,
+      "second": 1,
+      "mean": 5562.61,
+      "computeEnd": 4745.129,
+      "dx": 4613.12,
+      "dw": 4745.129,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5916.78,
+      "slowest": 0,
+      "second": 1,
+      "mean": 5632.251,
+      "computeEnd": 4750.213,
+      "dx": 4747.318,
+      "dw": 4750.213,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5918.343,
+      "slowest": 0,
+      "second": 1,
+      "mean": 5565.933,
+      "computeEnd": 4751.776,
+      "dx": 4613.12,
+      "dw": 4751.776,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5920.21,
+      "slowest": 0,
+      "second": 1,
+      "mean": 5630.277,
+      "computeEnd": 4753.643,
+      "dx": 4739.941,
+      "dw": 4753.643,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5981.874,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5844.928,
+      "computeEnd": 5129.907,
+      "dx": 5046.483,
+      "dw": 2611.274,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5981.874,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5844.928,
+      "computeEnd": 5129.907,
+      "dx": 5046.483,
+      "dw": 2537.06,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5981.874,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5844.928,
+      "computeEnd": 5129.907,
+      "dx": 5046.483,
+      "dw": 2825.393,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5981.874,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5844.928,
+      "computeEnd": 5129.907,
+      "dx": 5046.483,
+      "dw": 2775.917,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5981.874,
+      "slowest": 0,
+      "second": 4,
+      "mean": 5862.771,
+      "computeEnd": 5078.793,
+      "dx": 5078.793,
+      "dw": 3007.246,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5981.874,
+      "slowest": 0,
+      "second": 4,
+      "mean": 5862.771,
+      "computeEnd": 5078.793,
+      "dx": 5078.793,
+      "dw": 3007.246,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 4,
+      "mean": 5863.039,
+      "computeEnd": 5078.793,
+      "dx": 5078.793,
+      "dw": 3007.246,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 4,
+      "mean": 5863.039,
+      "computeEnd": 5078.793,
+      "dx": 5078.793,
+      "dw": 3007.246,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5845.196,
+      "computeEnd": 5129.907,
+      "dx": 5046.483,
+      "dw": 2611.274,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5845.196,
+      "computeEnd": 5129.907,
+      "dx": 5046.483,
+      "dw": 2548.539,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5845.196,
+      "computeEnd": 5129.907,
+      "dx": 5046.483,
+      "dw": 2809.78,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5845.196,
+      "computeEnd": 5129.907,
+      "dx": 5046.483,
+      "dw": 2739.63,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5845.565,
+      "computeEnd": 5130.329,
+      "dx": 5046.905,
+      "dw": 2793.686,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5845.565,
+      "computeEnd": 5130.329,
+      "dx": 5046.905,
+      "dw": 2744.21,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5845.565,
+      "computeEnd": 5130.329,
+      "dx": 5046.905,
+      "dw": 2806.788,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 3,
+      "mean": 5845.565,
+      "computeEnd": 5130.329,
+      "dx": 5046.905,
+      "dw": 2738.126,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 4,
+      "mean": 5863.039,
+      "computeEnd": 5078.793,
+      "dx": 5078.793,
+      "dw": 2982.508,
+      "bound": 5158.959
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "us": 5984.017,
+      "slowest": 0,
+      "second": 4,
+      "mean": 5863.039,
+      "computeEnd": 5078.793,
+      "dx": 5078.793,
+      "dw": 2982.508,
+      "bound": 5158.959
+    }
+  ],
+  "regret": [
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.231,
+      "meanRegretPercent": 0.511
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.231,
+      "meanRegretPercent": 0.537
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.231,
+      "meanRegretPercent": 0.609
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.231,
+      "meanRegretPercent": 0.61
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.231,
+      "meanRegretPercent": 0.784
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.268,
+      "meanRegretPercent": 0.506
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.272,
+      "meanRegretPercent": 0.544
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.322,
+      "meanRegretPercent": 0.508
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.322,
+      "meanRegretPercent": 0.511
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.322,
+      "meanRegretPercent": 0.511
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.322,
+      "meanRegretPercent": 0.52
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.322,
+      "meanRegretPercent": 0.536
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.322,
+      "meanRegretPercent": 0.548
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.322,
+      "meanRegretPercent": 0.641
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.322,
+      "meanRegretPercent": 0.641
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.352,
+      "meanRegretPercent": 0.659
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.576,
+      "meanRegretPercent": 0.931
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.576,
+      "meanRegretPercent": 0.931
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.707,
+      "meanRegretPercent": 0.688
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 1.707,
+      "meanRegretPercent": 0.73
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 2.415,
+      "meanRegretPercent": 1.295
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 2.415,
+      "meanRegretPercent": 1.295
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 2.415,
+      "meanRegretPercent": 1.355
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 2.415,
+      "meanRegretPercent": 1.355
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.003,
+      "meanRegretPercent": 1.543
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.003,
+      "meanRegretPercent": 1.604
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.003,
+      "meanRegretPercent": 1.884
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.003,
+      "meanRegretPercent": 1.969
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.265,
+      "meanRegretPercent": 1.787
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.265,
+      "meanRegretPercent": 1.811
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.265,
+      "meanRegretPercent": 1.827
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.265,
+      "meanRegretPercent": 1.827
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.469,
+      "meanRegretPercent": 1.588
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.469,
+      "meanRegretPercent": 1.641
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.569,
+      "meanRegretPercent": 1.815
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 3.569,
+      "meanRegretPercent": 1.884
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 3.8,
+      "meanRegretPercent": 2.336
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 3.957,
+      "meanRegretPercent": 2.168
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 4.095,
+      "meanRegretPercent": 2.608
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 4.095,
+      "meanRegretPercent": 2.608
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 4.314,
+      "meanRegretPercent": 2.41
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 4.314,
+      "meanRegretPercent": 2.41
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 6.438,
+      "meanRegretPercent": 3.237
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 6.438,
+      "meanRegretPercent": 3.541
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 6.438,
+      "meanRegretPercent": 3.541
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 6.568,
+      "meanRegretPercent": 4.926
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 6.568,
+      "meanRegretPercent": 5.44
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 6.768,
+      "meanRegretPercent": 3.117
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 6.768,
+      "meanRegretPercent": 3.369
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "slot"
+      },
+      "maxRegretPercent": 6.768,
+      "meanRegretPercent": 3.369
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 8.562,
+      "meanRegretPercent": 5.395
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 8.562,
+      "meanRegretPercent": 6.106
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 8.603,
+      "meanRegretPercent": 5.512
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "grad",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 8.603,
+      "meanRegretPercent": 6.141
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 10.594,
+      "meanRegretPercent": 7.193
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 10.594,
+      "meanRegretPercent": 7.193
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 10.603,
+      "meanRegretPercent": 7.249
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 10.603,
+      "meanRegretPercent": 7.249
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 10.636,
+      "meanRegretPercent": 7.266
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "input",
+        "scan": "op"
+      },
+      "maxRegretPercent": 10.636,
+      "meanRegretPercent": 7.266
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 11.344,
+      "meanRegretPercent": 7.452
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 11.344,
+      "meanRegretPercent": 7.452
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 11.344,
+      "meanRegretPercent": 7.507
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 11.344,
+      "meanRegretPercent": 7.507
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 11.351,
+      "meanRegretPercent": 7.488
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "grad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 11.351,
+      "meanRegretPercent": 7.488
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 12.34,
+      "meanRegretPercent": 7.657
+    },
+    {
+      "p": {
+        "order": "long",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 12.34,
+      "meanRegretPercent": 7.657
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 12.34,
+      "meanRegretPercent": 7.673
+    },
+    {
+      "p": {
+        "order": "slot",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 12.34,
+      "meanRegretPercent": 7.673
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "return",
+        "scan": "op"
+      },
+      "maxRegretPercent": 12.347,
+      "meanRegretPercent": 7.628
+    },
+    {
+      "p": {
+        "order": "short",
+        "vector": "up",
+        "cube": "wgrad",
+        "comm": "dw",
+        "scan": "op"
+      },
+      "maxRegretPercent": 12.347,
+      "meanRegretPercent": 7.628
+    }
+  ]
+}
