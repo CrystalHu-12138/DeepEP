@@ -16,7 +16,7 @@ class Split(unittest.TestCase):
     def test_device_helpers(self):
         text=(ROOT/"csrc/mega_moe_grad.hpp").read_text()
         i=text.index("constexpr uint32_t kDwBase")
-        code=text[i:text.index("#endif",i)]
+        code=text[i:text.index("#endif\n\ntemplate <typename Timer>\n__aicore__ inline void reduce_gradients",i)]
         meta=(ROOT/"csrc/comm/metadata.hpp").read_text()
         j=meta.index("constexpr uint32_t kPlanInbox")
         code+=meta[j:meta.index("#endif",j)]

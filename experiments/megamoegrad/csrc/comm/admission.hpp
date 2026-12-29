@@ -26,7 +26,11 @@ __aicore__ inline void seal_routes(const KernelArgs& a, const Workspace& w, Time
     asc_store_dev(&local->capacity, c.num_return_slots);
     const uint32_t eligible = a.gate && !(c.hidden % 256) && !(c.intermediate_hidden % 256) &&
                               w.weight_elements / (256 * 128) >= c.num_aic;
+#if MEGAMOEGRAD_EXPERT_PULL
+    asc_store_dev(&local->eligible, 0u);
+#else
     asc_store_dev(&local->eligible, eligible);
+#endif
     for (uint32_t j = 0; j < c.num_local_experts; ++j)
         asc_store_dev(requests(local) + j, w.replica_request.load(base, j));
     asc_store_dev(&local->epoch, previous + 1);

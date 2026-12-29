@@ -12,6 +12,7 @@ from typing import NamedTuple
 
 
 PROTOCOL = 0x4D470002
+PULL_PROTOCOL = 0x4D470003
 ISSUE = 1 << 31
 PANEL_SIMD = 1 << 31  # In the worker or block coordinate of MakePair and the input/U/Z packs.
 ACTIVATION_SIMD = 1 << 30  # Activation and ActivationGrad. Bit 31 denotes legacy unrolled SIMT.
@@ -44,6 +45,7 @@ TRACKS = (
 )
 WEIGHT_DW_TRACK = {lane: TRACKS.index(f"AIV_{i}_Weight_dW") for i, lane in enumerate(LANES[1:])}
 WEIGHT_DW_STAGES = {
+    "PullW1", "PullW2",
     "OwnerTileW1", "OwnerTileW2", "OwnerDrainW1", "OwnerDrainW2",
     "OwnerPublishW1", "OwnerPublishW2", "SendW1", "SendW2", "AcceptW1", "AcceptW2",
     "UrmaW1", "UrmaW2", "UrmaRawW1", "UrmaRawW2",
@@ -52,6 +54,10 @@ WEIGHT_DW_STAGES = {
     "ReduceDw1", "ReduceDw2", "AddDw1", "AddDw2",
 }
 NAMES = {
+    0x10190: "PullW2",
+    0x10191: "PullW1",
+    0x10192: "PullPlan",
+    0x10193: "DxPrefix",
     0x1: "GetPair",
     0x4: "PutDp",
     0x8: "PutDx",
@@ -173,6 +179,7 @@ SWIGLU = {
     "PackZTokens": "SWIGLU_PACK_Z_TOKENS",
 }
 COMBINE = {
+    "DxPrefix": "DX_PREFIX",
     "ReduceDp": "COMBINE_REDUCE_DP",
     "CastDx": "COMBINE_CAST_DX",
     "DxReady": "COMBINE_DX_READY",
@@ -246,7 +253,9 @@ METADATA = {
 ACK = {"AckEarly": "ACK_SAMPLE", "AckHome": "ACK_HOME", "AckSkip": "ACK_FALLBACK",
        "AckEarlySkip": "ACK_SAMPLE_FALLBACK", "AckScans": "ACK_SCANS", "AckDrain": "ACK_DRAIN"}
 DYNAMIC = GEMMS | PROLOGUE | SWIGLU | COMBINE | TRANSFERS | ACK
-FAMILIES = DYNAMIC | SYNC | METADATA
+FAMILIES = DYNAMIC | SYNC | METADATA | {
+    "PullW1": "PULL_W1", "PullW2": "PULL_W2", "PullPlan": "PULL_PLAN",
+}
 
 
 class Event(NamedTuple):
@@ -326,7 +335,7 @@ def decode(raw):
         offset = lane * stride * 4
         version, count, first, last, rank, owner, path, status = data[offset : offset + 8]
         if (
-            version not in (0x4D470001, PROTOCOL)
+            version not in (0x4D470001, PROTOCOL, PULL_PROTOCOL)
             or version != data[0]
             or owner != lane
             or path != 1
@@ -341,6 +350,9 @@ def decode(raw):
         if count > stride - 2:
             raise ValueError(f"timer overflow on rank {rank} lane {lane}: {count} events, capacity {stride - 2}")
         prefix = rank, "pipeline", lane // 3, LANES[lane % 3]
+        pull = version == PULL_PROTOCOL
+        comm_lane, vector_lane = (2,1) if pull else (1,2)
+        vectors = lanes // 3
         events.append(Event(*prefix, -1, "Kernel", -2, 0, 0, first, last))
         previous = first
         metadata_seen = False
@@ -353,7 +365,7 @@ def decode(raw):
             dx_batch, dx_submits = False, 0
             bank = -1
             if stage and stage.startswith("Urma"):
-                if (lane % 3 != 1 or lanes != 96 or rank >= 8
+                if (lane % 3 != comm_lane or lanes != 96 or rank >= 8
                         or (issue and stage not in ("UrmaDw1", "UrmaDw2"))):
                     raise ValueError("invalid URMA QP owner")
                 transport_stage = stage
@@ -389,7 +401,7 @@ def decode(raw):
                     and (not index or start <= data[offset + 8] <= previous <= end)
                 )
                 metadata_seen = True
-            if not stage or slot < -2 or not valid or (version != PROTOCOL and (metadata_seen or issue)):
+            if not stage or slot < -2 or not valid or (version == 0x4D470001 and (metadata_seen or issue)):
                 raise ValueError(f"bad timer event on rank {rank} lane {lane} index {index}")
             x = coords & 0xFFFFFFFF
             assisted = stage in INPUT_PACKS and bool(x & PACK_ASSIST)
@@ -398,12 +410,12 @@ def decode(raw):
                 assisted = bool(x & DX_ASSIST)
                 if assisted and (lane % 3 != 2 or issue or slot < 0 or coords >> 32 != 256 or x & PANEL_SIMD):
                     raise ValueError(f"invalid assisted PutDx on rank {rank} lane {lane} index {index}")
-                if not assisted and lane % 3 != 1:
+                if not assisted and lane % 3 != comm_lane:
                     raise ValueError(f"invalid PutDx lane on rank {rank} lane {lane} index {index}")
                 if joint and (issue or slot < 0 or coords >> 32 != 256 or x & PANEL_SIMD or not 8 <= lanes // 3 <= 32):
                     raise ValueError(f"invalid joint PutDx on rank {rank} lane {lane} index {index}")
                 x &= ~(DX_ASSIST | JOINT_DP)
-            elif stage == "PutDp" and (lane % 3 != 1 or x & (DX_ASSIST | JOINT_DP | DX_STREAM | DX_STRIDE)):
+            elif stage == "PutDp" and (lane % 3 != comm_lane or x & (DX_ASSIST | JOINT_DP | DX_STREAM | DX_STRIDE)):
                 raise ValueError(f"invalid standalone PutDp on rank {rank} lane {lane} index {index}")
             elif assisted:
                 if lane % 3 != 2 or slot < 0 or stage == "PackX" or issue or not (x & PANEL_SIMD):
@@ -427,6 +439,18 @@ def decode(raw):
             elif panel_simd or saved_full:
                 x &= 0x7FFFFFFF
             y = coords >> 32
+            if stage in ("PullPlan","PullW1","PullW2","DxPrefix"):
+                if not pull or lanes != 96 or rank >= 8 or issue:
+                    raise ValueError("invalid expert pull protocol")
+                if stage == "PullPlan":
+                    if slot != -2 or x >= 256 or y != 32-x.bit_count():
+                        raise ValueError("invalid pull worker plan")
+                    vectors = y
+                elif stage == "DxPrefix":
+                    if lane % 3 != comm_lane or slot != -2 or y > 1:
+                        raise ValueError("invalid dX completion prefix")
+                elif lane % 3 != vector_lane or lane//3 < vectors or not 8 <= slot < 16 or x >= 8 or x == rank or y >= 8:
+                    raise ValueError("invalid expert pull owner")
             event = Event(*prefix, index, stage, slot, x, y, start, end, issue, panel_simd, saved_full, grad8, assisted)
             if stage == "SealLimit" and (lanes!=96 or rank>=8 or issue or slot!=-2
                                          or x>=8 or lane!=3*x+1 or y>=1<<31):
@@ -446,14 +470,15 @@ def decode(raw):
                     raise ValueError("invalid consumer release")
             if stage in ("ReturnPlan","PublishDw","PublishDx","WaitDw","WaitDx","JoinReturns"):
                 if (lanes != 96 or rank >= 8 or issue or (slot < 0 if stage=="WaitDw" else slot!=-2)
-                        or (stage in ("ReturnPlan","PublishDw","PublishDx") and lane!=1)
+                        or (stage in ("ReturnPlan","PublishDw") and lane!=1)
+                        or (stage=="PublishDx" and (lane%3!=2 if pull else lane!=1))
                         or (stage in ("WaitDw","WaitDx") and lane%3==0)
                         or x & ~255 or x & (1<<rank)
                         or (stage=="WaitDw" and x.bit_count()!=1)
                         or (stage=="ReturnPlan" and (y & ~255 or y & (1<<rank)))
                         or (stage=="JoinReturns" and (x or y))):
                     raise ValueError("invalid typed return dependency")
-            if stage in ACK and (lane % 3 != 1 or issue or slot < 0 or
+            if stage in ACK and (lane % 3 != comm_lane or issue or slot < 0 or
                                  (stage in ("AckEarly", "AckHome") and y & ~x) or
                                  (stage in ("AckScans", "AckDrain") and slot % 8) or
                                  (stage == "AckDrain" and y > 1)):
@@ -474,15 +499,15 @@ def decode(raw):
                     raise ValueError("invalid dX precast stage")
                 event = event._replace(dx_precast=bool(y))
             if stage in ("DxPrepare", "DxSubmit"):
-                if (issue or lanes != 96 or lane%3 != 1 or slot < 0 or y & ~1287
+                if (issue or lanes != 96 or lane%3 != comm_lane or slot < 0 or y & ~1287
                         or y & 7 == rank or x & PANEL_SIMD):
                     raise ValueError("invalid buffered dX stage")
                 event = event._replace(dx_bank=(y >> 8) & 1, peer_mask=1 << (y & 7), dx_precast=bool(y & 1024))
-            if stage == "DxReady" and (lane%3 != 2 or issue or slot < 0 or y >= 4 or lanes//3 > 32
-                                        or (4*x+y) % (lanes//3) != lane//3):
+            if stage == "DxReady" and (lane%3 != vector_lane or issue or slot < 0 or y >= 4 or lanes//3 > 32
+                                        or (4*x+y) % vectors != lane//3):
                 raise ValueError("invalid DxReady shard")
             if stage == "GetPair" and x & CAST_OPEN:
-                if issue or lane % 3 != 1 or slot < 0 or not 0 < y <= 256:
+                if issue or lane % 3 != comm_lane or slot < 0 or not 0 < y <= 256:
                     raise ValueError("invalid cast-open GetPair")
                 event = event._replace(x=x & ~CAST_OPEN, cast_open=True)
             if stage in ("PutDx", "PutDp"):
@@ -508,7 +533,7 @@ def decode(raw):
                 peer = (y & ~(DW_ROUTE | DW_GROUP | DW_CONTINUE)) >> 8
                 if (
                     not y & DW_ROUTE
-                    or lane % 3 != 1
+                    or lane % 3 != comm_lane
                     or slot < 0
                     or (issue and not transport_stage)
                     or (continued and (groups != 4 or events[-1].dw_groups != 4))
@@ -701,8 +726,9 @@ def check_home_ack(events, *, rows, workers):
     local = len(rows) // 2
     seq, sent = defaultdict(list), {}
     origin = min(e.start_cycle for e in events)
+    owner = "AIV1" if any(e.stage == "PullPlan" for e in events) else "AIV0"
     for e in events:
-        if e.lane == "AIV0":
+        if e.lane == owner:
             seq[e.core].append(e)
         if e.stage == "PutDx" and 0 <= e.slot < local:
             key = e.core, e.slot, e.x
@@ -799,6 +825,11 @@ def validate_dx_returns(events, *, rows, workers, assist=True, hidden=None, stri
     if not local or len(rows) != 2 * local or workers < 1 or min(rows) < 0:
         raise ValueError("invalid routed layout")
     tasks, dp_ready = {}, {}
+    plans = {e.y for e in events if e.stage == "PullPlan"}
+    if len(plans) > 1:
+        raise ValueError("inconsistent vector team")
+    vectors = next(iter(plans), workers)
+    vector, comm = ("AIV0", "AIV1") if plans else ("AIV1", "AIV0")
     has_joint = False
     early_replicas = set()
     for e in events:
@@ -813,8 +844,8 @@ def validate_dx_returns(events, *, rows, workers, assist=True, hidden=None, stri
         count = min(256, rows[e.slot] - 256 * e.x)
         if e.stage == "ReduceDp":
             key = e.slot, e.x
-            if (key in dp_ready or count <= 0 or e.x < 0 or e.assisted or e.lane != "AIV1"
-                    or e.core != e.x % workers):
+            if (key in dp_ready or count <= 0 or e.x < 0 or e.assisted or e.lane != vector
+                    or e.core != e.x % vectors):
                 raise ValueError(f"invalid ReduceDp {key}")
             dp_ready[key] = e.end_cycle
             continue
@@ -825,10 +856,10 @@ def validate_dx_returns(events, *, rows, workers, assist=True, hidden=None, stri
         if (e.assisted or e.joint_dp) and not (assist and e.stage == "PutDx" and count == 256
                                                and rows[e.slot] >= 512 and 8 <= workers <= 32):
             raise ValueError(f"invalid assistance {key}")
-        if e.lane != ("AIV1" if cast or e.assisted else "AIV0"):
+        if e.lane != (vector if cast or e.assisted else comm):
             raise ValueError(f"invalid lane {key}")
         if cast:
-            if not 0 <= e.y < 4 or e.core != (4 * e.x + e.y) % workers:
+            if not 0 <= e.y < 4 or e.core != (4 * e.x + e.y) % vectors:
                 raise ValueError(f"invalid CastDx shard {key}")
         elif e.y != count:
             raise ValueError(f"invalid row count {key}")
@@ -938,7 +969,7 @@ def dx_stride_stats(events, hidden):
     return result
 
 
-def _track(e):
+def _track(e, pull=False):
     if e.lane == "AIC":
         return 0
     # Both vector lanes can reduce concurrently. Shared packing is local to the shared expert.
@@ -946,6 +977,8 @@ def _track(e):
         e.slot != -1 and e.stage in ("PackW1", "PackW2", "PackW1Transposed")
     ):
         return WEIGHT_DW_TRACK[e.lane]
+    if pull and e.lane == "AIV0" and e.stage in SWIGLU:
+        return 3
     if e.lane == "AIV0":
         return 1
     if e.stage in SWIGLU:
@@ -1099,7 +1132,8 @@ def _write_trace(path, events, protocol, origin, span_us):
         out.write('{"traceEvents":[')
         for tid in range(groups * len(TRACKS)):
             core, track = divmod(tid, len(TRACKS))
-            label = f"group_{core:02d}_{TRACKS[track]}"
+            suffix = "AIV_0_SwiGLU" if protocol == PULL_PROTOCOL and track == 3 else TRACKS[track]
+            label = f"group_{core:02d}_{suffix}"
             for name, args in (("thread_name", {"name": label}), ("thread_sort_index", {"sort_index": tid})):
                 if tid or name != "thread_name":
                     out.write(",")
@@ -1118,7 +1152,7 @@ def _write_trace(path, events, protocol, origin, span_us):
                 name=name,
                 cat=category,
                 pid=rank,
-                tid=e.core * len(TRACKS) + _track(e),
+                tid=e.core * len(TRACKS) + _track(e, protocol == PULL_PROTOCOL),
                 ts=(e.start_cycle - origin) / CYCLES_PER_US,
                 args=args,
             )

@@ -429,7 +429,7 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
     sync_groups();
 #endif
     if (workspace.status.load(base)) return false;
-#if MEGAMOEGRAD_ADMIT
+#if MEGAMOEGRAD_ADMIT && !MEGAMOEGRAD_EXPERT_PULL
     if constexpr (Timer::kEnabled) timer.begin();
 #endif
 #if MEGAMOEGRAD_EXPERT_PULL
@@ -439,6 +439,9 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
         if (workspace.replica_request.load(base, j)) workspace.pull_mask |= 1u << j;
     workspace.vectors = config.num_aic - __builtin_popcount(workspace.pull_mask);
     timer.end(timing::kPullPlan, timing::kGlobal, workspace.pull_mask, workspace.vectors);
+#if MEGAMOEGRAD_ADMIT
+    timer.begin();
+#endif
 #else
     workspace.owner_pack = workspace.owner_vote.load(base, 1) != 0;
 #endif

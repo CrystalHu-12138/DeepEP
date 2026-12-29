@@ -24,6 +24,23 @@ else:
 
 
 class TimerTest(unittest.TestCase):
+    def test_pull_protocol(self):
+        raw = np.zeros((96, 6, 4), dtype=np.int64)
+        raw[:,0] = timer.PULL_PROTOCOL,0,100,900
+        raw[:,1,1] = range(96)
+        raw[:,1,2] = 1
+        raw[94,0,1] = 3
+        raw[94,2] = 120,125,(-2 << 32) | 0x10192,(31 << 32) | 4
+        raw[94,3] = 130,135,(10 << 32) | 0x10190,(2 << 32) | 3
+        raw[94,4] = 140,150,(10 << 32) | 0x10191,(2 << 32) | 3
+        raw[95,0,1] = 1
+        raw[95,2] = 170,180,(-2 << 32) | 0x10193,(1 << 32) | 4096
+        events = timer.decode(raw)
+        self.assertEqual([(e.stage, timer._track(e, True)) for e in events if e.stage.startswith("PullW")],
+                         [("PullW2", 5), ("PullW1", 5)])
+        raw[94,3,3] = 0
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
 
     def test_dx_stride_stats(self):
         def rec(stage, lane, y, start):

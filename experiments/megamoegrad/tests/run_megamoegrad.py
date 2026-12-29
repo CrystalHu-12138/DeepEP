@@ -47,12 +47,17 @@ def parse_args(argv, world):
     parser.add_argument("--swiglu-limit", type=float)
     parser.add_argument("--skip-precision", action="store_true")
     parser.add_argument("--perf", action="store_true", help="one isolated 30-launch profile, report steps 6..30")
+    parser.add_argument("--timer-dir", type=Path, help="capture a separate 30-launch EP8 device Timer batch")
     parser.add_argument("--profile-dir", type=Path, default=Path("reports/megamoegrad"))
     parser.add_argument("--warmup", type=int, choices=(0,), default=0, help="operator warmups are disabled")
     parser.add_argument("--loops", type=int, choices=(0, CAPTURE_STEPS), default=0, help="--loops 30 implies --perf")
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    if args.timer_dir:
+        if world != 8 or args.perf or args.loops:
+            parser.error("--timer-dir requires EP8 and a separate invocation from profiling")
+        args.perf = True
     if not 1 <= world <= 64 or not 1 <= args.timeout <= 3600:
         parser.error("expected 1..64 ranks and timeout in [1,3600] seconds")
     if args.perf or args.loops:
@@ -305,7 +310,11 @@ def run(args, cfg, dev, group=None, runtime=None, batch=None):
     if args.perf:
         # HCCL and StoreGroup have different roles. No CPU validation,
         # metadata reads or cross-rank reports in the performance worker.
-        case.enqueue_batch()
+        if args.timer_dir:
+            from experiments.megamoegrad.tests.capture_timer import capture
+            capture(case, args.timer_dir, rank)
+        else:
+            case.enqueue_batch()
         return case
     local = dict(rank=rank, rows=len(case.meta.rows))
     if args.case == "ep":
@@ -325,7 +334,7 @@ def main():
     world = int(os.environ.get("WORLD_SIZE", 1))
     args, cfg = parse_args(sys.argv[1:], world)
     batch = None
-    profiling = args.perf and os.environ.get("MEGAMOEGRAD_PROFILE_WORKER") != "1"
+    profiling = args.perf and not args.timer_dir and os.environ.get("MEGAMOEGRAD_PROFILE_WORKER") != "1"
     if args.flexbal_input:
         from experiments.megamoegrad.tests.flexbal_snapshot import load_snapshot, snapshot_info
 
