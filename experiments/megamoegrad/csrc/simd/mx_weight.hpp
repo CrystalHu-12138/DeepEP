@@ -107,9 +107,12 @@ __aicore__ inline void pack_mx_weight(__gm__ uint8_t* src, __gm__ uint8_t* sf, _
     constexpr uint32_t bytes = 256 * 132;
     constexpr auto cache = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     const uint32_t steps = depth / 128, tiles = (lines / 256) * steps;
+    // Local packers share the vector core with SIMT tail activation. Keep
+    // their scratch inside [16,82) KiB. Remote publishers keep both slots.
+    constexpr bool publish = !__is_same(Timer, void);
     kUbEmpty.notify(0);
-    kUbEmpty.notify(1);
-    for (uint32_t t = core, slot = 0; t < tiles; t += workers, slot ^= 1) {
+    if constexpr (publish) kUbEmpty.notify(1);
+    for (uint32_t t = core, slot = 0; t < tiles; t += workers, slot ^= uint32_t(publish)) {
         if constexpr (!__is_same(Timer, void)) timer->begin();
         const uint32_t row = t / steps * 256, col = t % steps * 128;
         auto in = reinterpret_cast<__ubuf__ uint8_t*>(16384 + slot * 2 * bytes);
@@ -132,7 +135,7 @@ __aicore__ inline void pack_mx_weight(__gm__ uint8_t* src, __gm__ uint8_t* sf, _
     }
     if constexpr (!__is_same(Timer, void)) timer->begin();
     kUbEmpty.wait(0);
-    kUbEmpty.wait(1);
+    if constexpr (publish) kUbEmpty.wait(1);
 }
 
 }  // namespace deep_ep::mega_moe_grad::simd
