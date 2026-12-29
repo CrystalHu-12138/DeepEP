@@ -244,6 +244,33 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
     auto visited = get_ptr<uint32_t>(workspace.arena.temp.address(args.scratch));
     const auto previous = workspace.generations.load(base, config.rank_idx);
     const uint32_t bank = previous & 1;
+#if MEGAMOEGRAD_DATA_FLAG
+    workspace.bank = bank;
+    // Clear before the admission seal. No sender may post before SyncPlan.
+    if ASC_IS_AIV {
+        if (!asc_get_sub_block_id()) {
+            timer.begin();
+            using W = layout::Wire;
+            if (core_idx < 8) {
+                auto dst = workspace.wire_rx.address(base, bank * 8 + core_idx);
+                asc_store_dev(get_ptr<uint32_t>(dst + W::w2 - 4), 0u);
+                asc_store_dev(get_ptr<uint32_t>(dst + W::weight - 4), 0u);
+            }
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+            for (uint32_t i = 0; i < config.num_return_slots; ++i) {
+                auto slot = bank * config.num_return_slots + i;
+                for (uint32_t k = core_idx; k < W::shards; k += 32) {
+                    auto dst = workspace.grad_rx.address(base, slot) + W::offset(k);
+                    asc_store_dev(get_ptr<uint32_t>(dst + W::size(k) + 508), 0u);
+                    workspace.confirmed.store(base, 0, slot * W::shards + k);
+                }
+            }
+#endif
+            asc_sync_data_barrier(DSB_DDR);
+            timer.end(timing::kFlagReset, timing::kGlobal, bank, uint32_t(previous));
+        }
+    }
+#endif
     auto seal = workspace.seals.get_ptr(base, bank);
     // A slow peer can still be reading our preceding MakePair payload.
     if (bank) workspace.pair.offset = workspace.pair_alt.offset;
@@ -437,7 +464,11 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
     workspace.owner_pack = false;
     for (uint32_t j = 0; j < config.num_local_experts; ++j)
         if (workspace.replica_request.load(base, j)) workspace.pull_mask |= 1u << j;
+#if MEGAMOEGRAD_DATA_FLAG
+    workspace.vectors = config.num_aic;
+#else
     workspace.vectors = config.num_aic - __builtin_popcount(workspace.pull_mask);
+#endif
     timer.end(timing::kPullPlan, timing::kGlobal, workspace.pull_mask, workspace.vectors);
 #if MEGAMOEGRAD_ADMIT
     timer.begin();

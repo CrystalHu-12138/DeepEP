@@ -151,6 +151,65 @@ __aicore__ inline void finish_writes(uint32_t pe)
 }
 #endif
 
+#if MEGAMOEGRAD_DATA_FLAG
+// Direct-mode SHMEM maintains sq_head, cqe_cnt and cq_tail through cached
+// scalar accesses. Quiet retires WQEs but does not hand off this cache line.
+// Clean and invalidate on the outgoing owner before releasing the SQ.
+template <typename Timer>
+__aicore__ inline void release_qps(const KernelArgs& a, Timer& timer)
+{
+    timer.begin();
+    auto table = aclshmemi_udma_active_table(aclshmemi_udma_qp_info_fetch());
+    auto sq = reinterpret_cast<__gm__ aclshmemi_udma_wq_ctx_t*>(table->sq_ptr);
+    for (uint32_t p = 0; p < 8; ++p) {
+        if (p == a.config.rank_idx) continue;
+        auto state = sq[p * 32 + block_idx].state_addr;
+        dcci_cachelines(get_ptr<uint8_t>(state), sizeof(aclshmemi_udma_queue_state_t));
+    }
+    asc_sync_data_barrier(DSB_DDR);
+    timer.end(timing::kQpRelease, timing::kGlobal, block_idx, asc_get_sub_block_id());
+}
+
+// AIV0 has exclusive ownership of SQ[block_idx] until the local handoff.
+// All MTE staging is local. The only network payloads here are URMA puts.
+template <typename Timer>
+__aicore__ inline void post_experts(const KernelArgs& a, const Workspace& w, Timer& timer)
+{
+    using W = layout::Wire;
+    const auto base = a.local_base();
+    const auto count = w.num_contributors.load(base);
+    for (uint32_t i = block_idx; i < count; i += 32) {
+        const auto target = w.arena.target.load(a.scratch, i);
+        const auto pe = target / 8, j = target % 8, home = w.home_expert.load(base, i);
+        const auto src = w.weights.address(base, home);
+        const auto dst = w.wire_rx.address(base, w.bank * 8 + j);
+        for (uint32_t part = 0; part < 2; ++part) {
+            timer.begin();
+            const uint32_t off = part ? W::w2 : 0, bytes = part ? 2 * W::n : W::n;
+            const uint32_t size = bytes + bytes / 32 + 512;
+            const auto tx = w.wire_tx.address(base, i) + off;
+            transfer<Transfer::kPull>(a, w, src + (part ? 0 : w.expert.w2), tx, bytes);
+            transfer<Transfer::kPull>(a, w, src + (part ? w.expert.sf1 : w.expert.sf2), tx + bytes, bytes / 32);
+            asc_store_dev(get_ptr<uint32_t>(tx + size - 4), 0xff000000u);
+            flush();
+            timer.end(timing::kWeightStage, home, target, part);
+            timer.begin();
+            post_write(dst + off, tx, size, pe);
+            timer.end(timing::kWeightPost, home, target, part);
+            timer.begin();
+            finish_writes(pe);
+            w.weight_ready.store(a.peers[pe], 1u, 2 * j + part);
+            timer.end(timing::kWeightConfirm, home, target, part);
+        }
+    }
+    asc_sync_data_barrier(DSB_DDR);
+    if (block_idx < count) {
+        release_qps(a, timer);
+        w.arena.qp_ready.store(a.scratch, 1u, block_idx);
+    }
+}
+#endif
+
 // Every AIV0 owns a disjoint stripe. Only the last completion publishes
 // both the weight and its scale to the remote AIV1 queue.
 template <typename Timer>
@@ -250,6 +309,18 @@ struct DwPipe {
     uint32_t pending_peers = 0;
 #if MEGAMOEGRAD_EXPERT_PULL
     uint32_t credits = 0, outstanding = 0; // four bits per peer, four WQEs total
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+    // Track exactly the WQEs covered by each peer Quiet. Do not publish a
+    // group-wide flag when a different SQ still has an outstanding shard.
+    uint64_t notice[4]{};
+    uint32_t destination[4]{}, shard[4]{};
+    __aicore__ void remember(uint32_t peer, uint64_t address, uint32_t key)
+    {
+        notice[outstanding] = address;
+        destination[outstanding] = peer;
+        shard[outstanding] = key;
+    }
+#endif
 #endif
 
     template <typename Timer>
@@ -258,6 +329,21 @@ struct DwPipe {
         timer.begin();
         finish_writes(peer);
         timer.end(timing::kUrmaDwQuiet, timing::kGlobal, peer, count);
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+        uint32_t keep = 0;
+        for (uint32_t i = 0; i < outstanding; ++i) {
+            if (destination[i] == peer) {
+                timer.begin();
+                asc_store_dev(get_ptr<uint32_t>(notice[i]), 1u);
+                timer.end(timing::kDwConfirm, timing::kGlobal, peer, shard[i]);
+            } else {
+                notice[keep] = notice[i];
+                destination[keep] = destination[i];
+                shard[keep++] = shard[i];
+            }
+        }
+        asc_sync_data_barrier(DSB_DDR);
+#endif
         pending_peers &= ~(1u << peer);
 #if MEGAMOEGRAD_EXPERT_PULL
         credits &= ~(15u << (4 * peer));
@@ -864,7 +950,30 @@ struct Returns {
         asc_sync_data_barrier(DSB_DDR);
         timer.begin();
         const bool wide = part == kDw1 && wide_first < 8;
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+        uint32_t tx = 0;
+        if (weight) {
+            using W = layout::Wire;
+            const uint32_t k = wide ? 112 + i * 4 + (block_idx >> 3) : i * 8 + (block_idx >> 2);
+            const uint32_t j = e.slot - e.local, size = W::size(k);
+            const auto base = a.local_base();
+            const auto slot = w.bank * a.config.num_return_slots + w.return_slot.load(base, j);
+            const auto src = w.grad_tx.address(base, j) + W::offset(k);
+            const auto dst = w.grad_rx.address(base, slot) + W::offset(k);
+            const auto raw = wide ? addr(e.dw1) + (k - 112) * size : addr(e.dw2) + k * size;
+            transfer<Transfer::kPull>(a, w, raw, src, size);
+            asc_store_dev(get_ptr<uint32_t>(src + size + 508), 0xff000000u);
+            flush();
+            timer.end(timing::kDwStage, e.slot, k, dw_peer);
+            timer.begin();
+            post_write(dst, src, size + 512, dw_peer);
+            const auto key = slot * W::shards + k;
+            pipe->remember(dw_peer, w.confirmed.address(a.peers[dw_peer], key), key);
+        } else
+            tx = send<Timer::kEnabled>(a, w, e, part, i, dw_peer, dw_shift, next);
+#else
         const auto tx = send<Timer::kEnabled>(a, w, e, part, i, dw_peer, wide ? 3 : dw_shift, next);
+#endif
 #if !MEGAMOEGRAD_URMA
         if constexpr (Timer::kEnabled) {
             // Keep the per-window completion timestamp. Only the timed
@@ -1101,10 +1210,18 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
         // owned shard after dispatch, without waiting for the other 31 lanes.
         // The same queues retain late shards for the ordinary ready scan.
         static_assert(kSlotsPerWindow == 8);
+#if MEGAMOEGRAD_DATA_FLAG
+        // Disjoint packed weights and panels allow homes in the first wave.
+        uint32_t initial = w.pull_mask;
+        for (uint32_t j = 0; j < local; ++j)
+            if (Expert(a, w, j).blocks) initial |= 1u << (j + count);
+        for (uint32_t b = 0, mask = initial; mask; ++b) {
+#else
         for (uint32_t b = 0, mask = w.pull_mask; mask; ++b) {
+#endif
             for (uint32_t todo = mask; todo; todo &= todo - 1) {
                 const uint32_t j = __builtin_ctz(todo);
-                Expert e(a, w, local + j);
+                Expert e(a, w, j < count ? local + j : j - count);
                 dispatch(a, w, e, b, timer);
                 auto& q = queue[j];
                 if (!b) q.complete(a, w, e);
@@ -1119,6 +1236,11 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
         // Only replicas are unlocked initially. Drop exhausted inputs from the
         // priority scan so long dW tails do not repeatedly probe every slot.
         uint32_t pending = all(count), burst = 0;
+#if MEGAMOEGRAD_DATA_FLAG
+        opened = all(count);
+        pending = initial;
+        bool qp_owned = block_idx >= w.num_contributors.load(a.local_base());
+#endif
         // Include unopened replicas until complete() has initialized them
         // or certified an empty slot. A diversion can retire another bit.
         uint32_t pending_dw = all(count), passes = 0, attempts = 0, misses = 0;
@@ -1185,6 +1307,13 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                     const uint32_t ahead = i < count ? count - 1 - i : 0;
                     progress = queue[i].issue_input(a, w, e, timer, &pipe);
                     if (!progress) {
+#if MEGAMOEGRAD_DATA_FLAG
+                        if (!qp_owned) {
+                            if (!w.arena.qp_ready.load(a.scratch, block_idx)) continue;
+                            asc_sync_data_barrier(DSB_DDR);
+                            qp_owned = true;
+                        }
+#endif
                         progress = queue[i].issue_return(a, w, e, timer, ahead, diverted, &pipe,
                                                          kHomeAck ? &pending_dw : nullptr,
                                                          kDwQueue && i < count ? &order : nullptr);
@@ -1273,6 +1402,9 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
         } else pipe.drain();
         if (timed_out) return;
     }
+#if MEGAMOEGRAD_DATA_FLAG
+    release_qps(a, timer);
+#endif
 }
 
 }  // namespace deep_ep::mega_moe_grad::pipeline

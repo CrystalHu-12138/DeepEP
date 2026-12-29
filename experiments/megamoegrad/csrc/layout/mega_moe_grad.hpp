@@ -111,6 +111,17 @@ struct ExpertWeights {
     }
 };
 
+#if MEGAMOEGRAD_DATA_FLAG
+// EP8 H3584/I1792. The last byte is the high byte of an aligned uint32.
+struct Wire {
+    static constexpr uint32_t n = 3584 * 1792, w2 = n + n / 32 + 512, weight = 3 * (w2 - 512) + 1024;
+    static constexpr uint32_t shards = 224, small = 128 * 3584 * 4 / 8, dw = 12 * n + shards * 512;
+    __host__ __aicore__ static constexpr uint32_t size(uint32_t k) { return k < 112 ? small : 2 * small; }
+    __host__ __aicore__ static constexpr uint32_t offset(uint32_t k) {
+        return k < 112 ? 8 * n + (k + 112) * 512 + k * small : (k - 112) * (2 * small + 512);
+    }
+};
+#endif
 struct Workspace {
     Config config;
     uint64_t next_offset = 0;
@@ -148,6 +159,15 @@ struct Workspace {
     // Registered send buffers. No remote access to private Arena.
     Buffer<float> tx_dw{next_offset, config.num_local_experts, 12 * weight_elements};
     Buffer<uint8_t> tx_weight{next_offset, config.num_local_experts, 3 * mx_bytes(weight_elements)};
+#if MEGAMOEGRAD_DATA_FLAG
+    Buffer<uint8_t> wire_tx{next_offset, config.num_return_slots, Wire::weight};
+    Buffer<uint8_t> wire_rx{next_offset, 2 * config.num_local_experts, Wire::weight};
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+    Buffer<uint8_t> grad_tx{next_offset, config.num_local_experts, Wire::dw};
+    Buffer<uint8_t> grad_rx{next_offset, 2 * config.num_return_slots, Wire::dw};
+    Buffer<uint32_t> confirmed{next_offset, 2 * config.num_return_slots * Wire::shards, 4, 32};
+#endif
+#endif
     Buffer<uint8_t> tx_dx{next_offset, 2 * config.num_aic, 256ull * config.hidden * 2};
 #if MEGAMOEGRAD_ADMIT
     Buffer<uint8_t> pair_alt{next_offset, config.num_max_tokens_per_rank, pair.stride_bytes};
@@ -259,7 +279,13 @@ struct Arena {
     Buffer<Block> block{next, panels};
     Buffer<uint32_t> columns{next, panels, (3 * width + h) / B * 4};
     Buffer<uint32_t> filled{next, slots, width / B * 4};
+#if MEGAMOEGRAD_DATA_FLAG
+    Buffer<uint32_t> qp_ready{next, 32, 4, 32};
+    Buffer<uint32_t> reduced{next, 224 * 64};
+    Buffer<uint32_t> dw_done{next, 2 * local, 3 * n / (128 * B) * 4};
+#else
     Buffer<uint32_t> dw_done{next, local, 3 * n / (128 * B) * 4};
+#endif
     Buffer<uint32_t> target, sent;
     uint64_t control_bytes = next;
     Buffer<float> temp;
@@ -281,7 +307,11 @@ struct Arena {
           target(next, c.num_return_slots),
           sent(next, 2ull * c.num_return_slots),
           temp(next, c.num_aic, 2 * B * B * sizeof(float)),
+#if MEGAMOEGRAD_DATA_FLAG
+          packed(next, 2 * local, mx_bytes(n * (a.gate ? 3 : 5))),
+#else
           packed(next, local, mx_bytes(n * (a.gate ? 3 : 5))),
+#endif
           packed_shared(next, shared ? 1 : 0, mx_bytes(h * shared * (a.shared_gate ? 3 : 5))),
           replica(next, c.num_ranks > 1 ? local : 0, 3 * n * sizeof(float)),
           partial(next, c.accumulate_weight_grad ? local : 0, 3 * n * sizeof(float)),
@@ -311,6 +341,7 @@ struct Workspace : layout::Workspace {
 #if MEGAMOEGRAD_EXPERT_PULL
     uint32_t pull_mask = 0;
     uint32_t vectors = 0;
+    uint32_t bank = 0;
 #endif
     bool owner_pack = false;
     __aicore__ explicit Workspace(const KernelArgs& a) : layout::Workspace(a.config), arena(a, a.config) {}
@@ -368,8 +399,13 @@ struct Expert {
         flags = r.columns.address(base, offset);
         flag_stride = r.columns.stride_bytes;
         filled = r.filled.get_ptr(base, s);
+#if MEGAMOEGRAD_DATA_FLAG
+        dw_done = shared ? nullptr : r.dw_done.get_ptr(base, s);
+        w2 = shared ? r.packed_shared.address(base) : r.packed.address(base, s);
+#else
         dw_done = replica ? r.dw_done.get_ptr(base, s - local) : nullptr;
         w2 = shared ? r.packed_shared.address(base) : r.packed.address(base, s % local);
+#endif
         uint64_t n = uint64_t(h) * width;
         // Only the internal A34 replica slots change format. Original input
         // views stay ND. The packed home survives until SyncRetire.

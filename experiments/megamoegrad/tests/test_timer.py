@@ -39,6 +39,30 @@ class TimerTest(unittest.TestCase):
                 event, = (e for e in timer.decode(raw) if e.stage == "UrmaDwQuiet")
                 self.assertEqual((event.lane, event.x, event.y), ("AIV1", 1, count))
 
+    def test_flag_protocol(self):
+        raw = np.zeros((96, 6, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(96)
+        raw[:, 1, 2] = 1
+        raw[1, 0, 1] = 3
+        raw[1, 2] = 120, 125, (-2 << 32) | 0x10192, (32 << 32) | 4
+        raw[1, 3] = 130, 135, 0x10196, 9
+        raw[1, 4] = 140, 150, 0x1019B, 192 << 32
+        raw[2, 0, 1] = 2
+        raw[2, 2] = 170, 180, (8 << 32) | 0x10199, (1 << 32) | 112
+        raw[2, 3] = 190, 200, (-2 << 32) | 0x1019E, 1 << 32
+        events = timer.decode(raw)
+        stages = [e for e in events if e.stage in timer.WEIGHT_DW_STAGES]
+        self.assertEqual([timer._track(e, True) for e in stages], [5, 5, 6, 6])
+        self.assertEqual(timer._details(stages[1])["layer"], 1)
+        raw[1, 4, 3] = 193 << 32
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+        raw[1, 4, 3] = 192 << 32
+        raw[2, 3, 3] = 0
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
     def test_pull_protocol(self):
         raw = np.zeros((96, 6, 4), dtype=np.int64)
         raw[:,0] = timer.PULL_PROTOCOL,0,100,900

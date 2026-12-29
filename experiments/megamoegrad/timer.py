@@ -13,6 +13,7 @@ from typing import NamedTuple
 
 PROTOCOL = 0x4D470002
 PULL_PROTOCOL = 0x4D470003
+FLAG_PROTOCOL = 0x4D470004
 ISSUE = 1 << 31
 PANEL_SIMD = 1 << 31  # In the worker or block coordinate of MakePair and the input/U/Z packs.
 ACTIVATION_SIMD = 1 << 30  # Activation and ActivationGrad. Bit 31 denotes legacy unrolled SIMT.
@@ -45,6 +46,8 @@ TRACKS = (
 )
 WEIGHT_DW_TRACK = {lane: TRACKS.index(f"AIV_{i}_Weight_dW") for i, lane in enumerate(LANES[1:])}
 WEIGHT_DW_STAGES = {
+    "FlagReset", "WeightStage", "WeightPost", "WeightConfirm", "WeightProbe",
+    "DwStage", "DwConfirm", "DwShardReduce", "DwProbe", "LocalDwDone", "QpRelease",
     "PullW1", "PullW2",
     "OwnerTileW1", "OwnerTileW2", "OwnerDrainW1", "OwnerDrainW2",
     "OwnerPublishW1", "OwnerPublishW2", "SendW1", "SendW2", "AcceptW1", "AcceptW2",
@@ -54,6 +57,10 @@ WEIGHT_DW_STAGES = {
     "ReduceDw1", "ReduceDw2", "AddDw1", "AddDw2",
 }
 NAMES = {
+    0x10194: "FlagReset", 0x10195: "WeightStage", 0x10196: "WeightPost",
+    0x10197: "WeightConfirm", 0x10198: "WeightProbe", 0x10199: "DwStage",
+    0x1019A: "DwConfirm", 0x1019B: "DwShardReduce", 0x1019C: "DwProbe", 0x1019D: "LocalDwDone",
+    0x1019E: "QpRelease",
     0x10190: "PullW2",
     0x10191: "PullW1",
     0x10192: "PullPlan",
@@ -254,6 +261,11 @@ ACK = {"AckEarly": "ACK_SAMPLE", "AckHome": "ACK_HOME", "AckSkip": "ACK_FALLBACK
        "AckEarlySkip": "ACK_SAMPLE_FALLBACK", "AckScans": "ACK_SCANS", "AckDrain": "ACK_DRAIN"}
 DYNAMIC = GEMMS | PROLOGUE | SWIGLU | COMBINE | TRANSFERS | ACK
 FAMILIES = DYNAMIC | SYNC | METADATA | {
+    "FlagReset": "FLAG_RESET", "WeightStage": "WEIGHT_STAGE", "WeightPost": "WEIGHT_POST",
+    "WeightConfirm": "WEIGHT_CONFIRM", "WeightProbe": "WEIGHT_PROBE",
+    "DwStage": "DW_STAGE", "DwConfirm": "DW_CONFIRM", "DwShardReduce": "DW_SHARD_REDUCE",
+    "DwProbe": "DW_PROBE", "LocalDwDone": "LOCAL_DW_DONE",
+    "QpRelease": "QP_RELEASE",
     "PullW1": "PULL_W1", "PullW2": "PULL_W2", "PullPlan": "PULL_PLAN",
 }
 
@@ -335,7 +347,7 @@ def decode(raw):
         offset = lane * stride * 4
         version, count, first, last, rank, owner, path, status = data[offset : offset + 8]
         if (
-            version not in (0x4D470001, PROTOCOL, PULL_PROTOCOL)
+            version not in (0x4D470001, PROTOCOL, PULL_PROTOCOL, FLAG_PROTOCOL)
             or version != data[0]
             or owner != lane
             or path != 1
@@ -350,7 +362,7 @@ def decode(raw):
         if count > stride - 2:
             raise ValueError(f"timer overflow on rank {rank} lane {lane}: {count} events, capacity {stride - 2}")
         prefix = rank, "pipeline", lane // 3, LANES[lane % 3]
-        pull = version == PULL_PROTOCOL
+        pull = version in (PULL_PROTOCOL, FLAG_PROTOCOL)
         comm_lane, vector_lane = (2,1) if pull else (1,2)
         vectors = lanes // 3
         events.append(Event(*prefix, -1, "Kernel", -2, 0, 0, first, last))
@@ -439,11 +451,24 @@ def decode(raw):
             elif panel_simd or saved_full:
                 x &= 0x7FFFFFFF
             y = coords >> 32
+            if stage == "QpRelease" and (version != FLAG_PROTOCOL or issue or x != lane // 3
+                                        or y > 1 or lane % 3 != 1 + y or slot != -2):
+                raise ValueError("invalid QP handoff")
+            if stage in ("FlagReset", "WeightStage", "WeightPost", "WeightConfirm", "WeightProbe",
+                         "DwStage", "DwConfirm", "DwShardReduce", "DwProbe", "LocalDwDone"):
+                owner = 0 if stage == "LocalDwDone" else 2 if stage in ("DwStage", "DwConfirm") else 1
+                if version != FLAG_PROTOCOL or lane % 3 != owner or lanes != 96 or issue:
+                    raise ValueError("invalid flag event owner")
+                if stage in ("DwShardReduce", "DwProbe") and (y >= 224 or y % 32 != lane // 3):
+                    raise ValueError("invalid reduction shard")
+                if stage in ("WeightStage", "WeightPost", "WeightConfirm") and (
+                        x >= 64 or x // 8 == rank or y > 1 or not 0 <= slot < 8):
+                    raise ValueError("invalid weight request")
             if stage in ("PullPlan","PullW1","PullW2","DxPrefix"):
                 if not pull or lanes != 96 or rank >= 8 or issue:
                     raise ValueError("invalid expert pull protocol")
                 if stage == "PullPlan":
-                    if slot != -2 or x >= 256 or y != 32-x.bit_count():
+                    if slot != -2 or x >= 256 or y != (32 if version == FLAG_PROTOCOL else 32-x.bit_count()):
                         raise ValueError("invalid pull worker plan")
                     vectors = y
                 elif stage == "DxPrefix":
@@ -826,6 +851,7 @@ def validate_dx_returns(events, *, rows, workers, assist=True, hidden=None, stri
         raise ValueError("invalid routed layout")
     tasks, dp_ready = {}, {}
     plans = {e.y for e in events if e.stage == "PullPlan"}
+    independent = any(e.stage == "FlagReset" for e in events)
     if len(plans) > 1:
         raise ValueError("inconsistent vector team")
     vectors = next(iter(plans), workers)
@@ -912,7 +938,7 @@ def validate_dx_returns(events, *, rows, workers, assist=True, hidden=None, stri
                             raise ValueError("unsupported cast-open geometry")
                         if get.start_cycle < produced[s]:
                             raise ValueError("premature cast-open home")
-                    elif get.start_cycle < released[s, c]:
+                    elif not independent and get.start_cycle < released[s, c]:
                         raise ValueError(f"premature home GetPair {s, b, c}")
     except KeyError as exc:
         raise ValueError(f"missing routed event {exc}") from exc
@@ -1013,6 +1039,14 @@ def _details(e):
     if e.path == "waves":
         return dict(args, wave=e.index + 1, offset=e.x, joined_cycles=e.y)
     args.update(x=e.x, y=e.y)
+    if e.stage in ("WeightStage", "WeightPost", "WeightConfirm"):
+        args.update(target_rank=e.x // 8, replica=e.x % 8, layer=1 if e.y else 2, qp=e.core)
+    elif e.stage in ("DwShardReduce", "DwProbe"):
+        args.update(contributor=e.x, shard=e.y, layer=2 if e.y < 112 else 1)
+    elif e.stage == "DwStage":
+        args.update(shard=e.x, target_rank=e.y)
+    elif e.stage == "LocalDwDone":
+        args.update(row=e.x, column=e.y & 65535, layer=1 if e.y >> 16 else 2)
     if e.stage in ("DxPrepare", "DxSubmit", "DxPrecast"):
         args.update(dx_precast=e.dx_precast)
     if e.dx_bank >= 0:
@@ -1132,7 +1166,7 @@ def _write_trace(path, events, protocol, origin, span_us):
         out.write('{"traceEvents":[')
         for tid in range(groups * len(TRACKS)):
             core, track = divmod(tid, len(TRACKS))
-            suffix = "AIV_0_SwiGLU" if protocol == PULL_PROTOCOL and track == 3 else TRACKS[track]
+            suffix = "AIV_0_SwiGLU" if protocol in (PULL_PROTOCOL, FLAG_PROTOCOL) and track == 3 else TRACKS[track]
             label = f"group_{core:02d}_{suffix}"
             for name, args in (("thread_name", {"name": label}), ("thread_sort_index", {"sort_index": tid})):
                 if tid or name != "thread_name":
@@ -1152,7 +1186,7 @@ def _write_trace(path, events, protocol, origin, span_us):
                 name=name,
                 cat=category,
                 pid=rank,
-                tid=e.core * len(TRACKS) + _track(e, protocol == PULL_PROTOCOL),
+                tid=e.core * len(TRACKS) + _track(e, protocol in (PULL_PROTOCOL, FLAG_PROTOCOL)),
                 ts=(e.start_cycle - origin) / CYCLES_PER_US,
                 args=args,
             )

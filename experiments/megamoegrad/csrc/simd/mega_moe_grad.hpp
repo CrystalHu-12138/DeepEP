@@ -699,6 +699,19 @@ __aicore__ inline bool pack_weight(const KernelArgs& a, const Workspace& w, cons
     uint64_t base = w.weights.address(a.local_base(), e.slot);
     auto data = e.shared ? (kDown ? a.shared_w2 : a.shared_w1) : base + (kDown ? w.expert.w2 : 0);
     auto sf = e.shared ? (kDown ? a.shared_sf2 : a.shared_sf1) : base + (kDown ? w.expert.sf2 : w.expert.sf1);
+#if MEGAMOEGRAD_DATA_FLAG
+    if (e.replica) {
+        using W = layout::Wire;
+        data = w.wire_rx.address(a.local_base(), w.bank * 8 + e.slot - e.local) + (kDown ? 0 : W::w2);
+        sf = data + (kDown ? W::n : 2 * W::n);
+        const auto end = data + (kDown ? W::w2 : W::weight - W::w2);
+        timer.begin();
+        const bool ready = asc_load_dev(get_ptr<uint32_t>(end - 4)) == 0xff000000u;
+        timer.end(timing::kWeightProbe, e.slot, !kDown, ready);
+        if (!ready) return false;
+        asc_sync_data_barrier(DSB_DDR);
+    }
+#endif
     if (!kDown && e.recompute) {
         timer.begin();
         pack<false>(data, e.wt, sf ? Format::kWeightTransposed : Format::kBfloat16Transposed, 2 * e.width, e.h, B, idx,

@@ -110,7 +110,14 @@ __aicore__ inline bool run_tile(const Expert& e, CubeQueue& queue, bool& finishe
         gemm<DX256>(a, b + t.n * mx_bytes(uint64_t(B) * depth), out, cols, depth);
     }
     timer.issue(uint32_t(t.op), e.trace_slot(), t.m, t.n);
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+    if constexpr (Timer::kEnabled) timer.begin();
+#endif
     retire(e, t);
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+    if (!e.shared && (t.op == Op::C4 || t.op == Op::C6))
+        timer.end(timing::kLocalDwDone, e.slot, t.m, t.n | (t.op == Op::C6 ? 65536u : 0u));
+#endif
     return true;
 }
 

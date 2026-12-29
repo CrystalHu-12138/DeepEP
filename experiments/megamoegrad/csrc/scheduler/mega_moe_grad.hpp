@@ -253,9 +253,9 @@ __aicore__ inline void retire(const Expert& e, Tile t)
         asc_store_dev(e.done(t.m) + e.j + t.n, 1u);
     else if (t.op == Op::C5 && !e.shared)
         asc_store_dev(e.done(t.m) + 3 * e.j + t.n, 1u);
-    else if (t.op == Op::C4 && e.replica)
+    else if (t.op == Op::C4 && e.dw_done)
         asc_store_dev(e.dw_done + t.m * e.q + t.n, 1u);
-    else if (t.op == Op::C6 && e.replica)
+    else if (t.op == Op::C6 && e.dw_done)
         asc_store_dev(e.dw_done + 2 * e.j * e.q + t.m * 2 * e.j + t.n, 1u);
 }
 

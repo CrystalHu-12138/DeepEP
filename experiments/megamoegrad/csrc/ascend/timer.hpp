@@ -83,6 +83,17 @@ enum Stage : uint32_t {
     kPullW1 = 0x10191,
     kPullPlan = 0x10192,
     kDxPrefix = 0x10193,
+    kFlagReset = 0x10194,
+    kWeightStage = 0x10195,
+    kWeightPost = 0x10196,
+    kWeightConfirm = 0x10197,
+    kWeightProbe = 0x10198,
+    kDwStage = 0x10199,
+    kDwConfirm = 0x1019a,
+    kDwShardReduce = 0x1019b,
+    kDwProbe = 0x1019c,
+    kLocalDwDone = 0x1019d,
+    kQpRelease = 0x1019e,
     kUrmaW1 = 0x10171,
     kUrmaDx = 0x10172,
     kUrmaDw1 = 0x10173,
@@ -101,7 +112,9 @@ enum Stage : uint32_t {
     kAckEarlySkip = 0x1016b,
 };
 
-#if MEGAMOEGRAD_EXPERT_PULL
+#if MEGAMOEGRAD_DATA_FLAG
+constexpr uint64_t kProtocol = 0x4d470004;
+#elif MEGAMOEGRAD_EXPERT_PULL
 constexpr uint64_t kProtocol = 0x4d470003;
 #else
 constexpr uint64_t kProtocol = 0x4d470002;

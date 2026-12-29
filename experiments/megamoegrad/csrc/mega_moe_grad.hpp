@@ -7,6 +7,50 @@
 
 namespace deep_ep::mega_moe_grad::pipeline {
 
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+// Same physical AIV0 owns the local accumulation and all remote additions
+// to k. A completed bit is private to this lane, including the final drain.
+template <typename Timer>
+__aicore__ inline bool reduce_shard(const KernelArgs& a, const Workspace& w, Timer& timer,
+                                    uint32_t idx, uint32_t k, bool final)
+{
+    using W = layout::Wire;
+    const auto base = a.local_base();
+    const auto key = idx * W::shards + k;
+    if (w.arena.reduced.load(a.scratch, key)) return false;
+    const uint32_t home = w.home_expert.load(base, idx);
+    const auto slot = w.bank * a.config.num_return_slots + idx;
+    if (!final) {
+        if (!w.confirmed.load(base, slot * W::shards + k)) return false;
+        for (uint32_t p = 0; p < idx; ++p)
+            if (w.home_expert.load(base, p) == home && !w.arena.reduced.load(a.scratch, p * W::shards + k))
+                return false;
+        Expert e(a, w, home);
+        // ZeroEmpty may still be running on AIV1. Defer those homes to Join.
+        if (!e.blocks || !Returns::dw_ready(e, k < 112 ? kDw2 : kDw1,
+                                            k < 112 ? k / 8 : (k - 112) / 4)) return false;
+    }
+    const auto src = w.grad_rx.address(base, slot) + W::offset(k);
+    timer.begin();
+    asc_sync_data_barrier(DSB_DDR);
+    const bool arrived = asc_load_dev(get_ptr<uint32_t>(src + W::size(k) + 508)) == 0xff000000u;
+    timer.end(timing::kDwProbe, home, idx, k);
+    if (!arrived) {
+        if (final) asc_atomic_or(w.status.get_ptr(base), layout::kPeerTimeout);
+        return false;
+    }
+    timer.begin();
+    const auto dst = k < 112 ? a.dw2 + 4ull * W::n * home + k * W::small
+                             : a.dw1 + 8ull * W::n * home + (k - 112) * (2 * W::small);
+    simd::add_weight(get_ptr<float>(dst), get_ptr<float>(src), W::size(k) / 4, 0, 1);
+    flush();
+    w.arena.reduced.store(a.scratch, 1u, key);
+    asc_sync_data_barrier(DSB_DDR);
+    timer.end(timing::kDwShardReduce, home, idx, k);
+    return true;
+}
+#endif
+
 // Scan shared, then up to eight replica/home pairs per window. Skip blocked slots, including a slot whose
 // final tiles are still executing on other cores. No global issue barrier.
 template <typename Queue, typename Timer>
@@ -19,6 +63,10 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
         uint32_t done = first ? 1 : 0;
         uint64_t start = asc_get_system_cycle();
         bool helped = false;
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+        uint32_t probe = 0;
+        const uint32_t candidates = a.config.accumulate_weight_grad ? 0 : 7 * w.num_contributors.load(a.local_base());
+#endif
         while (done != all(2 * count + 1) || helped) {
             bool progress = false;
             for (uint32_t i = 0; i <= 2 * count; ++i) {
@@ -65,6 +113,14 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
                 }
             }
 #endif
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+            if constexpr (__is_same(Queue, VectorQueue)) {
+                if (!progress && candidates) {
+                    progress = reduce_shard(a, w, timer, probe / 7, block_idx + 32 * (probe % 7), false);
+                    if (++probe == candidates) probe = 0;
+                }
+            }
+#endif
             if (progress)
                 start = asc_get_system_cycle();
             else if (expired(a, w, start))
@@ -88,10 +144,16 @@ __aicore__ inline void run(const KernelArgs& a, const Workspace& w, Timer& timer
 #if MEGAMOEGRAD_EXPERT_PULL
         if (asc_get_sub_block_id()) {
             communicate(a, w, timer);
+#if MEGAMOEGRAD_DATA_FLAG
+        } else {
+            post_experts(a, w, timer);
+            compute<VectorQueue>(a, w, timer);
+#else
         } else if (block_idx >= w.vectors) {
             pull_expert(a, w, timer);
         } else {
             compute<VectorQueue>(a, w, timer);
+#endif
         }
 #else
         if (asc_get_sub_block_id())
@@ -148,6 +210,20 @@ __aicore__ inline void accumulate(const KernelArgs& a, const Workspace& w, Timer
             Expert e(a, w, j == local ? 2 * local : j);
             if (!e.blocks) continue;
             uint64_t n = uint64_t(e.h) * e.width;
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+            if (!e.shared) {
+                using W = layout::Wire;
+                for (uint32_t k = core; k < W::shards; k += workers) {
+                    const auto off = (k < 112 ? k : k - 112) * W::size(k) / 4;
+                    auto dst = k < 112 ? get_ptr<float>(a.dw2) + j * n : get_ptr<float>(a.dw1) + 2 * j * n;
+                    timer.begin();
+                    simd::add_weight(dst + off, (k < 112 ? e.dw2 : e.dw1) + off, W::size(k) / 4, 0, 1);
+                    flush();
+                    timer.end(k < 112 ? timing::kAddDw2 : timing::kAddDw1, j, k);
+                }
+                continue;
+            }
+#endif
             if (e.dw1) {
                 timer.begin();
                 simd::add_weight(e.shared ? get_ptr<float>(a.shared_dw1) : get_ptr<float>(a.dw1) + 2 * j * n, e.dw1,
@@ -269,6 +345,10 @@ __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace&
         const auto writer = workspace.arena.target.load(args.scratch, idx) / config.num_local_experts;
         if (!await_returns(args, workspace, timer, kDwBase, 1u << writer, home)) return;
 #endif
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+        for (uint32_t k = core_idx; k < layout::Wire::shards; k += workers)
+            pipeline::reduce_shard(args, workspace, timer, idx, k, true);
+#else
         auto grad = workspace.dw.get_ptr(base, idx);
         timer.begin();
         simd::add_weight(get_ptr<float>(args.dw1) + home * 2 * n, grad, 2 * n, core_idx, workers);
@@ -276,6 +356,7 @@ __aicore__ inline void reduce_gradients(const KernelArgs& args, const Workspace&
         timer.begin();
         simd::add_weight(get_ptr<float>(args.dw2) + home * n, grad + 2 * n, n, core_idx, workers);
         timer.issue(timing::kReduceDw2, home, idx);
+#endif
     }
 #if MEGAMOEGRAD_URMA && !MEGAMOEGRAD_EXPERT_PULL
     if (!await_returns(args, workspace, timer, kDxBase, workspace.return_masks.load(base, 1), timing::kGlobal))

@@ -16,6 +16,12 @@ if [[ $pull == 1 && ${MEGAMOEGRAD_URMA:-0} != 1 ]]; then
   echo "MEGAMOEGRAD_EXPERT_PULL requires MEGAMOEGRAD_URMA=1" >&2
   exit 1
 fi
+flag=${MEGAMOEGRAD_DATA_FLAG:-0}
+[[ $flag =~ ^[012]$ ]] || exit 1
+if [[ $flag != 0 && ( $pull != 1 || ${MEGAMOEGRAD_ADMIT:-1} != 1 ) ]]; then
+  echo "Data flag requires EXPERT_PULL and ADMIT" >&2
+  exit 1
+fi
 extra=()
 if [[ ${MEGAMOEGRAD_URMA:-0} == 1 ]]; then
   s=${SHMEM_HOME:?set SHMEM_HOME to the runtime-matched SHMEM source root}
@@ -33,7 +39,7 @@ if [[ ${MEGAMOEGRAD_URMA:-0} == 1 ]]; then
          -I"$ASCEND_HOME_PATH/compiler/tikcpp/tikcfw/impl")
 fi
 bisheng "${extra[@]}" -DMEGAMOEGRAD_L1_SLOTS="$slots" -DMEGAMOEGRAD_DX_STRIDE="$stride" -DMEGAMOEGRAD_HOME_ACK="$ack" \
-  -DMEGAMOEGRAD_DW_QUEUE="$queue" -DMEGAMOEGRAD_EXPERT_PULL="$pull" \
+  -DMEGAMOEGRAD_DW_QUEUE="$queue" -DMEGAMOEGRAD_EXPERT_PULL="$pull" -DMEGAMOEGRAD_DATA_FLAG="$flag" \
   -x asc --npu-arch=dav-3510 -std=c++17 -O3 -fPIC -shared -Icsrc \
   -I"$ASCEND_HOME_PATH/include" csrc/backward.asc -L"$ASCEND_HOME_PATH/lib64" \
   -lascendcl -lruntime -o "${1:-libmegamoegrad.so}"
