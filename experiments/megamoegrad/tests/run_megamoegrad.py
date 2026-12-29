@@ -47,7 +47,7 @@ def parse_args(argv, world):
     parser.add_argument("--swiglu-limit", type=float)
     parser.add_argument("--skip-precision", action="store_true")
     parser.add_argument("--perf", action="store_true", help="one isolated 30-launch profile, report steps 6..30")
-    parser.add_argument("--timer-dir", type=Path, help="capture a separate 30-launch EP8 device Timer batch")
+    parser.add_argument("--timer-dir", type=Path, help="capture a separate 30-launch device Timer batch")
     parser.add_argument("--profile-dir", type=Path, default=Path("reports/megamoegrad"))
     parser.add_argument("--warmup", type=int, choices=(0,), default=0, help="operator warmups are disabled")
     parser.add_argument("--loops", type=int, choices=(0, CAPTURE_STEPS), default=0, help="--loops 30 implies --perf")
@@ -55,8 +55,8 @@ def parse_args(argv, world):
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     if args.timer_dir:
-        if world != 8 or args.perf or args.loops:
-            parser.error("--timer-dir requires EP8 and a separate invocation from profiling")
+        if not 2 <= world <= 8 or args.perf or args.loops:
+            parser.error("--timer-dir requires 2 to 8 ranks and a separate invocation from profiling")
         args.perf = True
     if not 1 <= world <= 64 or not 1 <= args.timeout <= 3600:
         parser.error("expected 1..64 ranks and timeout in [1,3600] seconds")
@@ -164,8 +164,8 @@ def create_runtime(group, cfg, timeout):
         native = require_native("USR-001")
         if (cfg.h, cfg.i, cfg.local, cfg.topk) != (3584, 1792, 8, 8):
             raise ValueError("USR-001 targets H3584 I1792 L8 K8, rebuild without URMA for other shapes")
-        if group.size() != 8 or native.next_instance_id() != 0:
-            raise RuntimeError("USR-001 requires a fresh EP8 process and SHMEM instance zero")
+        if not 2 <= group.size() <= 8 or native.next_instance_id() != 0:
+            raise RuntimeError("USR-001 requires a fresh 2 to 8 rank process and SHMEM instance zero")
     options = dict(udma_qps=qps) if qps else {}
     runtime = _MegaRuntime(group, plan.capacity, timeout=timeout, bf16=True, **options)
     if qps and getattr(runtime, "_megamoe_udma_qps", None) != qps:
@@ -317,7 +317,7 @@ def run(args, cfg, dev, group=None, runtime=None, batch=None):
             case.enqueue_batch()
         return case
     local = dict(rank=rank, rows=len(case.meta.rows))
-    if args.case == "ep":
+    if args.case == "ep" or args.flexbal:
         local["replica_experts"] = case.meta.planned_input[rank].cpu().tolist()
         local["slot_rows"] = torch.bincount(case.meta.rows[:, 0].cpu().long(), minlength=2 * cfg.local).tolist()
         local["active_replicas"] = sum(n > 0 for n in local["slot_rows"][cfg.local:])

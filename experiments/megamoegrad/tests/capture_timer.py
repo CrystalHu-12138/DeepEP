@@ -29,7 +29,7 @@ def capture(case, directory, rank):
     check(acl.aclrtMallocHost(ct.byref(host), size))
     raw = case.enqueue_timer(capacity=shape[2]-2)
     if tuple(raw.shape) != shape:
-        raise ValueError(f"unexpected EP8 Timer shape {raw.shape}")
+        raise ValueError(f"unexpected Timer shape {raw.shape}")
     check(acl.aclrtMemcpyAsync(host, size, ptr(raw.data_ptr()), size, 2, stream))
     check(acl.aclrtLaunchHostFunc(stream, finished, None))
     # Host-side export is dispatched only by the stream callback. There is

@@ -1,4 +1,4 @@
-"""Audit separate EP8 Data-as-Flag Timer captures against the precision routing snapshot."""
+"""Audit separate EP2–EP8 Data-as-Flag Timer captures against the precision routing snapshot."""
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
@@ -73,5 +73,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     ranks = json.loads(args.precision.read_text())["ranks"]
     with ProcessPoolExecutor(max_workers=8) as pool:
-        jobs = [pool.submit(audit, r, ranks, args.directory, args.output, args.step) for r in range(8)]
+        jobs = [pool.submit(audit, r, ranks, args.directory, args.output, args.step) for r in range(len(ranks))]
         print(json.dumps([job.result() for job in jobs]))

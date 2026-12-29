@@ -228,6 +228,27 @@ int main(){
                 assert(v.owner_vote.load(base,1)==(local==8 || step!=1));
             }
         }
+        // EP2 must ignore all six inactive seal records, including poisoned
+        // duplicate and length fields. Exercise both directions with L slots.
+        c.num_ranks=2;
+        for(unsigned r=0;r<2;++r){
+            c.rank_idx=r;
+            memset(gm.data(),255,gm.size());
+            memset(scratch.data(),0,scratch.size());
+            for(unsigned p=0;p<2;++p){
+                auto q=v.gathered.get_ptr(base,p);
+                memset(q,0,v.gathered.stride_bytes);
+                q->epoch=prev+1; q->released=prev; q->eligible=1; q->capacity=local;
+                for(unsigned j=0;j<local;++j) requests(q)[j]=(1-p)*local+j+1;
+            }
+            replay_routes(a,v,t,prev);
+            assert(!v.status.load(base) && v.num_contributors.load(base)==local);
+            for(unsigned j=0;j<local;++j){
+                assert(v.home_expert.load(base,j)==j && v.return_slot.load(base,j)==j);
+                assert(v.arena.target.load(a.scratch,j)==(1-r)*local+j);
+            }
+        }
+        c.num_ranks=8;
     }
 }
 """

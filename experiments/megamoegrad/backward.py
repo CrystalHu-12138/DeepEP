@@ -57,8 +57,8 @@ class WindowPlan(NamedTuple):
 def window_plan(cfg, world):
     """Query the loaded kernel before creating a runtime. No device calls."""
     qps, window = transport()
-    if qps and world != 8:
-        raise ValueError("USR-001 requires EP8")
+    if qps and not 2 <= world <= 8:
+        raise ValueError("USR-001 requires 2 to 8 ranks")
     args = _KernelArgs()
     args.config = _Config(cfg.h, cfg.i, cfg.local, cfg.capacity, cfg.topk,
                           cfg.replica_returns, 0, world, qps)
@@ -77,9 +77,9 @@ def _check_window(storage, args):
     length = storage.numel()
     if length < required:
         raise ValueError(f"mapped window is too small: {length} bytes, kernel requires {required}")
-    if qps and (args.config.num_ranks != 8 or args.config.num_aic != qps or
+    if qps and (not 2 <= args.config.num_ranks <= 8 or args.config.num_aic != qps or
                 getattr(storage, "_usr001_window", None) != (storage.data_ptr(), qps, length)):
-        raise ValueError("USR-001 requires a mapped EP8 training window and one QP per AIV0")
+        raise ValueError("USR-001 requires a mapped 2 to 8 rank training window and one QP per AIV0")
 
 
 @functools.lru_cache(maxsize=None)

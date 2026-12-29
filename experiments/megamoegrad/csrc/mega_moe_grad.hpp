@@ -245,7 +245,7 @@ __aicore__ inline void accumulate(const KernelArgs& a, const Workspace& w, Timer
 namespace deep_ep::mega_moe_grad {
 
 #if MEGAMOEGRAD_URMA
-// EP8 only. The generation vector is zeroed at runtime creation. Cells
+// Up to eight peers. The generation vector is zeroed at runtime creation. Cells
 // 0..7 retain the barrier protocol. Each typed cell has one source rank.
 constexpr uint32_t kDwBase = 8, kDxBase = 16;
 
@@ -262,13 +262,13 @@ __aicore__ inline void publish_returns(const KernelArgs& a, const Workspace& w, 
     // SyncReturns now drains local groups only. Every QP owner has already
     // quieted; neither store below certifies an unconfirmed WQE.
     timer.begin();
-    for (uint32_t p = 0; p < 8; ++p)
+    for (uint32_t p = 0; p < a.config.num_ranks; ++p)
         if (dw & (1u << p)) w.generations.store(a.peers[p], epoch, kDwBase + rank);
     asc_sync_data_barrier(DSB_DDR);
     timer.end(timing::kPublishDw, timing::kGlobal, dw, uint32_t(epoch));
 #if !MEGAMOEGRAD_EXPERT_PULL
     timer.begin();
-    for (uint32_t p = 0; p < 8; ++p)
+    for (uint32_t p = 0; p < a.config.num_ranks; ++p)
         if (dx & (1u << p)) w.generations.store(a.peers[p], epoch, kDxBase + rank);
     asc_sync_data_barrier(DSB_DDR);
     timer.end(timing::kPublishDx, timing::kGlobal, dx, uint32_t(epoch));

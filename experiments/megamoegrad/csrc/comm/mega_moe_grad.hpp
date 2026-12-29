@@ -120,11 +120,11 @@ using comm::transfer;
 __aicore__ inline bool connected(const layout::Config& c)
 {
     auto info = aclshmemi_udma_qp_info_fetch();
-    if (!info || info->qp_num != 32 || c.num_aic != 32 || c.num_ranks != 8) return false;
+    if (!info || info->qp_num != 32 || c.num_aic != 32 || (c.num_ranks < 2 || c.num_ranks > 8)) return false;
     auto table = aclshmemi_udma_active_table(info);
     if (!table->sq_ptr) return false;
     auto sq = reinterpret_cast<__gm__ aclshmemi_udma_wq_ctx_t*>(table->sq_ptr);
-    for (uint32_t pe = 0; pe < 8; ++pe) {
+    for (uint32_t pe = 0; pe < c.num_ranks; ++pe) {
         if (pe == c.rank_idx) continue;
         for (uint32_t qp = 0; qp < 32; ++qp)
             if (!sq[pe * 32 + qp].state_addr
@@ -161,7 +161,7 @@ __aicore__ inline void release_qps(const KernelArgs& a, Timer& timer)
     timer.begin();
     auto table = aclshmemi_udma_active_table(aclshmemi_udma_qp_info_fetch());
     auto sq = reinterpret_cast<__gm__ aclshmemi_udma_wq_ctx_t*>(table->sq_ptr);
-    for (uint32_t p = 0; p < 8; ++p) {
+    for (uint32_t p = 0; p < a.config.num_ranks; ++p) {
         if (p == a.config.rank_idx) continue;
         auto state = sq[p * 32 + block_idx].state_addr;
         dcci_cachelines(get_ptr<uint8_t>(state), sizeof(aclshmemi_udma_queue_state_t));
@@ -826,7 +826,12 @@ struct Returns {
                 // A whole 128-row window belongs to (peer + 2*slot + row) % 4.
                 // Compact only this group's jobs. Keep the full-width path for
                 // small grids and windows shorter than one full-grid DMA round.
-                if (a.config.num_ranks >= 4 && e.workers >= 16 && !(e.workers & 3) && e.h >= 64 * e.workers &&
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+                constexpr uint32_t minimum_ranks = 2; // wire offsets require the grouped 8/4 partition
+#else
+                constexpr uint32_t minimum_ranks = 4;
+#endif
+                if (a.config.num_ranks >= minimum_ranks && e.workers >= 16 && !(e.workers & 3) && e.h >= 64 * e.workers &&
                     2 * e.width >= 64 * e.workers) {
                     dw_shift = 2;
                     dw_first = (uint32_t(block_idx) - dw_peer - 2 * e.slot) & 3;
@@ -1363,7 +1368,7 @@ __aicore__ inline void communicate(const KernelArgs& a, const Workspace& w, Time
                         const auto epoch = w.generations.load(base, rank);
                         const auto peers = w.return_masks.load(base) & ~(1u << rank);
                         asc_sync_data_barrier(DSB_DDR);
-                        for (uint32_t p = 0; p < 8; ++p)
+                        for (uint32_t p = 0; p < a.config.num_ranks; ++p)
                             if (peers & (1u << p)) w.generations.store(a.peers[p], epoch, 16 + rank);
                         asc_sync_data_barrier(DSB_DDR);
                         timer.end(timing::kPublishDx, timing::kGlobal, peers, uint32_t(epoch));

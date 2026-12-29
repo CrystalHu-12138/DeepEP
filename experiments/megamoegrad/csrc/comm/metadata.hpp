@@ -69,7 +69,7 @@ __simt_vf__ __aicore__ __launch_bounds__(simd::kNumThreads) void vf_bind_rows(
         } else {
 #if MEGAMOEGRAD_URMA
             // First row in each source run, including unsorted/repeated runs.
-            if (num_ranks == 8 && (!i || rows[i-1].src_rank_idx != r.src_rank_idx))
+            if (num_ranks <= 8 && (!i || rows[i-1].src_rank_idx != r.src_rank_idx))
                 asc_atomic_or(destinations, 1u << r.src_rank_idx);
 #endif
             uint32_t bit = 1u << r.topk_idx;
@@ -157,7 +157,7 @@ __aicore__ inline void snapshot_plan(const KernelArgs& a, const Workspace& w, Ti
     timer.begin();
     const uint64_t vote = !status && w.owner_vote.load(base);
     const uint64_t packet = status | (vote << 32) | (uint64_t(dx) << 33);
-    for (uint32_t p = 0; p < 8; ++p)
+    for (uint32_t p = 0; p < a.config.num_ranks; ++p)
         w.generations.store(a.peers[p], packet, kPlanInbox + rank);
     asc_sync_data_barrier(DSB_DDR);
     timer.end(timing::kPlanSnapshot, timing::kGlobal, dx, status);
@@ -282,7 +282,7 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
             timer.begin();
             workspace.status.store(base, 0);
 #if MEGAMOEGRAD_ADMIT
-            for (uint32_t p = 0; p < 8; ++p) {
+            for (uint32_t p = 0; p < config.num_ranks; ++p) {
                 asc_store_dev(seal->duplicate + p, ~0u);
             }
 #endif
@@ -406,7 +406,7 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
             bind_plan(args, workspace);
             timer.end(timing::kBindPlan);
 #if MEGAMOEGRAD_URMA
-            if (config.num_ranks == 8) snapshot_plan(args, workspace, timer);
+            if (config.num_ranks <= 8) snapshot_plan(args, workspace, timer);
 #endif
         }
     }
@@ -422,7 +422,7 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
 #endif
             for (uint32_t peer_idx = 0; peer_idx < config.num_ranks; ++peer_idx) {
 #if MEGAMOEGRAD_URMA
-                if (config.num_ranks == 8) {
+                if (config.num_ranks <= 8) {
                     auto packet = workspace.generations.load(base, kPlanInbox + peer_idx);
                     status |= uint32_t(packet);
                     agreed &= uint32_t(packet >> 32) & 1u;

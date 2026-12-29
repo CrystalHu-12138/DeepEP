@@ -1,4 +1,4 @@
-// Included inside comm. Only the EP8 URMA build uses this protocol.
+// Included inside comm. Only the admitted URMA build uses this protocol.
 __aicore__ inline __gm__ uint32_t* requests(__gm__ layout::Admission* record)
 {
     return reinterpret_cast<__gm__ uint32_t*>(record + 1);
@@ -44,7 +44,7 @@ __aicore__ inline void seal_routes(const KernelArgs& a, const Workspace& w, Time
 template <class Timer>
 __aicore__ inline void gather_routes(const KernelArgs& a, const Workspace& w, Timer& timer, uint32_t bank)
 {
-    for (uint32_t peer = block_idx; peer < 8; peer += a.config.num_aic) {
+    for (uint32_t peer = block_idx; peer < a.config.num_ranks; peer += a.config.num_aic) {
         timer.begin();
         auto src = w.seals.address(a.peers[peer], bank);
         auto dst = w.gathered.address(a.local_base(), peer);
@@ -72,7 +72,7 @@ __aicore__ inline void replay_routes(const KernelArgs& a, const Workspace& w, Ti
     uint32_t status = 0, agreed = 1, dx_from = 0, dw_to = 0;
     uint32_t length[8]{}, count[8]{}, capacity[8]{};
     timer.begin();
-    for (uint32_t p = 0; p < 8; ++p) {
+    for (uint32_t p = 0; p < a.config.num_ranks; ++p) {
         auto s = w.gathered.get_ptr(base, p);
         if (asc_load_dev(&s->epoch) != previous + 1 || asc_load_dev(&s->released) != previous)
             status |= kStaleConsumer;
@@ -89,13 +89,13 @@ __aicore__ inline void replay_routes(const KernelArgs& a, const Workspace& w, Ti
     uint64_t seen = 0;
     // Reproduce every owner's order locally. No post-barrier remote
     // return_slot store may race a producer issuing its first write.
-    for (uint32_t p = 0; p < 8; ++p) {
+    for (uint32_t p = 0; p < a.config.num_ranks; ++p) {
         auto s = w.gathered.get_ptr(base, p);
         for (uint32_t j = 0; j < local; ++j) {
             const auto request = asc_load_dev(requests(s) + j);
             if (!request) continue;
             const uint32_t g = request - 1, owner = g / local;
-            if (owner >= 8 || owner == p) { status |= layout::kInvalidReplica; continue; }
+            if (owner >= a.config.num_ranks || owner == p) { status |= layout::kInvalidReplica; continue; }
             if (count[owner] >= capacity[owner]) { status |= layout::kNoReturnSlot; continue; }
             const auto idx = count[owner]++;
             if (g < 64) {
@@ -125,9 +125,9 @@ __aicore__ inline void replay_routes(const KernelArgs& a, const Workspace& w, Ti
     w.num_contributors.store(base, count[rank]);
     timer.end(timing::kBindPlan);
     timer.begin();
-    for (uint32_t p = 0; p < 8; ++p) {
+    for (uint32_t p = 0; p < a.config.num_ranks; ++p) {
         auto s = w.gathered.get_ptr(base, p);
-        for (uint32_t src = 0; src < 8; ++src) {
+        for (uint32_t src = 0; src < a.config.num_ranks; ++src) {
             const auto limit = asc_load_dev(s->limit + src);
             if (limit > length[src]) status |= layout::kInvalidRoute;
             if (asc_load_dev(s->duplicate + src) < length[src]) status |= layout::kDuplicateRoute;
