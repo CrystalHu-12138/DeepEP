@@ -55,8 +55,9 @@ Rank 7（副本 8883、8286、3350 行）最后一个 dX 最晚完成，Rank 6 �
 ```powershell
 node solve.mjs --cached
 node solve.mjs "../../megamoe"
+node solve.mjs --cached --costs=measured.json
 ```
 
-第一条命令使用归档的汇总成本，第二条直接从八个原始 CSV 重建并复算。输出包括 [每项任务成本](task-costs.json)、[72 种策略得分](policy.csv)、[完整结果](solution.json)、[逐核排程](schedule.csv)。求解代码见 [solve.mjs](solve.mjs)。
+第一条命令使用归档的汇总成本，第二条从指定历史目录下的八个原始 CSV 重建并复算。第三条用实测成本覆盖个别任务，输入为以任务名为键、正数微秒值为值的 JSON 对象。请在目录副本中校准，以保留原始评分。输出包括 [每项任务成本](task-costs.json)、[72 种策略得分](policy.csv)、[完整结果](solution.json) 和运行时生成的 `schedule.csv`。求解代码见 [solve.mjs](solve.mjs)。
 
 排程 CSV 为模型输出，保留 178274 条核上任务记录。时间零点在 Metadata 后，未包含单独汇总的末端规约。slot 16 为共享，0～7 为原始，8～15 为副本。index 为对应算子线性任务号、块号或 dW 窗号。critical_predecessor 是同 rank 上最晚约束该任务开始的任务号。脚本检查所有前驱完成时间、核资源互斥、输入行数、关键路径总长和原始事件数。policy.csv 的五个字段依次是组内槽序、向量优先级、Cube 优先级、通信优先级和槽优先或算子优先扫描方式。

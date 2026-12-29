@@ -63,6 +63,14 @@ Object.assign(tasks,{
   PullW2:M('AIV0.GetPair')*(3584*1792*33/32)/(8*2*3584*33/32)
 });
 tasks.PullW1=2*tasks.PullW2;
+const correction=process.argv.find(x=>x.startsWith('--costs='));
+if(correction){
+ const measured=JSON.parse(fs.readFileSync(correction.slice(8),'utf8'));
+ for(const [key,value] of Object.entries(measured)){
+  assert(Object.hasOwn(tasks,key)&&Number.isFinite(value)&&value>0,'invalid task cost '+key);
+  tasks[key]=value;
+ }
+}
 write('task-costs.json',tasks);
 
 // Directed acyclic graph. Each edge is a local producer-to-consumer relation.
@@ -306,4 +314,3 @@ for(const x of regret)table.push([Object.values(x.p).join('/'),round(results.fin
 fs.writeFileSync(path.join(dir,'policy.csv'),table.join('\n')+'\n');
 write('solution.json',{winner,ref,changes,robust,results,regret:regret.map(({p,maxRegret,summedRegret})=>({p,maxRegretPercent:100*maxRegret,meanRegretPercent:100*summedRegret/8}))});
 console.log('ref',ref.us,'static',changes.static.fixed.us,'critical',winner.ranks[winner.slowest]);
-
