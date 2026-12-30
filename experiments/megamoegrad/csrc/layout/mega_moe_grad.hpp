@@ -1,7 +1,15 @@
 #pragma once
 
+#ifndef MEGAMOEGRAD_QPS
+#define MEGAMOEGRAD_QPS 32
+#endif
+
 #include <cstdint>
 #include <c_api/asc_simd.h>
+
+#ifndef MEGAMOEGRAD_DX_STRIDE
+#define MEGAMOEGRAD_DX_STRIDE 1
+#endif
 
 namespace deep_ep::mega_moe_grad::layout {
 
@@ -9,7 +17,6 @@ constexpr uint32_t BLOCK_M = 256;
 constexpr uint32_t kNumMaxRanks = 64;
 constexpr uint32_t kBufferAlignmentBytes = 512;
 constexpr uint32_t kReturnLineBytes = 32;
-constexpr uint32_t kNumPairStages = 2;
 constexpr uint32_t kInvalidRoute = 1, kInvalidReplica = 2, kNoReturnSlot = 4, kDuplicateRoute = 8, kPeerTimeout = 16;
 
 struct Config {
@@ -23,6 +30,15 @@ struct Config {
 struct SourceRow {
     uint32_t slot, src_rank_idx, token_idx, topk_idx;
 };
+
+#if MEGAMOEGRAD_ADMIT
+// EP8, followed by one request word per local expert. No remote writer.
+struct Admission {
+    uint64_t epoch, released;
+    uint32_t tokens, error, eligible, capacity;
+    uint32_t limit[8], duplicate[8];
+};
+#endif
 
 struct KernelArgs {
     uint64_t x, dy, dx, dp, dw1, dw2, rows, row_prob, prob, plan, gate, shared_gate;
@@ -99,6 +115,23 @@ struct ExpertWeights {
     }
 };
 
+#if MEGAMOEGRAD_DATA_FLAG
+// EP8 H3584/I1792. The last byte is the high byte of an aligned uint32.
+struct Wire {
+    static constexpr uint32_t n = 3584 * 1792, w2 = n + n / 32 + 512, weight = 3 * (w2 - 512) + 1024;
+    // The 28-core grid uses four groups of seven for both matrices.
+    // On 32 cores retain the original eight-way W2 and four-way W1 splits.
+    static constexpr uint32_t workers = MEGAMOEGRAD_QPS, down = workers / 4, up = workers == 28 ? down : 4;
+    static constexpr uint32_t boundary = 14 * down, shards = boundary + 28 * up;
+    static constexpr uint32_t small = 128 * 3584 * 4 / down, large = 128 * 3584 * 4 / up;
+    static constexpr uint32_t dw = 12 * n + shards * 512;
+    static_assert((workers == 28 || workers == 32) && small * down == large * up);
+    __host__ __aicore__ static constexpr uint32_t size(uint32_t k) { return k < boundary ? small : large; }
+    __host__ __aicore__ static constexpr uint32_t offset(uint32_t k) {
+        return k < boundary ? 8 * n + (k + 28 * up) * 512 + k * small : (k - boundary) * (large + 512);
+    }
+};
+#endif
 struct Workspace {
     Config config;
     uint64_t next_offset = 0;
@@ -108,10 +141,12 @@ struct Workspace {
     Buffer<uint32_t> status{next_offset, 1};
     Buffer<uint32_t> error{next_offset, 1, 4, 32};
     Buffer<uint32_t> num_contributors{next_offset, 1, 4, 32};
-    Buffer<uint32_t> num_tokens{next_offset, 1, 4, 32};
-    Buffer<uint32_t> eligible{next_offset, 1, 4, 32};
+    Buffer<uint32_t> num_tokens{next_offset, 1, 32, 32};
+    // Former padding before byte 672. Vote stays immutable after SyncPlan.
+    Buffer<uint32_t> owner_vote{next_offset, 2, 4, 32};
     Buffer<uint32_t> pipelined{next_offset, 1, 4, 32};
-    Buffer<uint32_t> weight_ready{next_offset, 16, 4, 32};
+    // EP8 return dependency masks in header padding. Header offsets stay fixed.
+    Buffer<uint32_t> return_masks{next_offset, 3, 4, 32};
     Buffer<uint32_t> peer_tokens{next_offset, kNumMaxRanks, 4, 256};
     uint64_t weight_elements = uint64_t(config.hidden) * config.intermediate_hidden;
     ExpertWeights expert{weight_elements};
@@ -128,6 +163,28 @@ struct Workspace {
     Buffer<uint32_t> replica_request{next_offset, config.num_local_experts};
     Buffer<uint32_t> return_slot{next_offset, config.num_local_experts};
     Buffer<uint32_t> home_expert{next_offset, config.num_return_slots};
+    Buffer<uint32_t> weight_ready{next_offset, 2 * config.num_local_experts, 4, 32};
+
+#if MEGAMOEGRAD_URMA
+    // Registered send buffers. No remote access to private Arena.
+    Buffer<float> tx_dw{next_offset, config.num_local_experts, 12 * weight_elements};
+    Buffer<uint8_t> tx_weight{next_offset, config.num_local_experts, 3 * mx_bytes(weight_elements)};
+#if MEGAMOEGRAD_DATA_FLAG
+    Buffer<uint8_t> wire_tx{next_offset, config.num_return_slots, Wire::weight};
+    Buffer<uint8_t> wire_rx{next_offset, 2 * config.num_local_experts, Wire::weight};
+#if MEGAMOEGRAD_DATA_FLAG >= 2
+    Buffer<uint8_t> grad_tx{next_offset, config.num_local_experts, Wire::dw};
+    Buffer<uint8_t> grad_rx{next_offset, 2 * config.num_return_slots, Wire::dw};
+    Buffer<uint32_t> confirmed{next_offset, 2 * config.num_return_slots * Wire::shards, 4, 32};
+#endif
+#endif
+    Buffer<uint8_t> tx_dx{next_offset, 2 * config.num_aic, 256ull * config.hidden * 2};
+#if MEGAMOEGRAD_ADMIT
+    Buffer<uint8_t> pair_alt{next_offset, config.num_max_tokens_per_rank, pair.stride_bytes};
+    Buffer<Admission> seals{next_offset, 2, aligned(sizeof(Admission) + 4ull * config.num_local_experts, 32)};
+    Buffer<Admission> gathered{next_offset, 8, seals.stride_bytes};
+#endif
+#endif
 
     __host__ __aicore__ constexpr explicit Workspace(const Config& config) : config(config) {}
 };
@@ -136,64 +193,29 @@ struct Workspace {
 static_assert(Workspace(Config{}).generations.offset == 0);
 static_assert(Workspace(Config{}).status.offset == 512);
 static_assert(Workspace(Config{}).pipelined.offset == 672);
+static_assert(Workspace(Config{}).return_masks.offset == 704);
+static_assert(Workspace(Config{}).peer_tokens.offset == 768);
 static_assert(Workspace(Config{}).weights.offset == 1024);
-
-// The local arena is reused across routed and shared blocks. W2, W1^T
-// and W1 use the same packed bank at disjoint points of the dependency graph.
-struct LocalWorkspace {
-    uint64_t pairs, weight, d, ds, xh, xs, us, zh, zs, gate, du, u, z, dx, dp;
-    uint64_t shared_dx, partial, replica, probs;
-
-    __host__ __aicore__ LocalWorkspace(uint64_t base, const Workspace& workspace)
-    {
-        const auto& config = workspace.config;
-        const uint64_t width = config.intermediate_hidden > config.shared_intermediate_hidden
-                                   ? config.intermediate_hidden
-                                   : config.shared_intermediate_hidden;
-        const uint64_t x = BLOCK_M * uint64_t(config.hidden), y = BLOCK_M * width, w = config.hidden * width;
-        pairs = base;
-        weight = pairs + kNumPairStages * BLOCK_M * workspace.pair.stride_bytes;
-        d = weight + mx_bytes(2 * w);
-        ds = d + mx_bytes(x);
-        xh = ds + mx_bytes(x);
-        xs = xh + mx_bytes(x);
-        us = xs + mx_bytes(x);
-        zh = us + mx_bytes(y);
-        zs = zh + mx_bytes(2 * y);
-        gate = zs + mx_bytes(2 * y);
-        du = gate + 2 * y * sizeof(float);
-        u = du + y * sizeof(float);
-        z = u + y * sizeof(float);
-        dx = z + 2 * y * sizeof(float);
-        dp = dx + x * sizeof(float);
-        shared_dx = dp + BLOCK_M * kReturnLineBytes;
-        partial = shared_dx + (config.shared_intermediate_hidden
-                                   ? aligned(config.num_tokens, BLOCK_M) * config.hidden * sizeof(float)
-                                   : 0);
-        replica = partial + 3 * w * sizeof(float);
-        probs = replica + (config.num_ranks > 1 ? workspace.dw.stride_bytes : 0);
-        // The lane bitmap overlays the arena only during metadata binding.
-        const uint64_t mask_end = base + sizeof(uint32_t) * config.num_max_tokens_per_rank * config.num_ranks;
-        if (probs < mask_end) probs = mask_end;
-    }
-};
 
 }  // namespace deep_ep::mega_moe_grad::layout
 
 namespace deep_ep::mega_moe_grad {
 using layout::get_ptr;
 using layout::KernelArgs;
-using layout::LocalWorkspace;
-using layout::Workspace;
+
 }  // namespace deep_ep::mega_moe_grad
 
 namespace deep_ep::mega_moe_grad::pipeline {
 
-// The balanced grid uses 32 groups. EP size and active workers are independent.
+// Only the reference quota table depends on this model shape. One window
+// covers up to eight replica/home pairs regardless of the actual expert count.
+constexpr uint32_t kSlotsPerWindow = 8;
 constexpr uint32_t H = 3584, I = 1792, B = layout::BLOCK_M, L = 8;
-constexpr uint32_t kGridGroups = 32, kMaxGroups = 64;
+constexpr uint32_t kGridGroups = 32;
+static_assert(kSlotsPerWindow * 2 + 1 <= 32);
 constexpr uint32_t J = I / B, Q = H / B, M2 = I / 128, M1 = H / 128;
-constexpr uint32_t kShared = 2 * L, kMaxBlocks = 32, kPackShards = 8;
+constexpr uint32_t kShared = 2 * L, kPackShards = 8;
+constexpr uint32_t kDxShards = 4;
 constexpr uint32_t kWeightTiles = M2 * Q + M1 * 2 * J;
 constexpr uint32_t kBalancedBlocks = 8, kSharedBlocks = 16;
 __host__ __aicore__ constexpr uint32_t tiles(uint32_t blocks)
@@ -206,84 +228,138 @@ __host__ __aicore__ constexpr uint32_t steps(uint32_t blocks)
 }
 static_assert(16 * tiles(8) + tiles(16) == 13020 && 16 * steps(8) + steps(16) == 169344);
 static_assert(H == 2 * I && Q == 14 && J == 7 && M1 <= 32);
-static_assert(kBalancedBlocks == 8 && kMaxBlocks == kGridGroups);
 
 enum Part : uint32_t { kDw2, kDp, kDx, kDw1 };
 
-// Cube completion words have one writer each. AIV masks are only
-// synchronization metadata. They never contain numerical values.
-struct Columns {
-    uint32_t done[Q];
-};
-struct Block {
-    uint32_t arrived, packed, us, z, du[J];
-    Columns dx;
-};
-struct Slot {
-    Block block[kMaxBlocks];
-    uint32_t pairs, input, us, packed2, packed1, filled[J], dp, dx;
-    Columns dw2[M2], dw1[M1];
-};
-struct Queues {
-    Slot slot[2 * L + 1];
-    uint32_t target[layout::kNumMaxRanks * L];
-    uint32_t weights[layout::kNumMaxRanks * L][2];
-};
+using layout::aligned;
+using layout::Buffer;
+using layout::mx_bytes;
 
-// Each DW operand is block-major. Within a block every output stripe
-// stores two consecutive physical K=128 tiles, including their MX scales.
-struct Panel {
-    // A7 follows all pair readers. C5 follows all F5 readers of dU.
-    union {
-        uint8_t pair[B][2 * layout::mx_bytes(H)];
-        uint16_t wire[B][H];
-    };
-    uint8_t d[layout::mx_bytes(B * H)], ds[layout::mx_bytes(B * H)], xs[layout::mx_bytes(B * H)];
-    uint8_t us[J][layout::mx_bytes(B * B)], zh[2 * J][layout::mx_bytes(B * B)], zs[2 * J][layout::mx_bytes(B * B)];
-    union {
-        float du[B][I];
-        float dx[B][H];
-    };
-    float partial[J][B], dp[B];
-};
-struct PackedWeights {
-    uint8_t w2[layout::mx_bytes(H * I)], w1[layout::mx_bytes(2 * H * I)];
-};
-struct Gradients {
-    float dw1[H][2 * I], dw2[I][H];
-};
-struct Arena {
-    Queues queues;
-    alignas(512) PackedWeights weights[L + 1];
-    float temp[kMaxGroups][2][B * B];
-    Gradients replica[L];
-};
-static_assert(sizeof(Panel) % 512 == 0 && sizeof(Arena) % 512 == 0);
-static_assert(sizeof(Gradients) == 3 * H * I * sizeof(float));
-static_assert(sizeof(Panel::pair[0]) == layout::aligned(2 * layout::mx_bytes(H), 32));
-
-// Capacity only, also usable by the host allocator. Route positions
-// and the actual set of active experts are determined in the kernel.
 __host__ __aicore__ constexpr uint32_t blocks_for(uint32_t rows)
 {
     return (rows + B - 1) / B;
 }
 
-constexpr uint64_t capacity(const layout::Config& c)
-{
-    const uint64_t panels = uint64_t(c.num_rows) / B + 2 * L + blocks_for(c.num_tokens);
-    return sizeof(Arena) + (c.accumulate_weight_grad ? (L + 1) * sizeof(Gradients) : 0) + panels * sizeof(Panel);
-}
+// Every Cube completion word has exactly one writer. Vector completion counts
+// cover all blocks, independently of the size of a worker's local pending mask.
+struct Slot {
+    uint32_t pairs, input, us, packed2, packed1, transposed, owner;
+};
+struct Block {
+    uint32_t arrived, packed, us, z, dp, dx;
+    uint32_t claimed[kPackShards];  // AIV0 and its idle AIV1 each try a shard at most once.
+    // Each 16-core bank packs dX ownership and standalone dP reservations.
+    uint32_t row_claim[2], row_sent[2];
+#if MEGAMOEGRAD_PREP_DX && MEGAMOEGRAD_URMA_DX_BATCH
+    uint32_t prepared;  // One bit per worker, cleared by ClearQueues before SyncPlan.
+#endif
+};
 
-__host__ __aicore__ inline bool eligible(const KernelArgs& a)
-{
-    const auto& c = a.config;
-    if (!c.num_tokens || !c.num_rows) return false;
-    return c.num_aic >= kMaxBlocks && c.num_aic <= kMaxGroups && c.num_tokens <= kMaxBlocks * B &&
-           c.num_local_experts == L && c.hidden == H && c.intermediate_hidden == I &&
-           c.shared_intermediate_hidden == I && a.plan && a.row_prob && a.gate && a.shared_gate && a.shared_dw1 &&
-           a.shared_dw2;
-}
+// All panels in a slot share the same physical stride. Each Wgrad stripe
+// carries two adjacent K=128 slices. Pair and dU storage become free before A7 and C5.
+struct Panel {
+    uint64_t pair, d, ds, xs, us, zh, zs, du, partial, dp, xh, gate, end;
+
+    __host__ __aicore__ Panel(uint64_t base, uint64_t h, uint64_t width, bool recompute)
+    {
+        const uint64_t x = B * h, y = B * width;
+        pair = base;
+        d = pair + B * aligned(2 * mx_bytes(h), 32);
+        ds = d + mx_bytes(x);
+        xs = ds + mx_bytes(x);
+        us = xs + mx_bytes(x);
+        zh = us + mx_bytes(y);
+        zs = zh + mx_bytes(2 * y);
+        du = zs + mx_bytes(2 * y);
+        partial = du + (x > y ? x : y) * sizeof(float);
+        dp = partial + width * sizeof(float);
+        xh = dp + B * sizeof(float);
+        gate = xh + (recompute ? mx_bytes(x) : 0);
+        end = gate + (recompute ? 2 * y * sizeof(float) : 0);
+    }
+};
+
+// Only capacities are needed on the host. Device-side expert_start determines
+// the panel offsets and all routing decisions. Single admission scans the
+// visited bitmap during queue clearing and retires it before temp is used.
+struct Arena {
+    uint64_t next = 0;
+    uint64_t h, i, local, shared, width, slots, routed, panels, n;
+    Buffer<Slot> slot{next, slots};
+    Buffer<Block> block{next, panels};
+    Buffer<uint32_t> columns{next, panels, (3 * width + h) / B * 4};
+    Buffer<uint32_t> filled{next, slots, width / B * 4};
+#if MEGAMOEGRAD_DATA_FLAG
+    Buffer<uint32_t> qp_ready{next, 32, 4, 32};
+    Buffer<uint32_t> reduced{next, layout::Wire::shards * 64};
+    Buffer<uint32_t> dw_done{next, 2 * local, 3 * n / (128 * B) * 4};
+#else
+    Buffer<uint32_t> dw_done{next, local, 3 * n / (128 * B) * 4};
+#endif
+    Buffer<uint32_t> target, sent;
+    uint64_t control_bytes = next;
+    Buffer<float> temp;
+    Buffer<uint8_t> packed, packed_shared;
+    Buffer<float> replica, partial, partial_shared;
+    Buffer<uint8_t> data, shared_data;
+    Buffer<float> probs;
+
+    __host__ __aicore__ Arena(const KernelArgs& a, const layout::Config& c)
+        : h(c.hidden),
+          i(c.intermediate_hidden),
+          local(c.num_local_experts),
+          shared(c.shared_intermediate_hidden),
+          width(i > shared ? i : shared),
+          slots(2 * local + 1),
+          routed(uint64_t(c.num_rows) / B + (c.num_rows < 2 * local ? c.num_rows : 2 * local)),
+          panels(routed + (shared ? blocks_for(c.num_tokens) : 0)),
+          n(h * i),
+          target(next, c.num_return_slots),
+          sent(next, 2ull * c.num_return_slots),
+          temp(next, c.num_aic, 2 * B * B * sizeof(float)),
+#if MEGAMOEGRAD_DATA_FLAG
+          packed(next, 2 * local, mx_bytes(n * (a.gate ? 3 : 5))),
+#else
+          packed(next, local, mx_bytes(n * (a.gate ? 3 : 5))),
+#endif
+          packed_shared(next, shared ? 1 : 0, mx_bytes(h * shared * (a.shared_gate ? 3 : 5))),
+          replica(next, c.num_ranks > 1 ? local : 0, 3 * n * sizeof(float)),
+          partial(next, c.accumulate_weight_grad ? local : 0, 3 * n * sizeof(float)),
+          partial_shared(next, c.accumulate_weight_grad ? 1 : 0, 3 * h * shared * sizeof(float)),
+          data(next, routed, Panel(0, h, i, !a.gate).end),
+          shared_data(next, shared ? blocks_for(c.num_tokens) : 0, Panel(0, h, shared, !a.shared_gate).end),
+          probs(next, a.row_prob ? 0 : c.num_rows)
+    {
+        const uint64_t visited = uint64_t(c.num_max_tokens_per_rank) * c.num_ranks * sizeof(uint32_t);
+#if MEGAMOEGRAD_ADMIT
+        // Keep the bitmap outside [0,control_bytes) for the limit readers.
+        if (next < temp.offset + visited) next = aligned(temp.offset + visited);
+#else
+        if (probs.offset < visited) {
+            probs.offset = aligned(visited);
+            next = probs.offset + (a.row_prob ? 0 : uint64_t(c.num_rows) * sizeof(float));
+        }
+#endif
+    }
+};
+
+}  // namespace deep_ep::mega_moe_grad::pipeline
+
+namespace deep_ep::mega_moe_grad {
+struct Workspace : layout::Workspace {
+    pipeline::Arena arena;
+#if MEGAMOEGRAD_EXPERT_PULL
+    uint32_t pull_mask = 0;
+    uint32_t vectors = 0;
+    uint32_t send_begin = 0;
+    uint32_t bank = 0;
+#endif
+    bool owner_pack = false;
+    __aicore__ explicit Workspace(const KernelArgs& a) : layout::Workspace(a.config), arena(a, a.config) {}
+};
+}  // namespace deep_ep::mega_moe_grad
+
+namespace deep_ep::mega_moe_grad::pipeline {
 
 template <typename T>
 __aicore__ inline uint64_t addr(__gm__ T* p)
@@ -292,46 +368,111 @@ __aicore__ inline uint64_t addr(__gm__ T* p)
 }
 
 struct Expert {
-    uint32_t slot, first, rows, blocks, workers;
-    bool shared, replica;
+#if MEGAMOEGRAD_EXPERT_PULL
+    uint32_t vectors;
+#endif
+    uint32_t slot, local, first, rows, blocks, workers, h, width, j, q;
+    bool shared, replica, recompute;
+    uint64_t panels, stride, w2, w1, wt, flags, flag_stride;
     __gm__ Slot* state;
-    __gm__ Panel* panels;
-    __gm__ PackedWeights* packed;
+    __gm__ Block* block;
+    __gm__ uint32_t *filled, *dw_done;
     __gm__ uint16_t* gate;
-    __gm__ float* prob;
-    __gm__ float* dw1;
-    __gm__ float* dw2;
+    __gm__ float *prob, *dw1, *dw2;
 
     __aicore__ Expert(const KernelArgs& a, const Workspace& w, uint32_t s)
-        : slot(s), workers(a.config.num_aic), shared(s == kShared), replica(s >= L && s < kShared)
+        : slot(s),
+          local(a.config.num_local_experts),
+          workers(a.config.num_aic),
+          h(a.config.hidden),
+          shared(s == 2 * local),
+          replica(s >= local && s < 2 * local)
     {
-        auto arena = get_ptr<Arena>(a.scratch);
-        auto partial = reinterpret_cast<__gm__ Gradients*>(arena + 1);
-        auto data = reinterpret_cast<__gm__ Panel*>(partial + (a.config.accumulate_weight_grad ? L + 1 : 0));
+        const auto& r = w.arena;
+#if MEGAMOEGRAD_EXPERT_PULL
+        vectors = w.vectors;
+#if MEGAMOEGRAD_OVERLAP
+        if (shared) vectors = w.send_begin;
+#endif
+#endif
+        const auto base = a.scratch;
+        width = shared ? a.config.shared_intermediate_hidden : a.config.intermediate_hidden;
+        j = width / B;
+        q = h / B;
         first = shared ? 0 : w.expert_start.load(a.local_base(), s);
-        rows = shared ? a.config.num_tokens : w.expert_start.load(a.local_base(), s + 1) - first;
+        rows = shared ? (width ? a.config.num_tokens : 0) : w.expert_start.load(a.local_base(), s + 1) - first;
         blocks = blocks_for(rows);
-        // One extra panel per physical slot absorbs the unaligned tail.
-        panels = data + (shared ? 0 : blocks_for(a.config.num_tokens) + first / B + s);
-        state = &arena->queues.slot[s];
-        // H_i cannot publish its first A12 block until all communication
-        // workers have retired R_i, including both sets of dW strips.
-        packed = &arena->weights[shared ? L : s % L];
-        gate = get_ptr<uint16_t>(shared ? a.shared_gate : a.gate) + first * 2ull * I;
-        prob = shared ? nullptr : get_ptr<float>(a.row_prob) + first;
+        // Each preceding nonempty slot consumes at most one extra tail panel.
+        // Its count is bounded by both the preceding rows and the slot index.
+        uint32_t offset = shared ? 0 : first / B + (s < first ? s : first);
+        panels = shared ? r.shared_data.address(base) : r.data.address(base, offset);
+        stride = shared ? r.shared_data.stride_bytes : r.data.stride_bytes;
+        if (!shared && r.shared) offset += blocks_for(a.config.num_tokens);
+        state = r.slot.get_ptr(base, s);
+        block = r.block.get_ptr(base, offset);
+        flags = r.columns.address(base, offset);
+        flag_stride = r.columns.stride_bytes;
+        filled = r.filled.get_ptr(base, s);
+#if MEGAMOEGRAD_DATA_FLAG
+        dw_done = shared ? nullptr : r.dw_done.get_ptr(base, s);
+        w2 = shared ? r.packed_shared.address(base) : r.packed.address(base, s);
+#else
+        dw_done = replica ? r.dw_done.get_ptr(base, s - local) : nullptr;
+        w2 = shared ? r.packed_shared.address(base) : r.packed.address(base, s % local);
+#endif
+        uint64_t n = uint64_t(h) * width;
+        // Only the internal A34 replica slots change format. Original input
+        // views stay ND. The packed home survives until SyncRetire.
+        if (replica && w.owner_pack) w2 = w.weights.address(a.local_base(), s);
+        w1 = w2 + mx_bytes(n);
+        wt = w1 + mx_bytes(2 * n);
+        auto saved = shared ? a.shared_gate : a.gate;
+        recompute = !saved;
+        gate = saved ? get_ptr<uint16_t>(saved + uint64_t(first) * 4 * width) : nullptr;
+        prob = shared ? nullptr : get_ptr<float>(a.row_prob ? a.row_prob : r.probs.address(base)) + first;
         if (replica || a.config.accumulate_weight_grad) {
-            auto out = replica ? &arena->replica[s - L] : &partial[shared ? L : s];
-            dw1 = &out->dw1[0][0];
-            dw2 = &out->dw2[0][0];
+            dw1 = replica
+#if MEGAMOEGRAD_URMA
+                  ? w.tx_dw.get_ptr(a.local_base(), s - local)
+#else
+                  ? r.replica.get_ptr(base, s - local)
+#endif
+                  : shared ? r.partial_shared.get_ptr(base)
+                           : r.partial.get_ptr(base, s);
+            dw2 = dw1 + 2 * n;
         } else {
-            dw1 = get_ptr<float>(shared ? a.shared_dw1 : a.dw1 + s * 2ull * H * I * 4);
-            dw2 = get_ptr<float>(shared ? a.shared_dw2 : a.dw2 + s * 1ull * H * I * 4);
+            dw1 = get_ptr<float>(shared ? a.shared_dw1 : a.dw1 + s * 2 * n * 4);
+            dw2 = get_ptr<float>(shared ? a.shared_dw2 : a.dw2 + s * n * 4);
         }
+        if (shared && !a.shared_dw1) dw1 = nullptr;
+        if (shared && !a.shared_dw2) dw2 = nullptr;
     }
 
+    __aicore__ Panel panel(uint32_t b) const
+    {
+        return Panel(panels + b * stride, h, width, recompute);
+    }
+    __aicore__ __gm__ uint32_t* done(uint32_t b) const
+    {
+        return get_ptr<uint32_t>(flags + b * flag_stride);
+    }
+    __aicore__ int32_t trace_slot() const
+    {
+        return shared ? -1 : int32_t(slot);
+    }
     __aicore__ uint32_t count(uint32_t b) const
     {
         return rows - b * B < B ? rows - b * B : B;
+    }
+    // C5 writes a private FP32 panel, retained through SyncReturns. Both
+    // potential senders must make exactly the same staging decision.
+    __aicore__ bool stream_dx(uint32_t b) const
+    {
+        return !shared && count(b) == B && workers <= 32 && h <= 8192 && !(h % 256);
+    }
+    __aicore__ bool stride_dx(uint32_t b) const
+    {
+        return MEGAMOEGRAD_DX_STRIDE && h <= 4096 && stream_dx(b);
     }
 };
 

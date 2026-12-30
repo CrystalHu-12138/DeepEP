@@ -49,7 +49,7 @@ class Layout:
         pair = self.capacity * (2 * self.h * 33 // 32 + 31)
         returns = self.capacity * self.topk * (4 * self.h + 32)
         replicas = self.replica_returns * 12 * n
-        control = 1024 + (4 * self.local + 1 + self.replica_returns) * 4
+        control = 1024 + (6 * self.local + 1 + self.replica_returns) * 4 + 31
         return ((weights + pair + returns + replicas + control + 511) // 512 + 6) * 512
 
 
@@ -65,17 +65,21 @@ class SymBuffer:
         self.device = dev = storage.device
         if dev.type != "npu" or self.cores < 0:
             raise ValueError("expected an NPU allocation and nonnegative core count")
-        check(storage, (layout.size,), torch.uint8, dev, "storage")
+        registration = getattr(storage, "_usr001_window", None)
+        length = layout.size if registration is None else registration[2]
+        if length < layout.size or (registration is not None and registration[0] != storage.data_ptr()):
+            raise ValueError("invalid registered storage extent")
+        check(storage, (length,), torch.uint8, dev, "storage")
         check(x, (layout.capacity, layout.h), torch.bfloat16, dev, "x")
         check(indices, (layout.capacity, layout.topk), torch.int32, dev, "indices")
         check(prob, indices.shape, torch.float32, dev, "prob")
         self.peers = tuple(map(index, peers)) if peers is not None else (storage.data_ptr(),)
         if not 0 <= self.rank < len(self.peers) <= MAX_RANKS or self.peers[self.rank] != storage.data_ptr():
             raise ValueError("need 1..64 mapped windows including the local allocation")
-        if any(p <= 0 or p % 512 or p + layout.size >= 2**63 for p in self.peers):
+        if any(p <= 0 or p % 512 or p + length >= 2**63 for p in self.peers):
             raise ValueError("invalid mapped peer window or alignment")
         addresses = sorted(self.peers)
-        if any(b - a < layout.size for a, b in zip(addresses, addresses[1:])):
+        if any(b - a < length for a, b in zip(addresses, addresses[1:])):
             raise ValueError("overlapping peer windows")
 
         # Fixed forward input views only. Backward receives the base address.

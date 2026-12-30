@@ -10,9 +10,9 @@ constexpr uint16_t TILE_K = 128;
 constexpr uint32_t kL0StageBytes = 32 * 1024;
 static_assert((2 * DX_M + DW_M) * TILE_N * 4 <= 256 * 1024, "L0C overflow");
 
-enum Grad { DX, DW, DX256 };
+enum Grad { DX, DW, DX256, DW256 };
 template <Grad G>
-constexpr uint16_t kTileM = G == DW ? DW_M : (G == DX256 ? 256 : DX_M);
+constexpr uint16_t kTileM = G == DW ? DW_M : (G == DX ? DX_M : 256);
 static_assert(kTileM<DX256> * TILE_N * sizeof(float) == 256 * 1024);
 
 // One E8M0 per 32 reduction elements. Packed L1 bytes for A and B respectively:
@@ -76,14 +76,18 @@ private:
         static_assert(M % 32 == 0 && N % 32 == 0 && K0 % 32 == 0, "Unaligned NZ tile");
         static_assert(M * K0 * sizeof(A) <= kL0StageBytes && N * K0 * sizeof(B) <= kL0StageBytes, "L0 overflow");
         // A full 256-row Dgrad owns L0C until its GM FIX completes.
-        const uint32_t bank = G == DX256 ? 0 : (G == DX ? dx_slot : 2u);
+#if MEGAMOEGRAD_FIX_PAIR
+        const uint32_t bank = M == 256 ? 0 : (G == DX ? dx_slot : 2u * dx_slot);
+#else
+        const uint32_t bank = M == 256 ? 0 : (G == DX ? dx_slot : 2u);
+#endif
         auto c = reinterpret_cast<__cc__ Acc*>(bank * DX_M * N * sizeof(Acc));
 
         for (uint16_t k = 0; k < K; k += K0) {
             auto la = reinterpret_cast<__ca__ A*>(slot * kL0StageBytes);
             auto lb = reinterpret_cast<__cb__ B*>(slot * kL0StageBytes);
             kL0Empty.wait(slot);
-            if constexpr (G != DW) {
+            if constexpr (G != DW && G != DW256) {
                 asc_copy_l12l0a(la, a + k * M, 0, 0, M / 16, K0 / C0, M / 16, M / 16);
                 asc_copy_l12l0b(lb, b + k * N, 0, 0, N / 16, K0 / C0, N / 16, N / 16);
             } else {

@@ -114,6 +114,8 @@ def megamoe_backward(
 | 正向 Combine、反向 A7 和 A5 | 原 token 所在 rank 的输出贡献槽、dX 归并槽和 dP 回传槽 | 按原路由落位，消费完成后归还 |
 | 反向 A68 合并 PUT | 权重持有端的 dW1、dW2 梯度贡献槽 | 按贡献者独立存放，FP32 归约后归还 |
 
+启用 ownerpack 时，只有内部 A34 接收槽使用紧凑的 W2、W1 计算布局，每个 tile 包含 NZ 数据和配对 scale。前 L 个原始专家的输入视图、每专家跨度和对称区大小不变。后 L 个通信槽在算子执行后不可当作原始 ND 权重读取。按本次编译版本重新查询私有工作区大小。
+
 这些通信区由算子管理，无需调用方额外填入。若 `y_grad` 已由上游写入 symbuffer，可直接传入该视图。若位于普通本地 GM，F1 直接将量化结果和 scale 写入 A12 槽，无需先复制一份 BF16 的 `y_grad`。保留 `x`、`indices`、`prob` 作为输入视图是为了沿用正向接口，远端只访问各阶段实际需要的数据。
 
 共享专家的权重及 scale、两路 `gate_up_out`、`saved_metadata` 按本地使用管理。通信控制信息另设独立区域。最终输出若直接作为远端写入落点，其对应视图也必须映射到 symbuffer。
@@ -133,4 +135,5 @@ def megamoe_backward(
 - 默认 indices、路由计划及 MXFP8 scale 为不可训练信息。若启用可训练量化系数，需要另行定义量化梯度和对应的输出。
 - 默认不含 bias、独立共享门控和 dropout，因此无需为这些功能增加参数。
 - `accumulate_weight_grad=False` 时，无有效贡献的权重梯度区域写零。为真时保持该区域原值。`x_grad` 与 `prob_grad` 始终覆盖写。
-- `timer=False` 时结果直接写入输出缓冲。`timer=True` 时建议额外返回计时句柄，由调用方在需要时读取，避免算子内部为计时强制同步。
+- `timer=False` 直接写输出，`timer=True` 返回一对 NPU Event。传入 `timer=traces[i]` 时使用 [Kernel Timer](README.md#核内-timer)，时间戳写入当前 rank 预分配的设备张量并返回 None，接口不回读、不等待。
+- `allocate_timer(symbuffer, capacity=4096, steps=1)` 返回连续 INT64 张量，形状为 `[steps, 3 * num_aic, capacity + 2, 4]`。每次启动传一个不同切片，禁止与输入或输出重叠。每个核的前两行保存协议版本、实际事件数、起止 cycle、rank、核编号、执行路径和状态。容量按每核每次启动计算，溢出时保留实际计数，解析器拒绝截断的记录。

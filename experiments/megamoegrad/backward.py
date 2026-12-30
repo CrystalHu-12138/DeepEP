@@ -2,6 +2,7 @@
 import ctypes as ct
 import functools
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 
@@ -32,11 +33,62 @@ class _KernelArgs(ct.Structure):
     ] + [("peers", ct.c_uint64 * MAX_RANKS), ("config", _Config)]
 
 
-@functools.lru_cache(maxsize=None)
-def _launcher(device):
+@functools.lru_cache(maxsize=1)
+def transport():
     lib = ct.CDLL(str(Path(__file__).with_name("libmegamoegrad.so")))
-    fn = lib.megamoegrad_launch
-    fn.argtypes = [ct.c_void_p, ct.POINTER(_KernelArgs)]
+    qps = lib.megamoegrad_urma_qps()
+    window = lib.megamoegrad_window_bytes
+    window.argtypes, window.restype = [ct.POINTER(_KernelArgs)], ct.c_uint64
+    return qps, window
+
+
+class WindowPlan(NamedTuple):
+    layout_bytes: int
+    qps: int
+    length: int
+    capacity: int
+
+    def mapped_length(self, base, layout_bytes):
+        if layout_bytes != self.layout_bytes or self.length + (-base % 512) > self.capacity:
+            raise ValueError("mapped_window layout or allocation does not cover the aligned window")
+        return self.length
+
+
+def window_plan(cfg, world):
+    """Query the loaded kernel before creating a runtime. No device calls."""
+    qps, window = transport()
+    if qps and not 2 <= world <= 8:
+        raise ValueError("USR-001 requires 2 to 8 ranks")
+    args = _KernelArgs()
+    args.config = _Config(cfg.h, cfg.i, cfg.local, cfg.capacity, cfg.topk,
+                          cfg.replica_returns, 0, world, qps)
+    required = window(ct.byref(args))
+    length = max(cfg.size, required)
+    unit = 2 << 20
+    capacity = (length + 511 + unit - 1) // unit * unit
+    if not required or capacity >= 2**63:
+        raise OverflowError("invalid symmetric window size")
+    return WindowPlan(cfg.size, qps, length, capacity)
+
+
+def _check_window(storage, args):
+    qps, window = transport()
+    required = window(ct.byref(args))
+    length = storage.numel()
+    if length < required:
+        raise ValueError(f"mapped window is too small: {length} bytes, kernel requires {required}")
+    if qps and (not 2 <= args.config.num_ranks <= 8 or args.config.num_aic != qps or
+                getattr(storage, "_usr001_window", None) != (storage.data_ptr(), qps, length)):
+        raise ValueError("USR-001 requires a mapped 2 to 8 rank training window and one QP per AIV0")
+
+
+@functools.lru_cache(maxsize=None)
+def _launcher(device, timed=False):
+    lib = ct.CDLL(str(Path(__file__).with_name("libmegamoegrad.so")))
+    fn = getattr(lib, "megamoegrad_launch_timed", None) if timed else lib.megamoegrad_launch
+    if fn is None:
+        raise RuntimeError("Rebuild libmegamoegrad.so with bash build.sh for kernel timing")
+    fn.argtypes = [ct.c_void_p, ct.POINTER(_KernelArgs)] + ([ct.c_uint64, ct.c_uint32] if timed else [])
     fn.restype = ct.c_int
     capacity = getattr(lib, "megamoegrad_workspace_bytes", None)
     if capacity is None:
@@ -47,6 +99,17 @@ def _launcher(device):
     if cores <= 0:
         raise RuntimeError(f"cannot query Cube core count on {device} ({cores})")
     return fn, cores, capacity
+
+
+def allocate_timer(symbuffer, capacity=4096, *, steps=1):
+    """One independent trace per launch. Pass traces[i] as timer= to megamoe_backward."""
+    if type(capacity) is not int or not 0 < capacity < 2**32 or type(steps) is not int or steps < 1:
+        raise ValueError("expected positive steps and uint32 timer capacity")
+    _, available, _ = _launcher(symbuffer.device, True)
+    cores = symbuffer.cores or available
+    if cores > available:
+        raise ValueError("invalid timer core count")
+    return torch.zeros((steps, 3 * cores, capacity + 2, 4), device=symbuffer.device, dtype=torch.int64)
 
 
 def _shared(b, weights, grads):
@@ -65,13 +128,11 @@ def _shared(b, weights, grads):
     return mid
 
 
-@torch.no_grad()
-def megamoe_backward(symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, saved_metadata, *,
-                     shared_l1_weight_grad=None, shared_l2_weight_grad=None,
-                     gate_up_out=None, shared_gate_up_out=None, shared_l1_weight=None,
-                     shared_l2_weight=None, shared_l1_weight_sf=None, shared_l2_weight_sf=None,
-                     accumulate_weight_grad=False, timer=False):
-    """One asynchronous launch. Device input errors are reported in symbuffer.status."""
+def _prepare(symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, saved_metadata, *,
+             shared_l1_weight_grad=None, shared_l2_weight_grad=None,
+             gate_up_out=None, shared_gate_up_out=None, shared_l1_weight=None,
+             shared_l2_weight=None, shared_l1_weight_sf=None, shared_l2_weight_sf=None,
+             accumulate_weight_grad=False, trace=None):
     b, meta = symbuffer, saved_metadata
     if (b is not meta.buffer or b.x is not meta.versions[0][0] or b.storage is not meta.versions[1][0]
             or b.prob is not meta.versions[2][0] or any(v._version != version for v, version in meta.versions)):
@@ -104,7 +165,7 @@ def megamoe_backward(symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, sav
              meta.planned_input, gate_up_out, shared_gate_up_out, *sw)
     ranges = [(x.data_ptr(), x.data_ptr() + x.numel() * x.element_size())
               for x in views if x is not None and x.numel()]
-    for out in outputs:
+    for out in (*outputs, trace):
         if out is None or not out.numel():
             continue
         begin = out.data_ptr()
@@ -114,9 +175,13 @@ def megamoe_backward(symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, sav
         ranges.append((begin, end_ptr))
 
     with torch.npu.device(dev):
-        launch, available, workspace_bytes = _launcher(dev)
+        launch, available, workspace_bytes = _launcher(dev, trace is not None)
         if b.cores > available:
             raise ValueError(f"requested {b.cores} groups, device has {available}")
+        if trace is not None:
+            if trace.ndim != 3 or not 2 < trace.shape[1] < 2**32 + 2:
+                raise ValueError("expected one timer slice with nonzero uint32 capacity")
+            check(trace, (3 * (b.cores or available), trace.shape[1], 4), torch.int64, dev, "timer")
         tensors = (b.x, y_grad, x_grad, prob_grad, w1_grad, w2_grad, meta.rows, meta.row_prob,
                    b.prob, meta.planned_input, gate_up_out, shared_gate_up_out, *sw, *sg)
         config = _Config(
@@ -127,18 +192,46 @@ def megamoe_backward(symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, sav
             *(x.data_ptr() if x is not None else 0 for x in tensors), 0,
             (ct.c_uint64 * MAX_RANKS)(*b.peers), config,
         )
+        _check_window(b.storage, args)
         size = workspace_bytes(ct.byref(args))
         workspace = torch.empty(size, dtype=torch.uint8, device=dev)
         args.scratch = workspace.data_ptr()
-        if timer:
+        return launch, args, workspace, outputs
+
+
+def _submit(launch, stream, args, outputs, trace):
+    extra = () if trace is None else (trace.data_ptr(), trace.shape[1] - 2)
+    status = launch(stream, ct.byref(args), *extra)
+    if status:
+        raise RuntimeError(f"MegaMoEGrad launch failed with ACL error {status}")
+    for out in (*outputs, trace):
+        if out is not None:
+            torch.autograd.graph.increment_version(out)
+
+
+@torch.no_grad()
+def megamoe_backward(symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, saved_metadata, *,
+                     shared_l1_weight_grad=None, shared_l2_weight_grad=None,
+                     gate_up_out=None, shared_gate_up_out=None, shared_l1_weight=None,
+                     shared_l2_weight=None, shared_l1_weight_sf=None, shared_l2_weight_sf=None,
+                     accumulate_weight_grad=False, timer=False):
+    """One asynchronous launch. timer=True returns Events, timer=trace writes device timestamps."""
+    if not isinstance(timer, (bool, torch.Tensor)):
+        raise TypeError("timer must be a bool or one slice of allocate_timer()")
+    trace = timer if isinstance(timer, torch.Tensor) else None
+    launch, args, _workspace, outputs = _prepare(
+        symbuffer, y_grad, x_grad, prob_grad, w1_grad, w2_grad, saved_metadata,
+        shared_l1_weight_grad=shared_l1_weight_grad, shared_l2_weight_grad=shared_l2_weight_grad,
+        gate_up_out=gate_up_out, shared_gate_up_out=shared_gate_up_out, shared_l1_weight=shared_l1_weight,
+        shared_l2_weight=shared_l2_weight, shared_l1_weight_sf=shared_l1_weight_sf,
+        shared_l2_weight_sf=shared_l2_weight_sf,
+        accumulate_weight_grad=accumulate_weight_grad, trace=trace,
+    )
+    with torch.npu.device(symbuffer.device):
+        if timer is True:
             start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
             start.record()
-        status = launch(torch.npu.current_stream(dev).npu_stream, ct.byref(args))
-        if status:
-            raise RuntimeError(f"MegaMoEGrad launch failed with ACL error {status}")
-        for out in outputs:
-            if out is not None:
-                torch.autograd.graph.increment_version(out)
-        if timer:
+        _submit(launch, torch.npu.current_stream(symbuffer.device).npu_stream, args, outputs, trace)
+        if timer is True:
             end.record()
             return start, end

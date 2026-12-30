@@ -5,15 +5,10 @@ from typing import Callable
 
 import torch
 
-from experiments.megamoegrad import SavedMetadata, SymBuffer, megamoe_backward, save_metadata
-from .reference import make_batch, mx, reference, saved_gate, shared_weights, weight_pair
-
-
-def expect_pipeline(cfg, tables):
-    """Test fixtures bind 32 groups and only publish active replica assignments."""
-    if (cfg.h, cfg.i, cfg.local) != (3584, 1792, 8) or cfg.capacity > 8192:
-        return False
-    return all(len(rows) > 0 and torch.bincount(rows[:, 0].long()).max().item() <= 8192 for rows in tables)
+from experiments.megamoegrad import SavedMetadata, SymBuffer, allocate_timer, megamoe_backward, save_metadata
+from experiments.megamoegrad.backward import _prepare, _submit
+from experiments.megamoegrad.timer import CAPTURE_STEPS
+from .reference import batch_weights, make_batch, mx, reference, saved_gate, shared_weights
 
 
 @dataclass
@@ -22,7 +17,7 @@ class DeviceCase:
     dy: torch.Tensor
     inputs: dict
     check: Callable | None
-    pipelined: bool = False
+    used_pipeline: bool = False
 
     def outputs(self, accumulate):
         b = self.meta.buffer
@@ -41,12 +36,13 @@ class DeviceCase:
             result.update(shared_dw1=weight(cfg.h, 2 * cfg.i), shared_dw2=weight(cfg.i, cfg.h))
         return result
 
-    def launch(self, out, accumulate, barrier, timer=False):
+    def launch(self, out, accumulate, barrier):
+        """Synchronous correctness check only. Performance runs use enqueue_batch."""
         b = self.meta.buffer
         # No rank enters the kernel while another is still computing its CPU oracle.
         torch.npu.synchronize()
         barrier()
-        events = megamoe_backward(
+        megamoe_backward(
             b,
             self.dy,
             out["dx"],
@@ -57,18 +53,13 @@ class DeviceCase:
             shared_l1_weight_grad=out.get("shared_dw1"),
             shared_l2_weight_grad=out.get("shared_dw2"),
             accumulate_weight_grad=accumulate,
-            timer=timer,
             **self.inputs,
         )
         torch.npu.synchronize()
         status, pipelined = b.status.item(), b.used_pipeline.item()
-        if status or pipelined != int(self.pipelined):
-            raise AssertionError(
-                f"rank={b.rank} status={status} used_pipeline={pipelined}, expected {int(self.pipelined)}"
-            )
-        if timer:
-            start, end = events
-            return start.elapsed_time(end) * 1000  # microseconds
+        self.used_pipeline = pipelined == 1
+        if status or not self.used_pipeline:
+            raise AssertionError(f"rank={b.rank} status={status} used_pipeline={pipelined}, expected 1")
 
     def validate(self, barrier):
         if self.check is None:
@@ -81,17 +72,58 @@ class DeviceCase:
             self.launch(again, accumulate, barrier)
             for name, value in first.items():
                 if not torch.equal(value.view(torch.uint8), again[name].view(torch.uint8)):
+                    a,b = value.cpu(),again[name].cpu()
+                    diff = (a != b).nonzero()
+                    indices = tuple(diff[:8].T)
+                    print(f"rank={self.meta.buffer.rank} mismatch {name} {len(diff)} {diff[:8].tolist()} first={a[indices].tolist()} again={b[indices].tolist()}",flush=True)
                     raise AssertionError(f"rank={self.meta.buffer.rank} {mode} {name} is not bitwise repeatable")
             del again
             report[mode] = self.check(first, accumulate)
             del first
         return report
 
-    def measure(self, barrier, warmup, loops):
-        out = self.outputs(False)
-        for _ in range(warmup):
-            self.launch(out, False, barrier)
-        return [self.launch(out, False, barrier, timer=True) for _ in range(loops)]
+    def enqueue_timer(self, group=None, *, capacity=4096):
+        return self.enqueue_batch(group, timer_capacity=capacity)
+
+    @torch.no_grad()
+    def enqueue_batch(self, group=None, *, timer_capacity=None):
+        """Queue one fixed window. Only the diagnostic variant writes device traces."""
+        import torch.distributed as dist
+
+        b = self.meta.buffer
+        if dist.get_world_size(group) != len(b.peers) or dist.get_rank(group) != b.rank:
+            raise ValueError("the HCCL group must match the symmetric window")
+        with torch.npu.device(b.device):
+            out = self.outputs(False)
+            traces = None if timer_capacity is None else allocate_timer(b, timer_capacity, steps=CAPTURE_STEPS)
+            slices = (None,) * CAPTURE_STEPS if traces is None else traces.unbind()
+            launch, args, workspace, outputs = _prepare(
+                b,
+                self.dy,
+                out["dx"],
+                out["dp"],
+                out["dw1"],
+                out["dw2"],
+                self.meta,
+                shared_l1_weight_grad=out.get("shared_dw1"),
+                shared_l2_weight_grad=out.get("shared_dw2"),
+                trace=slices[0],
+                **self.inputs,
+            )
+            stream = torch.npu.current_stream(b.device).npu_stream
+            token = torch.ones(128, dtype=torch.float32, device=b.device)
+            x = torch.zeros((20000, 30000), dtype=torch.float32, device=b.device)
+            buf = torch.empty_like(x)
+            # Keep all resources alive until the last submission. No wait(), event
+            # recording, status readback, profiler step or trailing synchronization.
+            self._batch_resources = (workspace, outputs, traces, token, x, buf)
+            self._collective = dist.all_reduce(token, group=group, async_op=True)
+            torch.npu.synchronize()
+            for _ in range(20):
+                torch.exp(x, out=buf)
+            for trace in slices:
+                _submit(launch, stream, args, outputs, trace)
+            return traces
 
 
 def error_metrics(name, actual, target):
@@ -110,10 +142,10 @@ def error_metrics(name, actual, target):
     return dict(max_abs=delta.abs().max().item(), rel_l2=(delta.norm() / b.norm().clamp_min(1e-12)).item())
 
 
-def prepare_random(cfg, rank, storage, peers, args, ids=None):
+def prepare_random(cfg, rank, storage, peers, args, ids=None, *, batch=None):
     world, dev = len(peers), storage.device
-    batch = make_batch(cfg, world, args.routing_mode, args.seed, args.flexbal, ids)
-    pipelined = args.save_gmm1_output == "bf16" and args.save_shared_gate_up and expect_pipeline(cfg, batch.rows)
+    if batch is None:
+        batch = make_batch(cfg, world, args.routing_mode, args.seed, args.flexbal, ids)
     x = batch.x[rank].to(dev)
     buf = SymBuffer(
         cfg,
@@ -123,10 +155,9 @@ def prepare_random(cfg, rank, storage, peers, args, ids=None):
         batch.prob[rank].to(dev),
         rank=rank,
         peers=peers,
-        cores=32 if pipelined else 0,
     )
     for slot in range(cfg.local):
-        weights = weight_pair(cfg.h, cfg.i, args.seed + 100 + rank * cfg.local + slot)
+        weights = batch_weights(batch, cfg, rank, slot)
         for (w, sf), (_, data, scale) in zip(((buf.w1, buf.scale_1), (buf.w2, buf.scale_2)), weights):
             w[slot].copy_(data)
             sf[slot].copy_(scale)
@@ -158,8 +189,8 @@ def prepare_random(cfg, rank, storage, peers, args, ids=None):
     )
 
     if args.skip_precision:
-        return DeviceCase(meta, batch.dy[rank].to(dev), inputs, None, pipelined=pipelined)
-    expected = reference(batch, cfg, rank, shared=shared, limit=meta.activation_clamp, pipelined=pipelined)
+        return DeviceCase(meta, batch.dy[rank].to(dev), inputs, None)
+    expected = reference(batch, cfg, rank, shared=shared, limit=meta.activation_clamp)
     dropped = batch.ids[rank] < 0
     empty = torch.bincount(batch.ids[batch.ids >= 0].long(), minlength=world * cfg.local).view(world, -1)[rank] == 0
 
@@ -175,4 +206,4 @@ def prepare_random(cfg, rank, storage, peers, args, ids=None):
                 raise AssertionError(f"empty expert changed {name}")
         return result
 
-    return DeviceCase(meta, batch.dy[rank].to(dev), inputs, check, pipelined=pipelined)
+    return DeviceCase(meta, batch.dy[rank].to(dev), inputs, check)
