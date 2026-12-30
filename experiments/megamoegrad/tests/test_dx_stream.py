@@ -83,8 +83,15 @@ int main() {
         output=got.data();
         writes.assign(got.size(),0);
         for(block_idx=0;block_idx<e.workers;++block_idx) {
-            if(paired) stream_dx_rows<2>(a,w,e,1,joint ? uint64_t(prob.data()) : 0);
-            else stream_dx_rows<1>(a,w,e,1,joint ? uint64_t(prob.data()) : 0);
+            DxRouteCache cache{};
+            auto saved=e.workers>=28 ? &cache : nullptr;
+            if(paired) stream_dx_rows<2>(a,w,e,1,joint ? uint64_t(prob.data()) : 0,(int*)nullptr,0,saved);
+            else stream_dx_rows<1>(a,w,e,1,joint ? uint64_t(prob.data()) : 0,(int*)nullptr,0,saved);
+            if(saved) for(unsigned r=block_idx;r<B;r+=e.workers) {
+                unsigned index=(r*71+37)%B;
+                assert(saved->peer[r/e.workers]==index/32);
+                assert(saved->route[r/e.workers]==index%32);
+            }
             for(auto ev:{kUbEmpty,kInputFull,kOutputFull}) for(bool bit:ev.set) assert(!bit);
         }
         for(unsigned r=0;r<B;++r) {
@@ -146,9 +153,14 @@ class StreamTest(unittest.TestCase):
         helpers = source[source.index("__simt_callee__") : source.index("// Smallest power")]
         convert = source[source.index("__simd_vf__ inline void vf_dx_block") : source.index("// AIV1 owns this UB")]
         comm = (ROOT / "csrc/comm/mega_moe_grad.hpp").read_text()
-        body = comm[comm.index("template <uint32_t Rows,") : comm.index("template <bool Timed = true>")]
-        body = body.replace("*>(16384 + slot", "*>(ub + 16384 + slot")
-        code = MOCK + "namespace simd {\n" + helpers + "}\n" + TYPES + convert + body + CHECK
+        body = comm[comm.index("struct DxRouteCache") : comm.index("template <bool Timed = true,")]
+        body = body.replace("*>(16384 + ", "*>(ub + 16384 + ")
+        code = "#define MEGAMOEGRAD_REUSE_ROUTES 1\n" + MOCK + "namespace simd {\n" + helpers + "}\n" + TYPES + convert + body + CHECK
+        for prefetch in (0, 1):
+            with self.subTest(prefetch=prefetch):
+                self.run_stream(f"#define MEGAMOEGRAD_DX_PREFETCH {prefetch}\n" + code)
+
+    def run_stream(self, code):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "stream"
             subprocess.run(

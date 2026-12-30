@@ -287,7 +287,11 @@ class ActivationTest(unittest.TestCase):
     def test_saved_grad_simd_bitwise(self):
         self.run_check(CHECK_GRAD, SIMD + GRAD_MOCK, grad=True)
 
-    def run_check(self, check, mock="", grad=False):
+    def test_gate_dma_bitwise(self):
+        self.run_check(CHECK_SIMD, SIMD, gate_dma=True)
+        self.run_check(CHECK_GRAD, SIMD + GRAD_MOCK, grad=True, gate_dma=True)
+
+    def run_check(self, check, mock="", grad=False, gate_dma=False):
         src = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
         helpers = src[src.index("__simt_callee__") : src.index("// Smallest power")]
         stripe = src[src.index("// U1 has no dU") : src.index("void vf_cast_dx")]
@@ -314,6 +318,7 @@ class ActivationTest(unittest.TestCase):
             subprocess.run(
                 [
                     "c++",
+                    f"-DMEGAMOEGRAD_GATE_DMA={int(gate_dma)}",
                     "-I",
                     ROOT / "tests",
                     "-std=c++17",

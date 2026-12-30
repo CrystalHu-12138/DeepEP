@@ -57,7 +57,7 @@ namespace simd {
         assert(depth == (lines == H || lines == I ? H : w1 ? 1024 : 256) && core < workers);
         busy = simd_path = true;
     }
-    void pack_bf16_tokens(uint16_t* x, uint8_t*, unsigned, unsigned, unsigned) {
+    void pack_bf16_tokens(uint16_t* x, uint8_t*, unsigned, unsigned, unsigned, bool = false) {
         assert(uint64_t(x) == original_x);
         busy = simd_path = true;
     }
@@ -68,6 +68,7 @@ namespace simd {
     }
 }
 struct PackTimer {
+    static constexpr bool kEnabled = true;
     bool full;
     std::vector<unsigned> stages;
     void begin() { assert(!busy); }
@@ -202,9 +203,9 @@ void dispatch(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned
     if (e.replica) std::fill_n(e.dw_done, 6 * e.q * e.j, 1u);
     timer.end(timing::kGetPair, e.slot, b, e.count(b));
 }
-template<bool Timed = true>
+template<bool Timed = true, typename Clock = void>
 uint32_t send(const KernelArgs& a, const Workspace& w, const Expert& e, unsigned part, unsigned i,
-          unsigned, unsigned shift, unsigned* next, bool joint = false) {
+          unsigned, unsigned shift, unsigned* next, bool joint = false, Clock* = nullptr) {
     if (next) {
         assert((part == kDw1 || part == kDw2) && shift == 2 && e.replica && (*next != 2) == pipe_live);
         *next = 1;
@@ -1338,6 +1339,63 @@ int main() {
 
 
 class PipelineTest(unittest.TestCase):
+    def test_wide_grid_32(self):
+        # Run the production picker and retirement code for every routed slot.
+        check = CHECK.split("// Keep each pack busy")[0] + """
+int main() {
+    unsigned counts[32]{};
+    for (unsigned slot = 0; slot < 16; ++slot) {
+        KernelArgs a{};
+        auto& c = a.config;
+        c.hidden = 3584;
+        c.intermediate_hidden = 1792;
+        c.num_local_experts = 8;
+        c.num_rows = c.num_tokens = c.num_max_tokens_per_rank = 2048;
+        c.num_aic = 32;
+        c.num_ranks = 2;
+        a.gate = 512;
+        a.dw1 = a.dw2 = 512;
+        Workspace w(a);
+        std::vector<uint32_t> control(w.arena.control_bytes / 4);
+        std::vector<uint32_t> starts(17);
+        starts[slot + 1] = 2048;
+        a.scratch = uint64_t(control.data());
+        a.peers[0] = uint64_t(starts.data()) - w.expert_start.offset;
+        Expert e(a, w, slot);
+        assert(wide_wgrad(e) && e.blocks == 8);
+        e.state->input = e.state->us = e.blocks;
+        for (unsigned j = 0; j < e.j; ++j) e.filled[j] = e.blocks;
+        for (block_idx = 0; block_idx < 32; ++block_idx) {
+            CubeQueue queue;
+            Tile t{};
+            bool done = false;
+            while (queue.pick(e, t, done)) {
+                assert(t.op == Op::C4 || t.op == Op::C6);
+                unsigned offset = t.op == Op::C4 ? 0 : 196;
+                assert(t.m % 2 == 0 && t.m < (offset ? 28 : 14) && t.n < 14);
+                auto flag = e.dw_done + offset + t.m * 14 + t.n;
+                assert(!flag[0] && !flag[14]);
+                retire(e, t);
+                assert(flag[0] && flag[14]);
+                ++counts[block_idx];
+            }
+        }
+        assert(complete(e.dw_done, 588));
+    }
+    for (auto n : counts) assert(n == 147);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "c_api").mkdir()
+            (root / "c_api/asc_simd.h").write_text(MOCK)
+            exe = root / "wide"
+            subprocess.run(["c++", "-std=c++17", "-DMEGAMOEGRAD_QPS=32", "-DMEGAMOEGRAD_WIDE_DW=1",
+                            "-DMEGAMOEGRAD_DATA_FLAG=2",
+                            "-I", tmp, "-I", ROOT / "csrc", "-x", "c++", "-", "-o", exe],
+                           input=check, text=True, check=True)
+            subprocess.run([exe], check=True, timeout=15)
+
     def test_scheduler(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1363,7 +1421,10 @@ class PipelineTest(unittest.TestCase):
             check = check.replace("// VECTOR_QUEUE", source[start : source.index("\n};", start) + 3])
             kernel = (ROOT / "csrc/mega_moe_grad.hpp").read_text()
             start = kernel.index("template <typename Queue, typename Timer>")
-            check = check.replace("// COMPUTE", kernel[start : kernel.index("\n}", start) + 2])
+            gemm = (ROOT / "csrc/ascend/gemm.hpp").read_text()
+            pos = gemm.index("struct PendingFix {")
+            pending = gemm[pos:gemm.index("\n};", pos)+3]
+            check = check.replace("// COMPUTE", pending + "\n" + kernel[start : kernel.index("\n}", start) + 2])
             exe = root / "queue"
             for ack, queue in ((0, 1), (1, 1), (1, 0)):
                 subprocess.run(

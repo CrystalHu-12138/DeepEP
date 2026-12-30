@@ -16,12 +16,24 @@ PULL_PROTOCOL = 0x4D470003
 FLAG_PROTOCOL = 0x4D470004
 ISSUE = 1 << 31
 PANEL_SIMD = 1 << 31  # In the worker or block coordinate of MakePair and the input/U/Z packs.
+GATE_DMA = 1 << 28
+GRAD_PHASE_SHIFT = 26
 ACTIVATION_SIMD = 1 << 30  # Activation and ActivationGrad. Bit 31 denotes legacy unrolled SIMT.
 GRAD8 = 1 << 29  # Eight-row SIMD ActivationGrad with a separately timed GradDot.
 INPUT_PACKS = ("PackX", "PackDy", "PackXTokens", "PackDyTokens")
 PACK_ASSIST = 1 << 30  # Routed input shard won by idle AIV1.
 DX_ASSIST = 1 << 30  # Routed PutDx won by idle AIV1.
 CAST_OPEN = 1 << 30  # GetPair admitted by completed replica casts and reductions.
+BATCH_GET = 1 << 29
+LEAD_C3 = 1 << 28
+SECOND_C3 = 1 << 21
+ROTATE_PACK = 1 << 28
+WIDE_WGRAD = 1 << 27
+ROW_WGRAD = 1 << 26
+PAIRED_K = 1 << 25
+FIX_ONLY = 1 << 24
+UNROLLED_RING = 1 << 23
+DEFERRED_DGRAD = 1 << 22
 DX_STREAM = 1 << 28
 DX_STRIDE = 1 << 27
 JOINT_DP = 1 << 29  # One PutDx completion also covers the matching FP32 dP stripe.
@@ -46,9 +58,9 @@ TRACKS = (
 )
 WEIGHT_DW_TRACK = {lane: TRACKS.index(f"AIV_{i}_Weight_dW") for i, lane in enumerate(LANES[1:])}
 WEIGHT_DW_STAGES = {
-    "FlagReset", "WeightStage", "WeightPost", "WeightConfirm", "WeightProbe",
-    "DwStage", "DwConfirm", "DwShardReduce", "DwProbe", "LocalDwDone", "QpRelease",
-    "PullW1", "PullW2",
+    "FlagReset", "WeightStage", "WeightPost", "WeightScalePost", "WeightConfirm", "WeightProbe",
+    "DwStage", "DwConfirm", "DwShardReduce", "DwProbe", "LocalDwDone", "QpRelease", "DwOverlap",
+    "PullW1", "PullW2", "DwSweep",
     "OwnerTileW1", "OwnerTileW2", "OwnerDrainW1", "OwnerDrainW2",
     "OwnerPublishW1", "OwnerPublishW2", "SendW1", "SendW2", "AcceptW1", "AcceptW2",
     "UrmaW1", "UrmaW2", "UrmaRawW1", "UrmaRawW2",
@@ -61,6 +73,17 @@ NAMES = {
     0x10197: "WeightConfirm", 0x10198: "WeightProbe", 0x10199: "DwStage",
     0x1019A: "DwConfirm", 0x1019B: "DwShardReduce", 0x1019C: "DwProbe", 0x1019D: "LocalDwDone",
     0x1019E: "QpRelease",
+    0x1019F: "WeightScalePost",
+    0x101A0: "DgradDone",
+    0x101A1: "MatrixTeam",
+    0x101A2: "DwOverlap",
+    0x101A3: "DxCastStage",
+    0x101A4: "DxPostStage",
+    0x101A5: "DwSweep",
+    0x101A6: "PairCache",
+    0x101A7: "PairWait",
+    0x101A8: "DispatchPlan",
+    0x101A9: "PairGet",
     0x10190: "PullW2",
     0x10191: "PullW1",
     0x10192: "PullPlan",
@@ -88,6 +111,7 @@ NAMES = {
     0x400000: "GateUpWgrad",
     0x10001: "FindRuns",
     0x10002: "ClearReturns",
+    0x1000F: "ClearDxTiles",
     0x10003: "BindRows",
     0x10004: "ClearQueues",
     0x10005: "BindPlan",
@@ -216,6 +240,10 @@ TRANSFERS = {
     "OwnerPublishW2": "DISPATCH_PUBLISH_W2",
     "OwnerPublishW1": "DISPATCH_PUBLISH_W1",
     "GetPair": "DISPATCH_BLOCK",
+    "PairCache": "DISPATCH_CACHE",
+    "PairWait": "DISPATCH_CACHE_WAIT",
+    "DispatchPlan": "DISPATCH_PLAN",
+    "PairGet": "DISPATCH_URMA_GET",
     "SendW1": "DISPATCH_SEND_W1",
     "SendW2": "DISPATCH_SEND_W2",
     "PutDp": "COMBINE_PUT_DP",
@@ -255,6 +283,7 @@ METADATA = {
     "ExchangeStatus": "METADATA_EXCHANGE_STATUS",
     "ClearQueues": "METADATA_CLEAR_QUEUES",
     "ClearReturns": "METADATA_CLEAR_RETURNS",
+    "ClearDxTiles": "METADATA_CLEAR_DX_TILES",
     "ZeroEmpty": "METADATA_ZERO_EMPTY",
 }
 ACK = {"AckEarly": "ACK_SAMPLE", "AckHome": "ACK_HOME", "AckSkip": "ACK_FALLBACK",
@@ -264,8 +293,13 @@ FAMILIES = DYNAMIC | SYNC | METADATA | {
     "FlagReset": "FLAG_RESET", "WeightStage": "WEIGHT_STAGE", "WeightPost": "WEIGHT_POST",
     "WeightConfirm": "WEIGHT_CONFIRM", "WeightProbe": "WEIGHT_PROBE",
     "DwStage": "DW_STAGE", "DwConfirm": "DW_CONFIRM", "DwShardReduce": "DW_SHARD_REDUCE",
-    "DwProbe": "DW_PROBE", "LocalDwDone": "LOCAL_DW_DONE",
+    "DwProbe": "DW_PROBE", "LocalDwDone": "LOCAL_DW_DONE", "DgradDone": "DGRAD_DONE",
     "QpRelease": "QP_RELEASE",
+    "MatrixTeam": "MATRIX_TEAM",
+    "DwOverlap": "DW_OVERLAP",
+    "DwSweep": "DW_SWEEP",
+    "DxCastStage": "DX_CAST_STAGE", "DxPostStage": "URMA_DX_POST",
+    "WeightScalePost": "WEIGHT_SCALE_POST",
     "PullW1": "PULL_W1", "PullW2": "PULL_W2", "PullPlan": "PULL_PLAN",
 }
 
@@ -308,6 +342,24 @@ class Event(NamedTuple):
     dx_submits: int = 0
     dx_bank: int = -1
     dx_precast: bool = False
+    grid: int = 32
+    batch_get: bool = False
+    lead_c3: bool = False
+    rotate_pack: bool = False
+    wide_wgrad: bool = False
+    row_wgrad: bool = False
+    paired_k: bool = False
+    fix_only: bool = False
+    unrolled_ring: bool = False
+    reuse_routes: bool = False
+    dx_prefetch: bool = False
+    dw_triple: bool = False
+    gate_dma: bool = False
+    private_rows: bool = False
+    defer_dp: bool = False
+    deferred_dgrad: bool = False
+    grad_phase: int = 0
+    second_c3: bool = False
 
     @property
     def dw_hit(self):
@@ -341,6 +393,8 @@ def decode(raw):
     ):
         raise ValueError("invalid timer shape or layout")
     lanes, stride, _ = view.shape
+    groups_per_rank = lanes // 3
+    shards = 294 if groups_per_rank == 28 else 224
     data = view.cast("B").cast("Q")
     events = []
     for lane in range(lanes):
@@ -363,10 +417,12 @@ def decode(raw):
             raise ValueError(f"timer overflow on rank {rank} lane {lane}: {count} events, capacity {stride - 2}")
         prefix = rank, "pipeline", lane // 3, LANES[lane % 3]
         pull = version in (PULL_PROTOCOL, FLAG_PROTOCOL)
+        valid_grid = lanes == 96 or (lanes == 84 and version == FLAG_PROTOCOL)
         comm_lane, vector_lane = (2,1) if pull else (1,2)
         vectors = lanes // 3
         events.append(Event(*prefix, -1, "Kernel", -2, 0, 0, first, last))
         previous = first
+        matrix_team = None
         metadata_seen = False
         for index in range(count):
             pos = offset + (index + 2) * 4
@@ -377,7 +433,7 @@ def decode(raw):
             dx_batch, dx_submits = False, 0
             bank = -1
             if stage and stage.startswith("Urma"):
-                if (lane % 3 != comm_lane or lanes != 96 or rank >= 8
+                if (lane % 3 != comm_lane or not valid_grid or rank >= 8
                         or (issue and stage not in ("UrmaDw1", "UrmaDw2"))):
                     raise ValueError("invalid URMA QP owner")
                 transport_stage = stage
@@ -394,7 +450,7 @@ def decode(raw):
                     coords &= (1 << 41) - 1
                     if not 1 <= coords >> 32 <= 256:
                         raise ValueError("invalid URMA dX panel size")
-                    rows = ((coords >> 32) + 31 - lane // 3) // 32
+                    rows = ((coords >> 32) + groups_per_rank - 1 - lane // 3) // groups_per_rank
                     if (peer_mask & (1 << rank) or peer_mask.bit_count() > remote_rows
                             or bool(peer_mask) != bool(remote_rows) or remote_rows > rows):
                         raise ValueError("invalid URMA dX coverage")
@@ -439,6 +495,16 @@ def decode(raw):
             panel_simd = (stage in PANEL_STAGES or stage == "MakePair") and bool(x & PANEL_SIMD)
             saved_full = stage in ACTIVATIONS and bool(x & SAVED_FULL)
             grad8 = stage == "ActivationGrad" and bool(x & GRAD8)
+            grad_phase = (x >> GRAD_PHASE_SHIFT) & 3 if stage == "ActivationGrad" else 0
+            if grad_phase:
+                if version != FLAG_PROTOCOL or groups_per_rank != 32 or lane % 3 != 1 or slot < 0 or issue:
+                    raise ValueError("invalid gradient stripe phase")
+                x &= ~(3 << GRAD_PHASE_SHIFT)
+            gate_dma = stage in ACTIVATIONS and bool(x & GATE_DMA)
+            if gate_dma:
+                if not x & ACTIVATION_SIMD:
+                    raise ValueError("missing SIMD flag on interleaved Gate/Up")
+                x &= ~GATE_DMA
             if grad8 and not (x & ACTIVATION_SIMD):
                 raise ValueError(f"missing SIMD flag on rank {rank} lane {lane} index {index}")
             if stage in ACTIVATIONS and x & ACTIVATION_SIMD:
@@ -451,24 +517,82 @@ def decode(raw):
             elif panel_simd or saved_full:
                 x &= 0x7FFFFFFF
             y = coords >> 32
+            if stage == "MakePair" and version == FLAG_PROTOCOL and y == groups_per_rank and (
+                    lane % 3 != 1 or issue or not valid_grid or slot != -2 or x != lane // 3):
+                raise ValueError("invalid AIV0 pair worker")
+            if stage == "ClearDxTiles" and (version != FLAG_PROTOCOL or not issue or lane % 3 == 0
+                                             or not valid_grid or slot != -2 or x != 16 or y != 3584):
+                raise ValueError("invalid tiled dX clear")
+            dw_triple = stage == "DwShardReduce" and bool(y & 512)
+            if dw_triple:
+                y &= ~512
+            dx_prefetch = stage == "DxCastStage" and bool(y & 512)
+            if dx_prefetch:
+                y &= ~512
+                if y != 256:
+                    raise ValueError("dX prefetch requires a full panel")
+            private_rows = stage == "DxPostStage" and bool(y & 512)
+            defer_dp = stage == "DxPostStage" and bool(y & 1024)
+            if defer_dp:
+                if not private_rows:
+                    raise ValueError("deferred dP requires a private owner")
+                y &= ~1024
+            if private_rows:
+                y &= ~512
+            reuse_routes = stage == "DxPostStage" and bool(y & 256)
+            if reuse_routes:
+                y &= ~256
+            if stage in ("DxCastStage","DxPostStage") and (
+                    version != FLAG_PROTOCOL or lane%3 != 2 or issue or slot < 0 or not valid_grid
+                    or (not 0 < y <= 256 if stage == "DxCastStage" else y >= 256 or y & (1 << rank))):
+                raise ValueError("invalid dX phase")
+            if stage == "DwOverlap" and (version != FLAG_PROTOCOL or lane%3 != 2 or issue or slot != -2
+                                          or not valid_grid or not 0 < x < 256 or x & (1 << rank)
+                                          or not x.bit_count() <= y <= 7):
+                raise ValueError("invalid dW overlap marker")
+            if stage == "PairGet" and (lane // 3 >= groups_per_rank - 8 or not y):
+                raise ValueError("invalid input Get on weight QP or empty stripe")
+            if stage in ("PairCache", "PairWait", "PairGet") and (version != FLAG_PROTOCOL or not valid_grid
+                    or (stage != "PairWait" and lane % 3 != 2)
+                    or slot != -2 or issue or rank >= 2 or x != (rank ^ 1) or y >= 1 << 31):
+                raise ValueError("invalid EP2 pair cache transfer")
+            if stage == "DispatchPlan" and (version != FLAG_PROTOCOL or lane % 3 != 2 or not valid_grid
+                    or issue or slot != -2 or x not in (1, 2, 4, 8, 16) or y >= 1 << 16):
+                raise ValueError("invalid dispatch group")
+            if stage == "DwSweep":
+                if (version != FLAG_PROTOCOL or not valid_grid or issue or slot != -2 or lane % 3 != 1
+                        or y != (shards + groups_per_rank - 1 - lane // 3) // groups_per_rank or x <= 0 or x % y):
+                    raise ValueError("invalid dW sweep")
+            if stage == "MatrixTeam":
+                if (version != FLAG_PROTOCOL or issue or lane % 3 or slot != -2 or groups_per_rank != 28
+                        or not 10 <= x <= 16 or y > 3 or (y & 1) != int(lane // 3 >= x) or matrix_team is not None):
+                    raise ValueError("invalid matrix team")
+                matrix_team = y
+            if (matrix_team is not None and stage in GEMMS
+                    and (slot >= 0 or (slot == -1 and matrix_team & 2 and stage in ("DownWgrad", "GateUpWgrad")))
+                    and (matrix_team & 1) != int(stage in ("DownWgrad", "GateUpWgrad"))):
+                raise ValueError("matrix job on wrong team")
+            if stage == "DgradDone" and (version != FLAG_PROTOCOL or issue or lane % 3
+                                          or slot < -1 or y >> 16 > 2 or not valid_grid):
+                raise ValueError("invalid Dgrad completion")
             if stage == "QpRelease" and (version != FLAG_PROTOCOL or issue or x != lane // 3
                                         or y > 1 or lane % 3 != 1 + y or slot != -2):
                 raise ValueError("invalid QP handoff")
-            if stage in ("FlagReset", "WeightStage", "WeightPost", "WeightConfirm", "WeightProbe",
+            if stage in ("FlagReset", "WeightStage", "WeightPost", "WeightScalePost", "WeightConfirm", "WeightProbe",
                          "DwStage", "DwConfirm", "DwShardReduce", "DwProbe", "LocalDwDone"):
                 owner = 0 if stage == "LocalDwDone" else 2 if stage in ("DwStage", "DwConfirm") else 1
-                if version != FLAG_PROTOCOL or lane % 3 != owner or lanes != 96 or issue:
+                if version != FLAG_PROTOCOL or lane % 3 != owner or not valid_grid or issue:
                     raise ValueError("invalid flag event owner")
-                if stage in ("DwShardReduce", "DwProbe") and (y >= 224 or y % 32 != lane // 3):
+                if stage in ("DwShardReduce", "DwProbe") and (y >= shards or y % groups_per_rank != lane // 3):
                     raise ValueError("invalid reduction shard")
-                if stage in ("WeightStage", "WeightPost", "WeightConfirm") and (
+                if stage in ("WeightStage", "WeightPost", "WeightScalePost", "WeightConfirm") and (
                         x >= 64 or x // 8 == rank or y > 1 or not 0 <= slot < 8):
                     raise ValueError("invalid weight request")
             if stage in ("PullPlan","PullW1","PullW2","DxPrefix"):
-                if not pull or lanes != 96 or rank >= 8 or issue:
+                if not pull or not valid_grid or rank >= 8 or issue:
                     raise ValueError("invalid expert pull protocol")
                 if stage == "PullPlan":
-                    if slot != -2 or x >= 256 or (not 24 <= y <= 32 if version == FLAG_PROTOCOL else y != 32-x.bit_count()):
+                    if slot != -2 or x >= 256 or (not groups_per_rank - 8 <= y <= groups_per_rank if version == FLAG_PROTOCOL else y != 32-x.bit_count()):
                         raise ValueError("invalid pull worker plan")
                     vectors = y
                 elif stage == "DxPrefix":
@@ -476,25 +600,37 @@ def decode(raw):
                         raise ValueError("invalid dX completion prefix")
                 elif lane % 3 != vector_lane or lane//3 < vectors or not 8 <= slot < 16 or x >= 8 or x == rank or y >= 8:
                     raise ValueError("invalid expert pull owner")
-            event = Event(*prefix, index, stage, slot, x, y, start, end, issue, panel_simd, saved_full, grad8, assisted)
-            if stage == "SealLimit" and (lanes!=96 or rank>=8 or issue or slot!=-2
+            event = Event(*prefix, index, stage, slot, x, y, start, end, issue, panel_simd, saved_full, grad8, assisted, grid=groups_per_rank)
+            if reuse_routes:
+                event = event._replace(reuse_routes=True)
+            if dx_prefetch:
+                event = event._replace(dx_prefetch=True)
+            if dw_triple:
+                event = event._replace(dw_triple=True)
+            if gate_dma:
+                event = event._replace(gate_dma=True)
+            if grad_phase:
+                event = event._replace(grad_phase=grad_phase)
+            if private_rows:
+                event = event._replace(private_rows=True, defer_dp=defer_dp)
+            if stage == "SealLimit" and (not valid_grid or rank>=8 or issue or slot!=-2
                                          or x>=8 or lane!=3*x+1 or y>=1<<31):
                 raise ValueError("invalid source token bound")
-            if stage == "UsePlan" and (lanes!=96 or rank>=8 or issue or slot!=-2
+            if stage == "UsePlan" and (not valid_grid or rank>=8 or issue or slot!=-2
                                        or x & 0x1fc or not (coords & ~511)):
                 raise ValueError("invalid weight mode or Pair offset")
             if stage in ("SealRoutes","GetSeal","Admit"):
-                if (lanes!=96 or rank>=8 or issue or slot!=-2
+                if (not valid_grid or rank>=8 or issue or slot!=-2
                         or (stage=="SealRoutes" and (lane!=2 or x!=((y-1)&1)))
                         or (stage=="GetSeal" and (x>=8 or lane!=3*x+1 or y>1))
                         or (stage=="Admit" and (lane!=1 or x>127 or y>1 or (x and y)))):
                     raise ValueError("invalid plan admission")
             if stage in ("CheckReuse","PlanSnapshot","ReleaseLocal"):
-                if (lanes!=96 or rank>=8 or issue or slot!=-2 or lane!=(1 if stage=="ReleaseLocal" else 2)
+                if (not valid_grid or rank>=8 or issue or slot!=-2 or lane!=(1 if stage=="ReleaseLocal" else 2)
                         or x & ~255 or (stage=="CheckReuse" and not x & (1<<rank))):
                     raise ValueError("invalid consumer release")
             if stage in ("ReturnPlan","PublishDw","PublishDx","WaitDw","WaitDx","JoinReturns"):
-                if (lanes != 96 or rank >= 8 or issue or (slot < 0 if stage=="WaitDw" else slot!=-2)
+                if (not valid_grid or rank >= 8 or issue or (slot < 0 if stage=="WaitDw" else slot!=-2)
                         or (stage in ("ReturnPlan","PublishDw") and lane!=1)
                         or (stage=="PublishDx" and (lane%3!=2 if pull else lane!=1))
                         or (stage in ("WaitDw","WaitDx") and lane%3==0)
@@ -524,13 +660,67 @@ def decode(raw):
                     raise ValueError("invalid dX precast stage")
                 event = event._replace(dx_precast=bool(y))
             if stage in ("DxPrepare", "DxSubmit"):
-                if (issue or lanes != 96 or lane%3 != comm_lane or slot < 0 or y & ~1287
+                if (issue or not valid_grid or lane%3 != comm_lane or slot < 0 or y & ~1287
                         or y & 7 == rank or x & PANEL_SIMD):
                     raise ValueError("invalid buffered dX stage")
                 event = event._replace(dx_bank=(y >> 8) & 1, peer_mask=1 << (y & 7), dx_precast=bool(y & 1024))
             if stage == "DxReady" and (lane%3 != vector_lane or issue or slot < 0 or y >= 4 or lanes//3 > 32
                                         or (4*x+y) % vectors != lane//3):
                 raise ValueError("invalid DxReady shard")
+            if (stage in GEMMS or stage == "DgradDone") and x & DEFERRED_DGRAD:
+                if (stage not in ("DownDgrad","GateUpDgrad","DgradDone") or version != FLAG_PROTOCOL or
+                        issue != (stage in GEMMS) or lane % 3 or not valid_grid or slot < 0):
+                    raise ValueError("invalid deferred dgrad")
+                x &= ~DEFERRED_DGRAD
+                event = event._replace(x=x, deferred_dgrad=True)
+            if x & UNROLLED_RING and (stage in GEMMS or stage in ("LocalDwDone", "DgradDone")):
+                if version != FLAG_PROTOCOL or lane % 3 or not valid_grid or slot < -1 or issue != (stage in GEMMS):
+                    raise ValueError("invalid L1 ring marker")
+                x &= ~UNROLLED_RING
+                event = event._replace(x=x, unrolled_ring=True)
+            if stage in GEMMS and x & FIX_ONLY:
+                if version != FLAG_PROTOCOL or not issue or lane % 3 or groups_per_rank != 28 or slot < 0:
+                    raise ValueError("invalid FIX-only publication")
+                x &= ~FIX_ONLY
+                event = event._replace(x=x, fix_only=True)
+            if stage in GEMMS and x & PAIRED_K:
+                if version != FLAG_PROTOCOL or not issue or lane % 3 or not valid_grid:
+                    raise ValueError("invalid paired K fetch")
+                x &= ~PAIRED_K
+                event = event._replace(x=x, paired_k=True)
+            if stage in ("GateUpWgrad", "LocalDwDone") and x & ROW_WGRAD:
+                if not x & WIDE_WGRAD or (stage == "LocalDwDone" and y >> 16 != 1):
+                    raise ValueError("invalid row-wise C6 plan")
+                x &= ~ROW_WGRAD
+                event = event._replace(x=x, row_wgrad=True)
+            if stage in ("DownWgrad","GateUpWgrad","LocalDwDone","PackUTokens","PackXTokens") and x & WIDE_WGRAD:
+                x &= ~WIDE_WGRAD
+                packed = stage in ("PackUTokens","PackXTokens")
+                owner = 1 if stage == "PackUTokens" or (slot == -1 and packed) else 2 if packed else 0
+                if (version != FLAG_PROTOCOL or slot < -1 or lane % 3 != owner or not valid_grid
+                        or issue != (stage in ("DownWgrad","GateUpWgrad")) or (not packed and x % 2)):
+                    raise ValueError("invalid wide Wgrad")
+                event = event._replace(x=x, wide_wgrad=True)
+            if stage in INPUT_PACKS and x & ROTATE_PACK:
+                x &= ~ROTATE_PACK
+                if (issue or version != FLAG_PROTOCOL or slot < 0 or lane % 3 != comm_lane
+                        or not valid_grid or y >= 8 or ((x + slot) * 8 + y) % groups_per_rank != lane // 3):
+                    raise ValueError("invalid rotated input shard")
+                event = event._replace(x=x, rotate_pack=True)
+            if stage == "DownDgrad" and x & SECOND_C3:
+                if not x & LEAD_C3:
+                    raise ValueError("missing C3 lookahead")
+                x &= ~SECOND_C3
+                event = event._replace(x=x, second_c3=True)
+            if stage == "DownDgrad" and x & LEAD_C3:
+                if not issue or version != FLAG_PROTOCOL or slot < 0 or lane % 3 or not valid_grid:
+                    raise ValueError("invalid C3 lookahead")
+                event = event._replace(x=x & ~LEAD_C3, lead_c3=True)
+            if stage == "GetPair" and x & BATCH_GET:
+                if version != FLAG_PROTOCOL or not valid_grid or lane % 3 != comm_lane or issue or slot < 0 or not 0 < y <= 256:
+                    raise ValueError("invalid batched GetPair")
+                x &= ~BATCH_GET
+                event = event._replace(x=x, batch_get=True)
             if stage == "GetPair" and x & CAST_OPEN:
                 if issue or lane % 3 != comm_lane or slot < 0 or not 0 < y <= 256:
                     raise ValueError("invalid cast-open GetPair")
@@ -573,7 +763,8 @@ def decode(raw):
                 )
             if transport_stage:
                 if stage == "UrmaDwQuiet":
-                    if slot != -2 or x >= 8 or x == rank or not 1 <= y <= (4 if pull else 2):
+                    limit = 8 if version == FLAG_PROTOCOL else 4 if pull else 2
+                    if slot != -2 or x >= 8 or x == rank or not 1 <= y <= limit:
                         raise ValueError("invalid URMA quiet")
                 elif (slot < 0 or event.dw_continued or
                         (stage in DW_PUTS and (not 0 <= event.dw_peer < 8 or event.dw_peer == rank)) or
@@ -583,7 +774,8 @@ def decode(raw):
                 event = event._replace(transport_stage=transport_stage, remote_rows=remote_rows, peer_mask=peer_mask,
                                        dx_batch=dx_batch, dx_submits=dx_submits, dx_bank=bank)
                 if bank >= 0 and (not event.joint_dp or not event.dx_stride or not dx_batch or
-                                  dx_submits != 1 or remote_rows != 8 or peer_mask.bit_count() != 1 or slot >= 8):
+                                  dx_submits != 1 or remote_rows != rows or peer_mask.bit_count() != 1
+                                  or slot >= (16 if version == FLAG_PROTOCOL else 8)):
                     raise ValueError("invalid buffered dX confirmation")
             events.append(event)
             previous = end
@@ -1009,7 +1201,7 @@ def _track(e, pull=False):
         return 1
     if e.stage in SWIGLU:
         return 3
-    if e.stage in COMBINE or e.stage in ("PutDx", "SyncReturns", "SyncRetire", "WaitDx", "JoinReturns"):
+    if e.stage in COMBINE or e.stage in ("PutDx","DxCastStage","DxPostStage","SyncReturns","SyncRetire","WaitDx","JoinReturns"):
         return 4
     return 2
 
@@ -1039,14 +1231,36 @@ def _details(e):
     if e.path == "waves":
         return dict(args, wave=e.index + 1, offset=e.x, joined_cycles=e.y)
     args.update(x=e.x, y=e.y)
-    if e.stage in ("WeightStage", "WeightPost", "WeightConfirm"):
+    if e.stage == "ClearDxTiles":
+        args.update(tile_rows=e.x, hidden=e.y)
+    if e.stage in ("WeightStage", "WeightPost", "WeightScalePost", "WeightConfirm"):
         args.update(target_rank=e.x // 8, replica=e.x % 8, layer=1 if e.y else 2, qp=e.core)
     elif e.stage in ("DwShardReduce", "DwProbe"):
-        args.update(contributor=e.x, shard=e.y, layer=2 if e.y < 112 else 1)
+        if e.stage == "DwShardReduce":
+            args.update(dw_triple=e.dw_triple)
+        args.update(contributor=e.x, shard=e.y, layer=2 if e.y < (98 if e.grid == 28 else 112) else 1)
     elif e.stage == "DwStage":
         args.update(shard=e.x, target_rank=e.y)
     elif e.stage == "LocalDwDone":
         args.update(row=e.x, column=e.y & 65535, layer=1 if e.y >> 16 else 2)
+    elif e.stage == "DgradDone":
+        args.update(row=e.x, column=e.y & 65535, producer=("DownDgrad", "GateUpDgrad", "Recompute")[e.y >> 16])
+    elif e.stage == "MatrixTeam":
+        args.update(dgrad_cores=e.x, wgrad_cores=e.grid-e.x, team="Wgrad" if e.y & 1 else "Dgrad",
+                    shared_wgrad="Wgrad" if e.y & 2 else "all")
+    elif e.stage in ("PairCache", "PairWait", "PairGet"):
+        args.update(peer=e.x, tokens=e.y)
+    elif e.stage == "DispatchPlan":
+        args.update(experts_per_group=e.x, active_slots=e.y)
+    elif e.stage == "DwSweep":
+        args.update(candidates=e.x, shards_per_contributor=e.y)
+    elif e.stage == "DwOverlap":
+        args.update(pending_peers=e.x, pending_wqes=e.y)
+    elif e.stage == "DxCastStage":
+        args.update(panel=e.x, rows=e.y, dx_prefetch=e.dx_prefetch)
+    elif e.stage == "DxPostStage":
+        args.update(panel=e.x, peer_mask=e.y, qp=e.core, reuse_routes=e.reuse_routes,
+                    private_rows=e.private_rows, defer_dp=e.defer_dp)
     if e.stage in ("DxPrepare", "DxSubmit", "DxPrecast"):
         args.update(dx_precast=e.dx_precast)
     if e.dx_bank >= 0:
@@ -1084,12 +1298,34 @@ def _details(e):
         args.update(target_rank=e.x, completed_windows=e.y)
     if e.stage == "GetPair":
         args.update(cast_open=int(e.cast_open))
+        if e.batch_get:
+            args.update(implementation="MTE_BATCH")
+    if e.lead_c3:
+        args.update(lookahead=True, second_slot=e.second_c3)
+    if e.rotate_pack:
+        args.update(rotate_pack=True)
+    if e.wide_wgrad:
+        args.update(wgrad_rows=256)
+    if e.row_wgrad:
+        args.update(assignment="row")
+    if e.paired_k:
+        args.update(k_per_fetch=256)
+    if e.fix_only:
+        args.update(result_wait="FIX -> S")
+    if e.unrolled_ring:
+        args.update(l1_ring="unrolled")
+    if e.deferred_dgrad:
+        args.update(deferred_dgrad=True)
     if e.stage == "MakePair" and not e.issue and e.y:
         args.update(worker=e.x, workers=e.y, implementation="SIMD" if e.panel_simd else "SIMT")
+        if e.y == e.grid:
+            args.update(pair_bind=True)
     elif e.stage == "ReduceDp":
         args.update(m_block=e.x, implementation="SIMD" if e.y else "SIMT")
     elif e.stage in ("CastDx", "DxReady"):
         args.update(m_block=e.x, shard=e.y)
+    elif e.stage in ("PackW1", "PackW2") and e.x == 1 and e.y in (1, 2):
+        args.update(implementation="SIMD_MX_SPLIT", input_format="MX", row_pair_unroll=e.y)
     elif e.stage in ("PackW1", "PackW2") and e.x == BF16_WEIGHT:
         args.update(implementation="SIMD_BF16", input_format="BF16", tile_lines=64)
     elif e.stage in ("PackW1", "PackW2", "PackW1Transposed", "Combine"):
@@ -1099,6 +1335,9 @@ def _details(e):
         if e.stage in SWIGLU:
             args.update(stripe_owner=e.core)
         if e.stage in ACTIVATIONS:
+            args.update(gate_dma=e.gate_dma)
+            if e.stage == "ActivationGrad":
+                args.update(grad_phase=e.grad_phase)
             args.update(implementation="SIMD" if e.panel_simd else "SIMT_saved_full" if e.saved_full else "SIMT")
             if e.stage == "ActivationGrad" and e.panel_simd:
                 reduction = "GradDot" if e.grad8 else "SIMT"
@@ -1106,8 +1345,11 @@ def _details(e):
         if e.stage == "GradDot":
             args.update(implementation="SIMT", lanes=32)
         if e.stage in PANEL_STAGES:
+            if e.stage in ("PackZ", "PackZTokens") and e.panel_simd and e.issue:
+                args.update(deferred_flush=True)
             args.update(
-                implementation="SIMD" if e.panel_simd else "SIMT", tile_lines=128 if e.stage == "PackUTokens" else 256
+                implementation="SIMD" if e.panel_simd else "SIMT",
+                tile_lines=128 if e.stage == "PackUTokens" and not e.wide_wgrad else 256
             )
     elif e.stage in INPUT_PACKS:
         args.update(m_block=e.x, shard=e.y)
@@ -1119,7 +1361,7 @@ def _details(e):
         if not e.issue:
             args.update(implementation="SIMD" if e.panel_simd else "SIMT")
         if not e.issue or e.stage in ("PackXTokens", "PackDyTokens"):
-            args.update(tile_lines=128 if e.stage == "PackXTokens" else 256)
+            args.update(tile_lines=128 if e.stage == "PackXTokens" and not e.wide_wgrad else 256)
         if e.stage == "PackXTokens":
             args.update(input_format="BF16" if e.slot == -1 else "MXFP8")
     elif e.stage.startswith("OwnerTile"):

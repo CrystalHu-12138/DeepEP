@@ -2,6 +2,10 @@
 
 #include <ascend/sync.hpp>
 
+#ifndef MEGAMOEGRAD_GATE_DMA
+#define MEGAMOEGRAD_GATE_DMA 0
+#endif
+
 namespace deep_ep::mega_moe_grad::simd {
 
 __simd_callee__ inline vector_float load_gate(__ubuf__ uint16_t* src, vector_bool all)
@@ -25,8 +29,9 @@ __simd_vf__ inline void vf_activation(__ubuf__ uint16_t* gate, __ubuf__ uint16_t
 #pragma unroll
         for (uint16_t col = 0; col < 256; col += 64) {
             const uint32_t i = r * 256 + col;
-            auto g = load_gate(gate + i, all);
-            auto v = load_gate(up + i, all);
+            const uint32_t input = r * (MEGAMOEGRAD_GATE_DMA ? 512 : 256) + col;
+            auto g = load_gate(gate + input, all);
+            auto v = load_gate(up + input, all);
             // Like SIMT fminf(x, limit), select limit for unordered x.
             auto a = asc_select(g, hi, asc_le(g, hi, all));
             auto b = asc_max(lo, asc_select(v, hi, asc_le(v, hi, all)), all);
@@ -53,14 +58,20 @@ __aicore__ inline void activation(__gm__ uint16_t* gate, __gm__ float* prob, __g
     for (uint32_t r = 0, slot = 0; r < 256; r += rows, slot ^= 1) {
         const uint32_t event = 4 + slot;
         auto g = reinterpret_cast<__ubuf__ uint16_t*>(slots + slot * bytes);
-        auto v = g + count;
-        auto u = reinterpret_cast<__ubuf__ float*>(v + count);
+        auto v = g + (MEGAMOEGRAD_GATE_DMA ? 256 : count);
+        auto u = reinterpret_cast<__ubuf__ float*>(g + 2 * count);
         auto src = gate + uint64_t(r) * 2 * width + j * 256;
         kUbEmpty.wait(event);
+#if MEGAMOEGRAD_GATE_DMA
+        // Consecutive Gate and Up stripes are one width apart in GM.
+        asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(g), reinterpret_cast<__gm__ uint8_t*>(src),
+                             2 * rows, 512, 0, 0, false, cache, uint64_t(width) * 2, 512);
+#else
         asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(g), reinterpret_cast<__gm__ uint8_t*>(src), rows, 512,
                              0, 0, false, cache, uint64_t(width) * 4, 512);
         asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(v), reinterpret_cast<__gm__ uint8_t*>(src + width),
                              rows, 512, 0, 0, false, cache, uint64_t(width) * 4, 512);
+#endif
         kInputFull.notify(event);
         kInputFull.wait(event);
         if (prob)

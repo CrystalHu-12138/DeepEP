@@ -8,6 +8,9 @@
 namespace deep_ep::mega_moe_grad::pipeline {
 
 #if MEGAMOEGRAD_DATA_FLAG >= 2
+#ifndef MEGAMOEGRAD_DW_TRIPLE
+#define MEGAMOEGRAD_DW_TRIPLE 0
+#endif
 // Same physical AIV0 owns the local accumulation and all remote additions
 // to k. A completed bit is private to this lane, including the final drain.
 template <typename Timer>
@@ -27,26 +30,30 @@ __aicore__ inline bool reduce_shard(const KernelArgs& a, const Workspace& w, Tim
                 return false;
         Expert e(a, w, home);
         // ZeroEmpty may still be running on AIV1. Defer those homes to Join.
-        if (!e.blocks || !Returns::dw_ready(e, k < 112 ? kDw2 : kDw1,
-                                            k < 112 ? k / 8 : (k - 112) / 4)) return false;
+        if (!e.blocks || !Returns::dw_ready(e, k < W::boundary ? kDw2 : kDw1,
+                                            k < W::boundary ? k / W::down : (k - W::boundary) / W::up)) return false;
     }
     const auto src = w.grad_rx.address(base, slot) + W::offset(k);
     timer.begin();
     asc_sync_data_barrier(DSB_DDR);
+#if MEGAMOEGRAD_DIRECT
+    const bool arrived = w.confirmed.load(base, slot * W::shards + k) != 0;
+#else
     const bool arrived = asc_load_dev(get_ptr<uint32_t>(src + W::size(k) + 508)) == 0xff000000u;
+#endif
     timer.end(timing::kDwProbe, home, idx, k);
     if (!arrived) {
         if (final) asc_atomic_or(w.status.get_ptr(base), layout::kPeerTimeout);
         return false;
     }
     timer.begin();
-    const auto dst = k < 112 ? a.dw2 + 4ull * W::n * home + k * W::small
-                             : a.dw1 + 8ull * W::n * home + (k - 112) * (2 * W::small);
-    simd::add_weight(get_ptr<float>(dst), get_ptr<float>(src), W::size(k) / 4, 0, 1);
+    const auto dst = k < W::boundary ? a.dw2 + 4ull * W::n * home + k * W::small
+                                    : a.dw1 + 8ull * W::n * home + (k - W::boundary) * W::large;
+    simd::add_weight<MEGAMOEGRAD_DW_TRIPLE>(get_ptr<float>(dst), get_ptr<float>(src), W::size(k) / 4, 0, 1);
     flush();
     w.arena.reduced.store(a.scratch, 1u, key);
     asc_sync_data_barrier(DSB_DDR);
-    timer.end(timing::kDwShardReduce, home, idx, k);
+    timer.end(timing::kDwShardReduce, home, idx, k | (MEGAMOEGRAD_DW_TRIPLE ? 512u : 0u));
     return true;
 }
 #endif
@@ -60,20 +67,50 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
     for (uint32_t first = 0; first < local; first += kSlotsPerWindow) {
         const uint32_t count = local - first < kSlotsPerWindow ? local - first : kSlotsPerWindow;
         Queue queues[2 * kSlotsPerWindow + 1]{};
+        PendingFix pending;
         uint32_t done = first ? 1 : 0;
         uint64_t start = asc_get_system_cycle();
         bool helped = false;
 #if MEGAMOEGRAD_DATA_FLAG >= 2
         uint32_t probe = 0;
-        const uint32_t candidates = a.config.accumulate_weight_grad ? 0 : 7 * w.num_contributors.load(a.local_base());
+        using W = layout::Wire;
+        const uint32_t per_core = (W::shards + W::workers - 1 - block_idx) / W::workers;
+        const uint32_t candidates = a.config.accumulate_weight_grad ? 0 : per_core * w.num_contributors.load(a.local_base());
 #endif
         while (done != all(2 * count + 1) || helped) {
             bool progress = false;
-            for (uint32_t i = 0; i <= 2 * count; ++i) {
+            // Once this core has issued the current C3 tiles, feed the
+            // vector pipeline from a bounded number of upcoming experts.
+            // A missed probe always falls through to the normal ready scan.
+            uint32_t ahead = 0, oldest = 0;
+#if MEGAMOEGRAD_C3_LEAD
+            if constexpr (__is_same(Queue, CubeQueue)) {
+                oldest = __builtin_ctz(~done);
+                if (oldest < 2 * count && queues[oldest].initialized && !queues[oldest].c3.bits)
+                    ahead = 2 * count - oldest < MEGAMOEGRAD_C3_LEAD ? 2 * count - oldest : MEGAMOEGRAD_C3_LEAD;
+#if MEGAMOEGRAD_C5_GUARD
+                // Keep one C3 producer ahead. Only open the second slot once
+                // this core has issued its oldest expert's remaining C5 tiles.
+                if (ahead > 1 && queues[oldest].c5.bits) ahead = 1;
+#endif
+            }
+#endif
+            for (uint32_t scan = 0; scan <= 2 * count + ahead; ++scan) {
+                const bool lookahead = scan < ahead;
+                const uint32_t i = lookahead ? oldest + 1 + scan : scan - ahead;
                 if (done & (1u << i)) continue;
+                if constexpr (__is_same(Queue, CubeQueue)) {
+                    if (lookahead && queues[i].initialized && !queues[i].c3.bits) continue;
+                }
                 Expert e(a, w, i ? first + (i <= count ? local + i - 1 : i - count - 1) : 2 * local);
 #if MEGAMOEGRAD_EXPERT_PULL
-                if constexpr (__is_same(Queue, VectorQueue)) e.workers = w.vectors;
+                if constexpr (__is_same(Queue, VectorQueue)) {
+                    e.workers = e.vectors;
+                    if (block_idx >= e.workers) {
+                        done |= 1u << i;
+                        continue;
+                    }
+                }
 #endif
                 auto s = e.state;
                 if (!e.blocks) {
@@ -85,7 +122,8 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
                     continue;
                 bool finished = false;
                 if constexpr (__is_same(Queue, CubeQueue))
-                    progress = run_tile(e, queues[i], finished, timer);
+                    progress = run_tile(e, queues[i], finished, timer, pending, lookahead,
+                                        Timer::kEnabled && lookahead && scan == 1);
                 else
                     progress = queues[i].issue(a, w, e, finished, timer);
                 if (finished) done |= 1u << i;
@@ -116,16 +154,35 @@ __aicore__ inline void compute(const KernelArgs& a, const Workspace& w, Timer& t
 #if MEGAMOEGRAD_DATA_FLAG >= 2
             if constexpr (__is_same(Queue, VectorQueue)) {
                 if (!progress && candidates) {
-                    progress = reduce_shard(a, w, timer, probe / 7, block_idx + 32 * (probe % 7), false);
+                    progress = reduce_shard(a, w, timer, probe / per_core, block_idx + W::workers * (probe % per_core), false);
                     if (++probe == candidates) probe = 0;
                 }
             }
 #endif
+            if constexpr (__is_same(Queue, CubeQueue)) {
+                if (!progress) pending.finish(timer);
+            }
             if (progress)
                 start = asc_get_system_cycle();
             else if (expired(a, w, start))
                 return;
         }
+        if constexpr (__is_same(Queue, CubeQueue)) pending.finish(timer);
+#if MEGAMOEGRAD_DW_SWEEP
+        if constexpr (__is_same(Queue, VectorQueue)) {
+            // AIV0 retains its own shards through Join. Use the time
+            // before SyncReturns to consume confirmed contributions.
+            // One ordered pass, skipping any writer still in flight.
+            if (first + count == local && candidates) {
+                if constexpr (Timer::kEnabled) {
+                    timer.begin();
+                    timer.end(timing::kDwSweep, timing::kGlobal, candidates, per_core);
+                }
+                for (uint32_t i = 0; i < candidates; ++i)
+                    reduce_shard(a, w, timer, i / per_core, block_idx + W::workers * (i % per_core), false);
+            }
+        }
+#endif
 #if MEGAMOEGRAD_URMA && MEGAMOEGRAD_URMA_DX_BATCH && MEGAMOEGRAD_PREP_DX
         if constexpr (__is_same(Queue, VectorQueue)) {
             if (first + count == local) precast_homes(a, w, timer);
@@ -138,6 +195,13 @@ template <typename Timer>
 __aicore__ inline void run(const KernelArgs& a, const Workspace& w, Timer& timer)
 {
     if ASC_IS_AIC {
+#if MEGAMOEGRAD_DGRAD_CORES
+        if constexpr (Timer::kEnabled) {
+            timer.begin();
+            timer.end(timing::kMatrixTeam, timing::kGlobal, MEGAMOEGRAD_DGRAD_CORES,
+                      uint32_t(block_idx >= MEGAMOEGRAD_DGRAD_CORES) | (MEGAMOEGRAD_SHARED_TEAM << 1));
+        }
+#endif
         compute<CubeQueue>(a, w, timer);
     }
     if ASC_IS_AIV {
@@ -145,10 +209,11 @@ __aicore__ inline void run(const KernelArgs& a, const Workspace& w, Timer& timer
         if (asc_get_sub_block_id()) {
             communicate(a, w, timer);
 #if MEGAMOEGRAD_DATA_FLAG
-        } else if (block_idx >= w.vectors) {
-            post_experts(a, w, timer);
         } else {
-            compute<VectorQueue>(a, w, timer);
+            if (block_idx >= w.send_begin) post_experts(a, w, timer);
+            // The QP belongs to AIV1 after release. The same AIV0 may
+            // immediately process local routed vectors with its private UB.
+            if (block_idx < w.vectors) compute<VectorQueue>(a, w, timer);
 #else
         } else if (block_idx >= w.vectors) {
             pull_expert(a, w, timer);
@@ -215,12 +280,12 @@ __aicore__ inline void accumulate(const KernelArgs& a, const Workspace& w, Timer
             if (!e.shared) {
                 using W = layout::Wire;
                 for (uint32_t k = core; k < W::shards; k += workers) {
-                    const auto off = (k < 112 ? k : k - 112) * W::size(k) / 4;
-                    auto dst = k < 112 ? get_ptr<float>(a.dw2) + j * n : get_ptr<float>(a.dw1) + 2 * j * n;
+                    const auto off = (k < W::boundary ? k : k - W::boundary) * W::size(k) / 4;
+                    auto dst = k < W::boundary ? get_ptr<float>(a.dw2) + j * n : get_ptr<float>(a.dw1) + 2 * j * n;
                     timer.begin();
-                    simd::add_weight(dst + off, (k < 112 ? e.dw2 : e.dw1) + off, W::size(k) / 4, 0, 1);
+                    simd::add_weight(dst + off, (k < W::boundary ? e.dw2 : e.dw1) + off, W::size(k) / 4, 0, 1);
                     flush();
-                    timer.end(k < 112 ? timing::kAddDw2 : timing::kAddDw1, j, k);
+                    timer.end(k < W::boundary ? timing::kAddDw2 : timing::kAddDw1, j, k);
                 }
                 continue;
             }

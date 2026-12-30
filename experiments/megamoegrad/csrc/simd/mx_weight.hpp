@@ -70,7 +70,16 @@ __simd_vf__ inline void vf_mx_weight(__ubuf__ uint8_t* src, __ubuf__ uint8_t* ds
         scale = asc_shiftleft_scalar(scale, 3, all);
         auto sf0 = asc_gather(scale, even_idx);
         auto sf1 = asc_gather(scale, odd_idx);
+#if MEGAMOEGRAD_SPLIT_MX == 2
+        // Schedule two independent row pairs together, retaining the same
+        // reduction groups, exponent addresses and UB lifetimes.
+        for (uint16_t base = 0; base < 32; base += 4) {
+#pragma unroll
+        for (uint16_t pair_idx = 0; pair_idx < 2; ++pair_idx) {
+            uint16_t i = base + 2 * pair_idx;
+#else
         for (uint16_t i = 0; i < 32; i += 2) {
+#endif
             uint16_t row = block * 32 + i;
             auto data = asc_loadalign(reinterpret_cast<__ubuf__ uint16_t*>(src + row * 128));
             auto lo = weight_code(asc_and(data, mag_mask, all), sf0, normalized, all);
@@ -95,6 +104,9 @@ __simd_vf__ inline void vf_mx_weight(__ubuf__ uint8_t* src, __ubuf__ uint8_t* ds
             asc_storealign(dst + row * 32, reinterpret_cast<vector_uint8_t&>(result), 256, 0, one_row);
             asc_storealign(dst + (row + 1) * 32, reinterpret_cast<vector_uint8_t&>(next), 256, 0, one_row);
         }
+#if MEGAMOEGRAD_SPLIT_MX == 2
+        }
+#endif
     }
 }
 
@@ -110,6 +122,16 @@ __aicore__ inline void pack_mx_weight(__gm__ uint8_t* src, __gm__ uint8_t* sf, _
     // Local packers share the vector core with SIMT tail activation. Keep
     // their scratch inside [16,82) KiB. Remote publishers keep both slots.
     constexpr bool publish = !__is_same(Timer, void);
+#if MEGAMOEGRAD_SPLIT_MX
+    // Local tiles have separate input and output regions. Their lifetimes
+    // end on V and MTE3 respectively, so the next read can overlap a store.
+    constexpr PipeEvent<PIPE_V, PIPE_MTE2> input_free{0};
+    constexpr PipeEvent<PIPE_MTE3, PIPE_V> output_free{0};
+    if constexpr (!publish) {
+        input_free.notify();
+        output_free.notify();
+    } else
+#endif
     kUbEmpty.notify(0);
     if constexpr (publish) kUbEmpty.notify(1);
     for (uint32_t t = core, slot = 0; t < tiles; t += workers, slot ^= uint32_t(publish)) {
@@ -117,12 +139,22 @@ __aicore__ inline void pack_mx_weight(__gm__ uint8_t* src, __gm__ uint8_t* sf, _
         const uint32_t row = t / steps * 256, col = t % steps * 128;
         auto in = reinterpret_cast<__ubuf__ uint8_t*>(16384 + slot * 2 * bytes);
         auto out = in + bytes;
+#if MEGAMOEGRAD_SPLIT_MX
+        if constexpr (!publish) input_free.wait();
+        else
+#endif
         kUbEmpty.wait(slot);
         asc_copy_gm2ub_align(in, src + row * depth + col, 256, 128, 0, 0, false, cache, depth, 128);
         asc_copy_gm2ub_align(in + 256 * 128, sf + row / 32 * depth + col, 8, 128, 0, 0, false, cache, depth, 128);
         kInputFull.notify(slot);
         kInputFull.wait(slot);
+#if MEGAMOEGRAD_SPLIT_MX
+        if constexpr (!publish) output_free.wait();
+#endif
         vf_mx_weight(in, out);
+#if MEGAMOEGRAD_SPLIT_MX
+        if constexpr (!publish) input_free.notify();
+#endif
         kOutputFull.notify(slot);
         kOutputFull.wait(slot);
         // The packed tile already contains the 1024 paired exponent bytes.
@@ -130,10 +162,20 @@ __aicore__ inline void pack_mx_weight(__gm__ uint8_t* src, __gm__ uint8_t* sf, _
         if constexpr (!__is_same(Timer, void))
             asc_copy_ub2gm(remote + uint64_t(t) * bytes, out, bytes);
         asc_copy_ub2gm(dst + uint64_t(t) * bytes, out, bytes);
+#if MEGAMOEGRAD_SPLIT_MX
+        if constexpr (!publish) output_free.notify();
+        else
+#endif
         kUbEmpty.notify(slot);
         if constexpr (!__is_same(Timer, void)) timer->issue(stage, home, t, target);
     }
     if constexpr (!__is_same(Timer, void)) timer->begin();
+#if MEGAMOEGRAD_SPLIT_MX
+    if constexpr (!publish) {
+        input_free.wait();
+        output_free.wait();
+    } else
+#endif
     kUbEmpty.wait(0);
     if constexpr (publish) kUbEmpty.wait(1);
 }

@@ -364,7 +364,7 @@ void check_bf16_weight(unsigned lines, unsigned depth, unsigned cores, bool swee
         for (unsigned i = 0; i < 8; ++i) if (i != 2 && i != 3) e->wait(i);
 }
 
-void check_bf16_tokens(unsigned hidden, unsigned shards, bool sweep = false) {
+void check_bf16_tokens(unsigned hidden, unsigned shards, bool sweep = false, unsigned width = 128) {
     std::mt19937 rng(hidden + shards);
     std::vector<uint16_t> src(256 * hidden);
     const uint16_t ties[] = {0x43e0, 0x3f88, 0x3f98, 0x3a80, 0x3b40, 0x0000, 0x0080, 0x3c70};
@@ -390,19 +390,21 @@ void check_bf16_tokens(unsigned hidden, unsigned shards, bool sweep = false) {
     for (unsigned s = 0; s < shards; ++s)
         for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x)
             vf_pack<true>(reinterpret_cast<uint8_t*>(src.data()), nullptr, expected.data(),
-                          Format::kBfloat16, hidden, 256, 0, 128, s, shards);
+                          Format::kBfloat16, hidden, 256, 0, width, s, shards);
 
     for (auto e : {&kUbEmpty, &kInputFull, &kOutputFull})
         for (unsigned i = 0; i < 8; ++i) if (i != 4) e->notify(i);
     const std::vector<uint8_t> before(ub, ub + sizeof(ub));
     for (unsigned s = shards; s--;) {
-        deep_ep::mega_moe_grad::simd::pack_bf16_tokens(src.data(), out.data() + 32, hidden, s, shards);
+        deep_ep::mega_moe_grad::simd::pack_bf16_tokens(src.data(), out.data() + 32, hidden, s, shards, width == 256);
         for (auto e : {kUbEmpty, kInputFull, kOutputFull})
             for (unsigned i = 0; i < 8; ++i) assert(e.set[i] == (i != 4));
         for (unsigned i = 0; i < sizeof(ub); ++i)
             if (i < 16384 || i >= 16384 + 128 * 388) assert(ub[i] == before[i]);
         for (unsigned i = 0; i < expected.size(); ++i) {
-            unsigned tile = i / (128 * 132), owner = (tile / 2 + (tile % 2) * (hidden / 128)) % shards;
+            unsigned tile = i / (width * 132), byte = i % (width * 132);
+            unsigned strip = byte < width * 128 ? byte / (128 * 128) : (byte - width * 128) / (128 * 4);
+            unsigned owner = (tile / 2 * (width / 128) + strip + (tile % 2) * (hidden / 128)) % shards;
             assert(out[32 + i] == (owner >= s ? expected[i] : 0xa5));
         }
     }
@@ -524,6 +526,8 @@ int main() {
     check_bf16_tokens(256, 8);
     check_bf16_tokens(768, 3);
     check_bf16_tokens(4096, 1, true);
+    check_bf16_tokens(3584, 8, true, 256);
+    check_bf16_tokens(768, 3, false, 256);
     check_dy(256, 8);
     check_dy(768, 3, 64);
     check_dy(3584, 8);

@@ -21,9 +21,10 @@ def check_dx(e, rank, batch):
         raise ValueError(f"unexpected URMA dX run {e}")
 
 
-def check_depth(events):
+def check_depth(events, credits=4):
     # Completion is a same-QP upper bound. Shared SQ CQEs can retire sooner.
     pending = [{} for _ in range(32)]
+    overlapping = set()
     counts = [0] * 8
     quiets = pairs = peak = cycles = 0
     pull = any(e.stage == "PullPlan" for e in events)
@@ -34,15 +35,28 @@ def check_depth(events):
                 raise ValueError("unexpected QP owner")
             continue
         active = pending[e.core]
+        if e.stage == "DwOverlap":
+            if (not pull or not active or e.x != sum(1<<p for p in active)
+                    or e.y != sum(active.values()) or e.core in overlapping):
+                raise ValueError("incorrect dW overlap")
+            overlapping.add(e.core)
+            continue
+        if e.core in overlapping:
+            if e.stage in ("DxCastStage","DxPostStage"):
+                continue
+            if e.stage not in ("PutDx","PutDp"):
+                raise ValueError("dW overlap outside row send")
+            overlapping.remove(e.core)
+            continue
         if e.stage in timer.DW_PUTS:
             if (not e.issue or e.dw_peer == e.rank or not 0 <= e.dw_peer < 8 or
                     e.transport_stage != "Urma" + e.stage[3:] or
-                    (sum(active.values()) >= 4 if pull else 2 in active.values())):
+                    (sum(active.values()) >= credits if pull else 2 in active.values())):
                 raise ValueError(f"bad dW submission {e}")
             active[e.dw_peer] = active.get(e.dw_peer, 0) + 1
             peak = max(peak, sum(active.values()))
         elif e.stage == "UrmaDwQuiet":
-            if (e.issue or not 1 <= e.y <= (4 if pull else 2) or active.get(e.x) != e.y or
+            if (e.issue or not 1 <= e.y <= (credits if pull else 2) or active.get(e.x) != e.y or
                     (not pull and e.y == 1 and 2 in active.values())):
                 raise ValueError(f"unexpected dW completion {e}")
             del active[e.x]
@@ -50,15 +64,15 @@ def check_depth(events):
             quiets += 1
             pairs += e.y == 2
             cycles += e.end_cycle - e.start_cycle
-        elif active and (not pull or e.stage in ("PutDx", "PutDp", "DxSubmit", "SyncReturns")):
+        elif active and (not pull or e.stage in ("PutDx", "PutDp", "DxSubmit", "SyncReturns", "QpRelease")):
             raise ValueError(f"dW crossed task boundary {e}")
-    if any(pending):
+    if any(pending) or overlapping:
         raise ValueError("incomplete dW retirement")
     return dict(dw_quiets=quiets, paired=pairs, peak_outstanding=peak, quiet_core_cycles=cycles,
                 completed_by_peer=counts)
 
 
-def check_buffers(events, precast=False):
+def check_buffers(events, precast=False, pull=False):
     # A pair is indivisible on one QP. Its post-to-quiet interval is a
     # software opportunity, not evidence that the fabric remained busy.
     ready = {(e.stage, e.slot, e.x, e.y): e.end_cycle for e in events if e.stage == "DxReady"}
@@ -82,7 +96,7 @@ def check_buffers(events, precast=False):
             made[k] = e.end_cycle
     lanes = [[] for _ in range(32)]
     for e in events:
-        if e.lane == "AIV0":
+        if e.lane == ("AIV1" if pull else "AIV0"):
             lanes[e.core].append(e)
     pattern = [("DxPrepare",0), ("DxSubmit",0), ("DxPrepare",1), ("DxSubmit",1),
                ("PutDx",0), ("PutDx",1)]

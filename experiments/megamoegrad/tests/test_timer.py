@@ -24,6 +24,308 @@ else:
 
 
 class TimerTest(unittest.TestCase):
+    def test_split_mx(self):
+        for stage in ("PackW1", "PackW2"):
+            e = timer.Event(0, "pipeline", 0, "AIV0", 1, stage, 1, 1, 1, 100, 200, False)
+            self.assertEqual(timer._details(e)["implementation"], "SIMD_MX_SPLIT")
+            self.assertEqual(timer._details(e)["row_pair_unroll"], 1)
+            self.assertEqual(timer._details(e._replace(y=2))["row_pair_unroll"], 2)
+            self.assertEqual(timer._details(e._replace(y=0))["implementation"], "SIMD")
+
+    def test_dispatch_plan(self):
+        raw = np.zeros((96, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(96)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 1
+        for width in (1, 2, 4, 8, 16):
+            raw[2, 2] = 120, 170, (-2 << 32) | 0x101a8, (65535 << 32) | width
+            event, = (e for e in timer.decode(raw) if e.stage == "DispatchPlan")
+            self.assertEqual(timer._details(event)["experts_per_group"], width)
+        raw[2, 2, 3] -= 1
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_pair_cache(self):
+        raw = np.zeros((96, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(96)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 1
+        raw[2, 2] = 120, 170, (-2 << 32) | 0x101a6, (4096 << 32) | 1
+        event, = (e for e in timer.decode(raw) if e.stage == "PairCache")
+        self.assertEqual(timer._details(event)["tokens"], 4096)
+        raw[2, 2, 2] += 3
+        self.assertTrue(any(e.stage == "PairGet" for e in timer.decode(raw)))
+        raw[74, 0, 1] = 1
+        raw[74, 2] = raw[2, 2]
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+        raw[74, 0, 1] = 0
+        raw[2, 2, 2] -= 3
+        raw[2, 2, 2] += 1
+        self.assertTrue(any(e.stage == "PairWait" for e in timer.decode(raw)))
+        raw[2, 2, 2] -= 1
+        raw[2, 2, 3] -= 1
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_dw_sweep(self):
+        for workers, shards in ((28, 11), (32, 7)):
+            self.check_sweep(workers, shards)
+
+    def check_sweep(self, workers, shards):
+        raw = np.zeros((workers*3, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(workers*3)
+        raw[:, 1, 2] = 1
+        raw[1, 0, 1] = 1
+        raw[1, 2] = 120, 170, (-2 << 32) | 0x101a5, (shards << 32) | shards*8
+        event, = (e for e in timer.decode(raw) if e.stage == "DwSweep")
+        self.assertEqual(timer._details(event)["candidates"], shards*8)
+        raw[1, 2, 3] += 1
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_dx_cast_and_post_phases(self):
+        raw = np.zeros((84, 4, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(84)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 2
+        raw[2, 2] = 120, 170, (9 << 32) | 0x101a3, (256 << 32) | 2
+        raw[2, 3] = 170, 180, (9 << 32) | 0x101a4, (4 << 32) | 2
+        cast,post = (x for x in timer.decode(raw) if x.stage in ("DxCastStage","DxPostStage"))
+        self.assertEqual((timer._details(cast)["rows"], timer._details(post)["peer_mask"]), (256,4))
+        self.assertFalse(post.reuse_routes)
+        self.assertFalse(cast.dx_prefetch)
+        raw[2, 2, 3] |= 512 << 32
+        ahead, = (e for e in timer.decode(raw) if e.stage == "DxCastStage")
+        self.assertTrue(timer._details(ahead)["dx_prefetch"])
+        self.assertEqual(ahead.y, 256)
+        raw[2, 2, 3] = (513 << 32) | 2
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+        raw[2, 2, 3] = (256 << 32) | 2
+        raw[2, 3, 3] |= 256 << 32
+        cached, = (e for e in timer.decode(raw) if e.stage == "DxPostStage")
+        self.assertTrue(timer._details(cached)["reuse_routes"])
+        self.assertEqual(cached.y, 4)
+        self.assertFalse(cached.private_rows)
+        raw[2, 3, 3] |= 512 << 32
+        owner, = (e for e in timer.decode(raw) if e.stage == "DxPostStage")
+        self.assertTrue(timer._details(owner)["private_rows"])
+        self.assertTrue(owner.reuse_routes)
+        self.assertEqual(owner.y, 4)
+        self.assertFalse(owner.defer_dp)
+        raw[2, 3, 3] |= 1024 << 32
+        deferred, = (e for e in timer.decode(raw) if e.stage == "DxPostStage")
+        self.assertTrue(timer._details(deferred)["defer_dp"])
+        self.assertEqual(deferred.y, 4)
+        raw[2, 3, 3] |= 1 << 32
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_dw_overlap(self):
+        for workers in (28, 32):
+            with self.subTest(workers=workers):
+                self.check_dw_overlap(workers)
+
+    def check_dw_overlap(self, workers):
+        raw = np.zeros((3 * workers, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(3 * workers)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 1
+        raw[2, 2] = 120, 170, (-2 << 32) | 0x101a2, (3 << 32) | 6
+        e, = (x for x in timer.decode(raw) if x.stage == "DwOverlap")
+        self.assertEqual(timer._details(e)["pending_wqes"], 3)
+        raw[2, 2, 3] |= 1
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_deferred_dgrad(self):
+        raw = np.zeros((96, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(96)
+        raw[:, 1, 2] = 1
+        raw[0, 0, 1] = 1
+        for tag in (0x40000, 0x100000):
+            raw[0, 2] = 120, 170, (8 << 32) | timer.ISSUE | tag, timer.DEFERRED_DGRAD | timer.UNROLLED_RING | 7
+            event, = (e for e in timer.decode(raw) if e.deferred_dgrad)
+            self.assertTrue(event.unrolled_ring)
+            self.assertEqual(event.x, 7)
+            self.assertTrue(timer._details(event)["deferred_dgrad"])
+        raw[0, 2] = 171, 180, (8 << 32) | 0x101a0, (65536 << 32) | timer.DEFERRED_DGRAD | 7
+        done, = (e for e in timer.decode(raw) if e.stage == "DgradDone")
+        self.assertEqual((done.x, done.y, done.deferred_dgrad), (7, 65536, True))
+        raw[0, 2, 2] = (8 << 32) | timer.ISSUE | 0x400000
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_wide_wgrad(self):
+        raw = np.zeros((84, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(84)
+        raw[:, 1, 2] = 1
+        raw[0, 0, 1] = 1
+        raw[0, 2] = 120, 170, (8 << 32) | timer.ISSUE | 0x400000, timer.WIDE_WGRAD | 26
+        event, = (e for e in timer.decode(raw) if e.stage == "GateUpWgrad")
+        self.assertEqual((event.x, timer._details(event)["wgrad_rows"]), (26, 256))
+        raw[0, 2, 2] = (-1 << 32) | timer.ISSUE | 0x400000
+        event, = (e for e in timer.decode(raw) if e.stage == "GateUpWgrad")
+        self.assertTrue(event.wide_wgrad and event.slot == -1)
+        raw[0, 2, 2] = (8 << 32) | timer.ISSUE | 0x400000
+        raw[0, 2, 3] |= timer.ROW_WGRAD | timer.PAIRED_K | timer.FIX_ONLY | timer.UNROLLED_RING
+        event, = (e for e in timer.decode(raw) if e.stage == "GateUpWgrad")
+        self.assertEqual((event.x, timer._details(event)["assignment"]), (26, "row"))
+        self.assertEqual(timer._details(event)["k_per_fetch"], 256)
+        self.assertEqual(timer._details(event)["result_wait"], "FIX -> S")
+        self.assertEqual(timer._details(event)["l1_ring"], "unrolled")
+        raw[0, 2, 3] |= 1
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_wide_32(self):
+        raw = np.zeros((96, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(96)
+        raw[:, 1, 2] = 1
+        names = {v: k for k, v in timer.NAMES.items()}
+        for lane, name in enumerate(("GateUpWgrad", "PackUTokens", "PackXTokens"), 93):
+            raw[lane, 0, 1] = 1
+            tag = (8 << 32) | names[name] | (timer.ISSUE if lane == 93 else 0)
+            raw[lane, 2] = 120, 170, tag, timer.WIDE_WGRAD | (26 if lane == 93 else timer.PANEL_SIMD)
+        events = [e for e in timer.decode(raw) if e.wide_wgrad]
+        self.assertEqual(len(events), 3)
+        for e in events:
+            self.assertEqual(timer._details(e)["wgrad_rows"], 256)
+            if e.panel_simd:
+                self.assertEqual(timer._details(e)["tile_lines"], 256)
+
+    def test_matrix_teams(self):
+        raw = np.zeros((84, 4, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(84)
+        raw[:, 1, 2] = 1
+        lane = raw[42]
+        lane[0, 1] = 2
+        lane[2] = 120, 124, (-2 << 32) | 0x101a1, (1 << 32) | 14
+        lane[3] = 124, 170, (8 << 32) | timer.ISSUE | 0x200000, 4
+        event, = (e for e in timer.decode(raw) if e.stage == "MatrixTeam")
+        self.assertEqual(timer._details(event)["team"], "Wgrad")
+        lane[2, 3] |= 2 << 32
+        lane[3, 2] = (-1 << 32) | timer.ISSUE | 0x200000
+        event, = (e for e in timer.decode(raw) if e.stage == "MatrixTeam")
+        self.assertEqual(timer._details(event)["shared_wgrad"], "Wgrad")
+        lane[2, 3] = (2 << 32) | 15
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+        lane[2, 3] = (1 << 32) | 14
+        lane[3, 2] = (8 << 32) | timer.ISSUE | 0x40000
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_dgrad_done(self):
+        raw = np.zeros((84, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(84)
+        raw[:, 1, 2] = 1
+        raw[0, 0, 1] = 1
+        raw[0, 2] = 120, 170, (8 << 32) | 0x101a0, (65540 << 32) | 3
+        e, = (x for x in timer.decode(raw) if x.stage == "DgradDone")
+        self.assertEqual(timer._details(e)["producer"], "GateUpDgrad")
+        self.assertEqual(timer._details(e)["column"], 4)
+        raw[0, 2, 3] |= 2 << 48
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_input_rotation(self):
+        raw = np.zeros((84, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(84)
+        raw[:, 1, 2] = 1
+        lane = raw[3 * 8 + 2]
+        lane[0, 1] = 1
+        tag = next(k for k,v in timer.NAMES.items() if v == "PackDyTokens")
+        lane[2] = 120, 170, (8 << 32) | tag, timer.PANEL_SIMD | timer.ROTATE_PACK
+        e, = (x for x in timer.decode(raw) if x.stage == "PackDyTokens")
+        self.assertEqual((e.x, e.y, e.slot, e.rotate_pack), (0, 0, 8, True))
+        lane[2, 3] += 1
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_c3_lookahead(self):
+        raw = np.zeros((84, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(84)
+        raw[:, 1, 2] = 1
+        raw[0, 0, 1] = 1
+        raw[0, 2] = 120, 170, (8 << 32) | timer.ISSUE | 0x40000, timer.LEAD_C3 | 4
+        e, = (x for x in timer.decode(raw) if x.stage == "DownDgrad")
+        self.assertEqual((e.x, e.y, e.slot, timer._details(e)["lookahead"]), (4, 0, 8, True))
+        raw[0, 2, 3] |= timer.SECOND_C3
+        e, = (x for x in timer.decode(raw) if x.stage == "DownDgrad")
+        self.assertTrue(timer._details(e)["second_slot"])
+        self.assertEqual(e.x, 4)
+        raw[0, 2, 3] ^= timer.LEAD_C3
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+        raw[0, 2, 3] ^= timer.LEAD_C3
+        raw[0, 2, 2] ^= timer.ISSUE
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_replica_dx_bank_rows(self):
+        for core, rows in ((0, 10), (3, 10), (4, 9), (27, 9)):
+            raw = np.zeros((84, 5, 4), dtype=np.int64)
+            raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+            raw[:, 1, 1] = range(84)
+            raw[:, 1, 2] = 1
+            lane = raw[3 * core + 2]
+            lane[0, 1] = 3
+            lane[2] = 120, 130, (8 << 32) | 0x10178, (257 << 32) | 3
+            lane[3] = 130, 140, (8 << 32) | 0x10179, (257 << 32) | 3
+            info = 256 | (1 << 9) | (7 << 13) | (rows << 16) | (2 << 24)
+            coord = 3 | timer.DX_STREAM | timer.DX_STRIDE | timer.JOINT_DP
+            lane[4] = 140, 145, (8 << 32) | 0x10172, (info << 32) | coord
+            events = [e for e in timer.decode(raw) if e.dx_bank >= 0]
+            self.assertEqual([e.stage for e in events], ["DxPrepare", "DxSubmit", "PutDx"])
+            self.assertTrue(all((e.core, e.peer_mask, e.dx_bank) == (core, 2, 1) for e in events))
+            lane[4, 3] -= 1 << 48
+            with self.assertRaises(ValueError):
+                timer.decode(raw)
+
+    def test_28_groups_and_batched_dispatch(self):
+        raw = np.zeros((84, 4, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(84)
+        raw[:, 1, 2] = 1
+        raw[2, 0, 1] = 1
+        raw[2, 2] = 120, 160, (8 << 32) | 1, (256 << 32) | timer.BATCH_GET | 7
+        raw[40, 0, 1] = 1
+        raw[40, 2] = 170, 185, 0x1019B, 293 << 32
+        ev = timer.decode(raw)
+        get, = (v for v in ev if v.stage == "GetPair")
+        self.assertEqual((get.x, get.y, get.batch_get, get.grid), (7, 256, True, 28))
+        raw[40, 2, 3] = 294 << 32
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
+    def test_direct_weight_scale_post(self):
+        raw = np.zeros((96, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(96)
+        raw[:, 1, 2] = 1
+        raw[73, 0, 1] = 1
+        raw[73, 2] = 120, 160, (5 << 32) | 0x1019F, (1 << 32) | 9
+        e, = (v for v in timer.decode(raw) if v.stage == "WeightScalePost")
+        self.assertEqual((e.lane, e.core, timer._track(e, True)), ("AIV0", 24, 5))
+        self.assertEqual(timer._details(e)["target_rank"], 1)
+        raw[73, 2, 3] = 7
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
     def test_pull_deferred_dw_completion(self):
         raw = np.zeros((96, 4, 4), dtype=np.int64)
         raw[:, 0] = timer.PULL_PROTOCOL, 0, 100, 900
@@ -38,6 +340,19 @@ class TimerTest(unittest.TestCase):
             else:
                 event, = (e for e in timer.decode(raw) if e.stage == "UrmaDwQuiet")
                 self.assertEqual((event.lane, event.x, event.y), ("AIV1", 1, count))
+
+    def test_clear_dx_tiles(self):
+        raw = np.zeros((96, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(96)
+        raw[:, 1, 2] = 1
+        raw[1:3, 0, 1] = 1
+        raw[1:3, 2] = 120, 140, (-2 << 32) | timer.ISSUE | 0x1000F, (3584 << 32) | 16
+        tiles = [e for e in timer.decode(raw) if e.stage == "ClearDxTiles"]
+        self.assertEqual([timer._details(e)["tile_rows"] for e in tiles], [16, 16])
+        raw[1, 2, 3] -= 1
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
 
     def test_flag_protocol(self):
         raw = np.zeros((96, 6, 4), dtype=np.int64)
@@ -55,7 +370,12 @@ class TimerTest(unittest.TestCase):
         stages = [e for e in events if e.stage in timer.WEIGHT_DW_STAGES]
         self.assertEqual([timer._track(e, True) for e in stages], [5, 5, 6, 6])
         self.assertEqual(timer._details(stages[1])["layer"], 1)
-        raw[1, 4, 3] = 193 << 32
+        self.assertFalse(stages[1].dw_triple)
+        raw[1, 4, 3] = (512 + 192) << 32
+        triple, = (e for e in timer.decode(raw) if e.stage == "DwShardReduce")
+        self.assertEqual(timer._details(triple)["shard"], 192)
+        self.assertTrue(timer._details(triple)["dw_triple"])
+        raw[1, 4, 3] = (512 + 193) << 32
         with self.assertRaises(ValueError):
             timer.decode(raw)
         raw[1, 4, 3] = 192 << 32
@@ -149,6 +469,19 @@ class TimerTest(unittest.TestCase):
             self.assertEqual(timer._family(e)[1], "completion")
             self.assertEqual((timer._details(e)["m_block"], timer._details(e)["rows"]), (3, 128))
 
+    def test_pair_bind_worker(self):
+        raw = np.zeros((96, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 500
+        raw[:, 1, 1] = range(96)
+        raw[:, 1, 2] = 1
+        raw[4, 0, 1] = 1
+        raw[4, 2] = 110, 170, 0x10007 - (2 << 32), (32 << 32) | timer.PANEL_SIMD | 1
+        event, = (e for e in timer.decode(raw) if e.stage == "MakePair")
+        self.assertTrue(timer._details(event)["pair_bind"])
+        raw[4, 2, 3] += 1
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
     def test_make_pair_workers(self):
         raw = np.zeros((3 * 32, 4, 4), dtype=np.int64)
         raw[:, 0] = timer.PROTOCOL, 0, 100, 500
@@ -231,6 +564,14 @@ class TimerTest(unittest.TestCase):
         legacy = timer.decode(raw)[-1]
         self.assertEqual(timer._details(legacy)["implementation"], "SIMT")
         self.assertEqual(timer._family(legacy), ("AIV_SWIGLU_PACK_Z", "completion"))
+
+    def test_deferred_z_flush(self):
+        for stage in ("PackZ", "PackZTokens"):
+            panel = timer.Event(0, "pipeline", 0, "AIV0", 1, stage, 1, 2, 3, 100, 200, True, True)
+            self.assertTrue(timer._details(panel)["deferred_flush"])
+            self.assertEqual(timer._family(panel)[1], "issue")
+            self.assertNotIn("deferred_flush", timer._details(panel._replace(issue=False)))
+            self.assertNotIn("deferred_flush", timer._details(panel._replace(panel_simd=False)))
 
     def test_input_pack_completions(self):
         raw = np.zeros((3, 6, 4), dtype=np.int64)
@@ -895,12 +1236,30 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(timer._family(dot), ("AIV_SWIGLU_GRAD_DOT", "completion"))
         for e in (old, shared, grad, dot):
             self.assertEqual((e.x, e.y, e.issue, timer._track(e)), (3, 5, False, 3))
+        raw[2, 4, 3] |= 1 << 28
+        interleaved, = (e for e in timer.decode(raw) if e.gate_dma)
+        self.assertEqual(interleaved.x, 3)
+        self.assertTrue(timer._details(interleaved)["gate_dma"])
         raw[2, 4, 3] = coord | timer.GRAD8
         with self.assertRaisesRegex(ValueError, "missing SIMD flag"):
             timer.decode(raw)
 
+    def test_gradient_phase(self):
+        raw = np.zeros((96, 3, 4), dtype=np.int64)
+        raw[:, 0] = timer.FLAG_PROTOCOL, 0, 100, 900
+        raw[:, 1, 1] = range(96)
+        raw[:, 1, 2] = 1
+        raw[1, 0, 1] = 1
+        for phase in range(1, 4):
+            raw[1, 2] = 125, 165, (8 << 32) | 0x800, (3 << 32) | timer.ACTIVATION_SIMD | timer.GRAD8 | (phase << 26) | 2
+            e, = (x for x in timer.decode(raw) if x.stage == "ActivationGrad")
+            self.assertEqual((e.x, e.y, timer._details(e)["grad_phase"]), (2, 3, phase))
+        raw[1, 2, 2] = (-1 << 32) | 0x800
+        with self.assertRaises(ValueError):
+            timer.decode(raw)
+
     def test_rotating_stripes(self):
-        for stage, phase in (("Activation", 0), ("ActivationGrad", 0)):
+        for stage, phase in [("Activation", 0)] + [("ActivationGrad", i * 8) for i in range(4)]:
             counts = [0] * 32
             for slot in range(16):
                 shift = 8 * ((slot + 8) % 4) + phase
@@ -1037,7 +1396,7 @@ class TimerTest(unittest.TestCase):
             case.enqueue_batch.assert_called_once_with()
 
     def test_ep_worker_keeps_precision_out_of_profile(self):
-        dist = SimpleNamespace(init_process_group=Mock(), destroy_process_group=Mock())
+        dist = SimpleNamespace(init_process_group=Mock(), destroy_process_group=Mock(), distributed_c10d=Mock())
         torch = SimpleNamespace(
             Tensor=object,
             no_grad=lambda: lambda fn: fn,
@@ -1058,10 +1417,13 @@ class TimerTest(unittest.TestCase):
                 fixture = Mock(return_value=case)
                 window = Mock(return_value=(Mock(__getitem__=Mock()), (512, 1024)))
                 with (
+                    patch("experiments.megamoegrad.tests.capture_timer.capture",
+                          side_effect=lambda c, directory, rank: c.enqueue_batch()) as capture,
                     patch.object(runner.check_ep32, "prepare_ep32", fixture),
                     patch.object(runner, "mapped_window", window),
                 ):
                     self.assertIs(runner.run(args, cfg, dev, group, object()), case)
+                capture.assert_called_once_with(case, None, 1)
                 self.assertTrue(fixture.call_args.kwargs["skip_precision"])
                 case.enqueue_batch.assert_called_once_with()
                 group.barrier.assert_not_called()
@@ -1164,10 +1526,20 @@ class TimerTest(unittest.TestCase):
         self.assertIn("kPackAssist = 1u << 30", header)
         self.assertIn("kDxAssist = 1u << 30", header)
         self.assertEqual(timer.DX_ASSIST, 1 << 30)
+        self.assertIn("kBatchGet = 1u << 29", header)
+        self.assertIn("kLeadC3 = 1u << 28", header)
+        self.assertIn("kSecondC3 = 1u << 21", header)
+        self.assertIn("kDeferredDgrad = 1u << 22", header)
+        self.assertEqual(timer.DEFERRED_DGRAD, 1 << 22)
+        self.assertEqual(timer.BATCH_GET, 1 << 29)
         self.assertIn("kJointDp = 1u << 29", header)
         self.assertEqual(timer.JOINT_DP, 1 << 29)
         self.assertIn(f"kBf16Weight = {timer.BF16_WEIGHT};", header)
         self.assertIn("kDwGroup = 1u << 30", header)
+        self.assertIn("kGateDma = 1u << 28", header)
+        self.assertIn("kGradPhaseShift = 26", header)
+        self.assertEqual(timer.GRAD_PHASE_SHIFT, 26)
+        self.assertEqual(timer.GATE_DMA, 1 << 28)
         self.assertIn("kDwRoute = 1u << 29", header)
         self.assertIn("kDwContinue = 1u << 28", header)
         self.assertIn("kDwQueue = 1u << 27", header)
@@ -1180,9 +1552,9 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(
             set(re.findall(r"timing::k(\w+)", source)),
             set(timer.NAMES.values())
-            | {"SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight"}
-            | {"DwWide", "DwGroup", "DwRoute", "DwContinue", "DwQueue", "DwForced"}
-            | {"PackAssist", "DxAssist", "CastOpen", "JointDp", "DxStream", "DxStride"},
+            | {"UnrolledRing", "FixOnly", "PairedK", "RowWgrad", "WideWgrad", "RotatePack", "LeadC3", "BatchGet", "SharedSlot", "Global", "PanelSimd", "ActivationSimd", "Grad8", "Bf16Weight"}
+            | {"DwWide", "DwGroup", "DwRoute", "DwContinue", "DwQueue", "DwForced", "DeferredDgrad"}
+            | {"PackAssist", "DxAssist", "CastOpen", "JointDp", "DxStream", "DxStride", "GateDma", "GradPhaseShift", "SecondC3"},
         )
 
     def test_device_writer(self):

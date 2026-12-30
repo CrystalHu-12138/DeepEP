@@ -316,30 +316,33 @@ __simd_vf__ inline void vf_add_block(__ubuf__ float* a, __ubuf__ float* b, uint3
     }
 }
 
+template <bool Triple = false>
 __aicore__ inline void add_weight(__gm__ float* dst, __gm__ float* src, uint64_t count, uint32_t core_idx,
                                   uint32_t num_aic)
 {
-    constexpr uint32_t block = kDwBlock;
-    kUbEmpty.notify(0);
-    kUbEmpty.notify(1);
+    // Keep three independent read, add and store tiles within the original UB budget.
+    constexpr uint32_t block = Triple ? 4096 : kDwBlock;
+    constexpr uint32_t slots = Triple ? 3 : 2;
+    static_assert(slots * block <= 2 * kDwBlock);
+    for (uint32_t s = 0; s < slots; ++s) kUbEmpty.notify(s);
     uint32_t slot = 0;
-    for (uint64_t i = core_idx * block; i < count; i += num_aic * block, slot ^= 1) {
+    for (uint64_t i = core_idx * block; i < count; i += num_aic * block, slot = (slot + 1) % slots) {
         auto a = reinterpret_cast<__ubuf__ float*>(16384 + slot * 2 * block * sizeof(float));
         auto b = a + block;
         uint32_t n = count - i < block ? count - i : block;
         kUbEmpty.wait(slot);
         asc_copy_gm2ub(a, dst + i, n * 4);
         asc_copy_gm2ub(b, src + i, n * 4);
-        kInputFull.notify(0);
-        kInputFull.wait(0);
+        const auto event = Triple ? slot : 0u;
+        kInputFull.notify(event);
+        kInputFull.wait(event);
         vf_add_block(a, b, n);
-        kOutputFull.notify(0);
-        kOutputFull.wait(0);
+        kOutputFull.notify(event);
+        kOutputFull.wait(event);
         asc_copy_ub2gm(dst + i, a, n * 4);
         kUbEmpty.notify(slot);
     }
-    kUbEmpty.wait(0);
-    kUbEmpty.wait(1);
+    for (uint32_t s = 0; s < slots; ++s) kUbEmpty.wait(s);
 }
 }  // namespace deep_ep::mega_moe_grad::simd
 
@@ -539,17 +542,27 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
                                           get_ptr<float>(p.partial), tmp, n, e.width, j, limit);
     }
     flush();
-    constexpr uint32_t flag = timing::kActivationSimd | (kBackward ? timing::kGrad8 : 0);
-    timer.end(kBackward ? timing::kActivationGrad : timing::kActivation, e.trace_slot(), use_simd ? b | flag : b, j);
+    constexpr uint32_t flag = timing::kActivationSimd | (kBackward ? timing::kGrad8 : 0)
+                              | (MEGAMOEGRAD_GATE_DMA ? timing::kGateDma : 0);
+    if constexpr (Timer::kEnabled) {
+        uint32_t coord = use_simd ? b | flag : b;
+#if MEGAMOEGRAD_GRAD_PHASE
+        if (kBackward && !e.shared) coord |= uint32_t(MEGAMOEGRAD_GRAD_PHASE) << timing::kGradPhaseShift;
+#endif
+        timer.end(kBackward ? timing::kActivationGrad : timing::kActivation, e.trace_slot(), coord, j);
+    }
     if constexpr (!kBackward) {
         timer.begin();
         const auto dst = p.us + j * mx_bytes(B * B);
-        if (full)
+        if (full && wide_wgrad(e))
+            simd::pack_mx_panel<256>(tmp, get_ptr<uint8_t>(dst));
+        else if (full)
             simd::pack_mx_panel<128>(tmp, get_ptr<uint8_t>(dst));
         else
-            pack<true>(addr(tmp), dst, Format::kFloat, B, n, 128);
+            pack<true>(addr(tmp), dst, Format::kFloat, B, n, wide_wgrad(e) ? B : 128);
         flush();
-        timer.end(timing::kPackUTokens, e.trace_slot(), full ? b | timing::kPanelSimd : b, j);
+        timer.end(timing::kPackUTokens, e.trace_slot(), b | (full ? timing::kPanelSimd : 0)
+                  | (wide_wgrad(e) ? timing::kWideWgrad : 0), j);
         if (last(&e.block[b].us, e.j)) asc_atomic_add(&e.state->us, 1u);
     } else {
         if (use_simd && prob) {
@@ -565,11 +578,26 @@ __aicore__ inline void stripe(const KernelArgs& a, const Workspace& w, const Exp
             timer.begin();
             if (full) {
                 simd::pack_mx_panel<256, true>(get_ptr<float>(src), get_ptr<uint8_t>(p.zh + offset));
-                flush();
-                timer.end(timing::kPackZ, e.trace_slot(), b | timing::kPanelSimd, stripe_idx);
+                // Each panel drains both MTE3 -> MTE2 slot credits before UB
+                // reuse. Publish neither z nor filled until the last flush.
+#if MEGAMOEGRAD_STREAM_Z
+                const bool stream = !e.shared && e.dw1;
+#else
+                constexpr bool stream = false;
+#endif
+                if (stream) {
+                    timer.issue(timing::kPackZ, e.trace_slot(), b | timing::kPanelSimd, stripe_idx);
+                } else {
+                    flush();
+                    timer.end(timing::kPackZ, e.trace_slot(), b | timing::kPanelSimd, stripe_idx);
+                }
                 if (!e.dw1) continue;
                 timer.begin();
                 simd::pack_mx_panel<256>(get_ptr<float>(src), get_ptr<uint8_t>(p.zs + offset));
+                if (stream && h == 0) {
+                    timer.issue(timing::kPackZTokens, e.trace_slot(), b | timing::kPanelSimd, stripe_idx);
+                    continue;
+                }
                 flush();
                 timer.end(timing::kPackZTokens, e.trace_slot(), b | timing::kPanelSimd, stripe_idx);
             } else {
@@ -603,7 +631,11 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
 #else
     const bool assist = !e.shared && asc_get_sub_block_id();
 #endif
-    const uint32_t block = assist ? b | timing::kPackAssist : b;
+    uint32_t block = assist ? b | timing::kPackAssist : b;
+#if MEGAMOEGRAD_ROTATE_PACK
+    if constexpr (Timer::kEnabled)
+        if (!e.shared) block |= timing::kRotatePack;
+#endif
     timer.begin();
     if (full)
         simd::pack_mx_dy(get_ptr<uint8_t>(d), get_ptr<uint8_t>(p.d), e.h, pitch, idx, kPackShards);
@@ -616,7 +648,7 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
         timer.begin();
         pack<false>(pair, p.xh, Format::kPair, n, e.h, B, idx, kPackShards, 0, pitch);
         flush();
-        timer.end(timing::kPackX, e.trace_slot(), b, idx);
+        timer.end(timing::kPackX, e.trace_slot(), block, idx);
     }
     if (e.dw2) {
         timer.begin();
@@ -632,16 +664,19 @@ __aicore__ inline void pack_input(const KernelArgs& a, const Workspace& w, const
         timer.begin();
         const uint64_t x = a.x + uint64_t(b) * B * e.h * 2;
         if (e.shared && full)
-            simd::pack_bf16_tokens(get_ptr<uint16_t>(x), get_ptr<uint8_t>(p.xs), e.h, idx, kPackShards);
+            simd::pack_bf16_tokens(get_ptr<uint16_t>(x), get_ptr<uint8_t>(p.xs), e.h, idx, kPackShards, wide_wgrad(e));
         else if (e.shared)
-            pack<true>(x, p.xs, Format::kBfloat16, e.h, n, 128, idx, kPackShards);
+            pack<true>(x, p.xs, Format::kBfloat16, e.h, n, wide_wgrad(e) ? B : 128, idx, kPackShards);
+        else if (wide_wgrad(e))
+            simd::pack_mx_tokens<B>(get_ptr<uint8_t>(pair), get_ptr<uint8_t>(p.xs), e.h, n, pitch, idx, kPackShards);
         else if (assist)
             simd::pack_mx_tokens<128, true>(get_ptr<uint8_t>(pair), get_ptr<uint8_t>(p.xs), e.h, n, pitch, idx,
                                             kPackShards);
         else
             simd::pack_mx_tokens<128>(get_ptr<uint8_t>(pair), get_ptr<uint8_t>(p.xs), e.h, n, pitch, idx, kPackShards);
         flush();
-        timer.end(timing::kPackXTokens, e.trace_slot(), !e.shared || full ? block | timing::kPanelSimd : block, idx);
+        timer.end(timing::kPackXTokens, e.trace_slot(), block | (!e.shared || full ? timing::kPanelSimd : 0)
+                  | (wide_wgrad(e) ? timing::kWideWgrad : 0), idx);
     }
     if (last(&e.block[b].packed, kPackShards)) asc_atomic_add(&e.state->input, 1u);
 }
@@ -652,6 +687,17 @@ __aicore__ inline bool help_pack(const KernelArgs& a, const Expert& e)
            !(e.h % 128);
 }
 
+// At 28 workers the 64 shards have an eight-shard remainder. Rotate
+// only this local job map, keeping the dispatch row and QP owners intact.
+__aicore__ inline uint32_t pack_owner(const Expert& e)
+{
+#if MEGAMOEGRAD_ROTATE_PACK
+    return (block_idx + e.workers - e.slot * kPackShards % e.workers) % e.workers;
+#else
+    return block_idx;
+#endif
+}
+
 // Both queues use the same physical core mapping. The loser must not touch
 // pair, which CastDx may already have reused. Only pack_input publishes packed.
 template <typename Timer, typename Pipe = void>
@@ -659,7 +705,8 @@ __aicore__ inline bool issue_routed_input(Window& inputs, const KernelArgs& a, c
                                           Timer& timer, Pipe* pipe = nullptr)
 {
     for (uint32_t mask = inputs.bits; mask; mask &= mask - 1) {
-        const uint32_t i = inputs.at(mask, e.workers), b = i / kPackShards, shard = i % kPackShards;
+        const uint32_t i = pack_owner(e) + inputs.index(mask) * e.workers;
+        const uint32_t b = i / kPackShards, shard = i % kPackShards;
         if (load(&e.block[b].arrived) != e.workers) continue;
         inputs.pop(mask);
         if (help_pack(a, e) && b < e.rows / B && asc_atomic_add(&e.block[b].claimed[shard], 1u)) continue;
@@ -737,7 +784,11 @@ __aicore__ inline bool pack_weight(const KernelArgs& a, const Workspace& w, cons
     else
         pack<false>(data, dst, sf ? Format::kWeight : Format::kBfloat16, lines, depth, B, idx, e.workers, sf);
     flush();
-    timer.end(kDown ? timing::kPackW2 : timing::kPackW1, e.trace_slot(), bf16 ? timing::kBf16Weight : use_simd);
+    timer.end(kDown ? timing::kPackW2 : timing::kPackW1, e.trace_slot(), bf16 ? timing::kBf16Weight : use_simd
+#if MEGAMOEGRAD_SPLIT_MX
+              , use_simd ? uint32_t(MEGAMOEGRAD_SPLIT_MX) : 0u
+#endif
+    );
     asc_atomic_add(kDown ? &e.state->packed2 : &e.state->packed1, 1u);
     return true;
 }
@@ -763,6 +814,11 @@ struct VectorQueue {
             const uint32_t step = e.shared ? 0 : e.workers / 4;
             u_owner = (block_idx + e.workers - (order % 4) * step) % e.workers;
             grad_owner = u_owner;
+#if MEGAMOEGRAD_GRAD_PHASE
+            // Move the short tail of the gradient jobs away from the
+            // corresponding U tail. All staging remains private per lane.
+            if (!e.shared) grad_owner = (u_owner + e.workers - MEGAMOEGRAD_GRAD_PHASE * step) % e.workers;
+#endif
             if (e.dw2) u.init((e.blocks * e.j + e.workers - 1 - u_owner) / e.workers);
             grad.init((e.blocks * e.j + e.workers - 1 - grad_owner) / e.workers);
             if (e.shared) inputs.split(e.blocks * kPackShards, e.workers);

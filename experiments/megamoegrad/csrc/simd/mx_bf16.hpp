@@ -68,7 +68,7 @@ __simd_vf__ inline void vf_bf16_tokens(__ubuf__ uint16_t* src, __ubuf__ uint8_t*
 // Shared dW1 consumes the original X. Each shard writes complete K=128
 // tiles, with paired exponents directly following the four NZ groups.
 __aicore__ inline void pack_bf16_tokens(__gm__ uint16_t* src, __gm__ uint8_t* dst, uint32_t hidden, uint32_t shard,
-                                        uint32_t shards)
+                                        uint32_t shards, bool wide = false)
 {
     constexpr uint32_t base = 16 * 1024, event = 4;
     static_assert(base + 128 * (256 + 132) <= 96 * 1024);
@@ -88,7 +88,15 @@ __aicore__ inline void pack_bf16_tokens(__gm__ uint16_t* src, __gm__ uint8_t* ds
         vf_bf16_tokens(reinterpret_cast<__ubuf__ uint16_t*>(in), out);
         kOutputFull.notify(event);
         kOutputFull.wait(event);
-        asc_copy_ub2gm(dst + (uint64_t(col) * 2 + part) * 128 * 132, out, 128 * 132);
+        if (wide) {
+            // Two independent 128-column strips form one NZ tile.
+            // Keep the scale plane contiguous after both data halves.
+            auto panel = dst + (uint64_t(col / 2) * 2 + part) * 256 * 132;
+            asc_copy_ub2gm(panel + (col % 2) * 128 * 128, out, 128 * 128);
+            asc_copy_ub2gm(panel + 256 * 128 + (col % 2) * 128 * 4, out + 128 * 128, 128 * 4);
+        } else {
+            asc_copy_ub2gm(dst + (uint64_t(col) * 2 + part) * 128 * 132, out, 128 * 132);
+        }
         kUbEmpty.notify(event);
     }
     kUbEmpty.wait(event);

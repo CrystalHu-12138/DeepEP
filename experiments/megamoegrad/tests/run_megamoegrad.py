@@ -153,6 +153,37 @@ def load_routes(args, cfg, world):
     return torch.from_numpy(array[args.microbatch].copy())
 
 
+def configure_routes(native, qps, policy):
+    lib = ct.CDLL(native.shmem_library_path())
+    udma = 0x08  # ACLSHMEM_DATA_OP_UDMA
+    if policy != "auto":
+        if len(policy) != qps or set(policy) - {"0", "1", "x"}:
+            raise ValueError("MEGAMOEGRAD_ROUTES requires auto or one 0/1/x per UDMA QP (x keeps the default)")
+        if lib.aclshmemx_set_qp_num(udma, qps):
+            raise RuntimeError("failed to configure UDMA QP count")
+        for qp, layer in enumerate(policy):
+            if layer == "x":
+                continue
+            if lib.aclshmemx_set_qp_net_layer(udma, qp, int(layer)):
+                raise RuntimeError(f"failed to select UDMA layer {layer} on QP {qp}")
+
+    def verify(group):
+        for peer in range(group.size()):
+            if peer == group.rank():
+                continue
+            layers = []
+            for qp in range(qps):
+                layer = ct.c_uint32()
+                if lib.aclshmemx_get_qp_net_layer(udma, peer, qp, ct.byref(layer)):
+                    raise RuntimeError(f"cannot query UDMA layer for peer {peer} QP {qp}")
+                layers.append(str(layer.value))
+            actual = "".join(layers)
+            print(f"UDMA rank={group.rank()} peer={peer} layers={actual}", flush=True)
+            if policy != "auto" and any(want != "x" and want != got for want, got in zip(policy, layers)):
+                raise RuntimeError(f"unexpected UDMA mapping {actual}, expected {policy}")
+    return verify
+
+
 def create_runtime(group, cfg, timeout):
     from deep_ep._native import require_native
     from deep_ep_experimental.megamoe.api import _MegaRuntime
@@ -167,7 +198,15 @@ def create_runtime(group, cfg, timeout):
         if not 2 <= group.size() <= 8 or native.next_instance_id() != 0:
             raise RuntimeError("USR-001 requires a fresh 2 to 8 rank process and SHMEM instance zero")
     options = dict(udma_qps=qps) if qps else {}
+    policy = os.environ.get("MEGAMOEGRAD_ROUTES")
+    verify = configure_routes(native, qps, policy) if qps and policy else None
     runtime = _MegaRuntime(group, plan.capacity, timeout=timeout, bf16=True, **options)
+    if verify:
+        try:
+            verify(group)
+        except Exception:
+            runtime.close()
+            raise
     if qps and getattr(runtime, "_megamoe_udma_qps", None) != qps:
         runtime.close()
         raise RuntimeError("training wheel did not accept the requested QP count")
@@ -310,7 +349,9 @@ def run(args, cfg, dev, group=None, runtime=None, batch=None):
     if args.perf:
         # HCCL and StoreGroup have different roles. No CPU validation,
         # metadata reads or cross-rank reports in the performance worker.
-        if args.timer_dir:
+        if args.timer_dir or world > 1:
+            # Runtime.close synchronizes its stream. Only hand the case back
+            # for teardown after the stream has asynchronously notified us.
             from experiments.megamoegrad.tests.capture_timer import capture
             capture(case, args.timer_dir, rank)
         else:
@@ -361,6 +402,13 @@ def main():
         init = dict(store=dist.HashStore(), rank=0, world_size=1) if world == 1 else {}
         dist.init_process_group("hccl", timeout=timedelta(seconds=args.timeout), **init)
     try:
+        if args.perf and world > 1:
+            # Construct HCCL channels before entering the fixed workload. Some
+            # torch_npu builds otherwise initialize streams inside all_reduce.
+            pg = dist.distributed_c10d._get_default_group()
+            init = getattr(pg._get_backend(dev), "get_hccl_comm_name", None)
+            if init is not None:
+                init(pg.rank(), init_comm=True)
         _case = run_worker(args, cfg, dev, world, batch)
     finally:
         if args.perf:

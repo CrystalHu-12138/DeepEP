@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef MEGAMOEGRAD_QPS
+#define MEGAMOEGRAD_QPS 32
+#endif
+
 #include <cstdint>
 #include <c_api/asc_simd.h>
 
@@ -115,10 +119,16 @@ struct ExpertWeights {
 // EP8 H3584/I1792. The last byte is the high byte of an aligned uint32.
 struct Wire {
     static constexpr uint32_t n = 3584 * 1792, w2 = n + n / 32 + 512, weight = 3 * (w2 - 512) + 1024;
-    static constexpr uint32_t shards = 224, small = 128 * 3584 * 4 / 8, dw = 12 * n + shards * 512;
-    __host__ __aicore__ static constexpr uint32_t size(uint32_t k) { return k < 112 ? small : 2 * small; }
+    // The 28-core grid uses four groups of seven for both matrices.
+    // On 32 cores retain the original eight-way W2 and four-way W1 splits.
+    static constexpr uint32_t workers = MEGAMOEGRAD_QPS, down = workers / 4, up = workers == 28 ? down : 4;
+    static constexpr uint32_t boundary = 14 * down, shards = boundary + 28 * up;
+    static constexpr uint32_t small = 128 * 3584 * 4 / down, large = 128 * 3584 * 4 / up;
+    static constexpr uint32_t dw = 12 * n + shards * 512;
+    static_assert((workers == 28 || workers == 32) && small * down == large * up);
+    __host__ __aicore__ static constexpr uint32_t size(uint32_t k) { return k < boundary ? small : large; }
     __host__ __aicore__ static constexpr uint32_t offset(uint32_t k) {
-        return k < 112 ? 8 * n + (k + 112) * 512 + k * small : (k - 112) * (2 * small + 512);
+        return k < boundary ? 8 * n + (k + 28 * up) * 512 + k * small : (k - boundary) * (large + 512);
     }
 };
 #endif
@@ -281,7 +291,7 @@ struct Arena {
     Buffer<uint32_t> filled{next, slots, width / B * 4};
 #if MEGAMOEGRAD_DATA_FLAG
     Buffer<uint32_t> qp_ready{next, 32, 4, 32};
-    Buffer<uint32_t> reduced{next, 224 * 64};
+    Buffer<uint32_t> reduced{next, layout::Wire::shards * 64};
     Buffer<uint32_t> dw_done{next, 2 * local, 3 * n / (128 * B) * 4};
 #else
     Buffer<uint32_t> dw_done{next, local, 3 * n / (128 * B) * 4};
@@ -341,6 +351,7 @@ struct Workspace : layout::Workspace {
 #if MEGAMOEGRAD_EXPERT_PULL
     uint32_t pull_mask = 0;
     uint32_t vectors = 0;
+    uint32_t send_begin = 0;
     uint32_t bank = 0;
 #endif
     bool owner_pack = false;
@@ -380,6 +391,9 @@ struct Expert {
         const auto& r = w.arena;
 #if MEGAMOEGRAD_EXPERT_PULL
         vectors = w.vectors;
+#if MEGAMOEGRAD_OVERLAP
+        if (shared) vectors = w.send_begin;
+#endif
 #endif
         const auto base = a.scratch;
         width = shared ? a.config.shared_intermediate_hidden : a.config.intermediate_hidden;

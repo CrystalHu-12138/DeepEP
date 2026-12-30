@@ -5,6 +5,9 @@
 
 namespace deep_ep::mega_moe_grad::pipeline {
 
+#ifndef MEGAMOEGRAD_SHARED_TEAM
+#define MEGAMOEGRAD_SHARED_TEAM 0
+#endif
 #ifndef MEGAMOEGRAD_HOME_ACK
 #define MEGAMOEGRAD_HOME_ACK 1
 #endif
@@ -151,6 +154,16 @@ struct Window {
 
 struct TileRange : Window {
     uint32_t waves = 0, tail = 0;
+#if MEGAMOEGRAD_DGRAD_CORES || (MEGAMOEGRAD_WIDE_DW && MEGAMOEGRAD_QPS == 32)
+    uint32_t team = 0, member = 0;
+    __aicore__ void partition(uint32_t n, uint32_t first, uint32_t count, uint32_t slot)
+    {
+        if (block_idx < first || block_idx >= first + count) return;
+        team = count;
+        member = (block_idx - first + slot * (n % count)) % count;
+        init((n + count - 1 - member) / count);
+    }
+#endif
     __aicore__ void assign(const Quota& quota, uint32_t count, bool balanced, uint32_t workers)
     {
         if (!balanced) {
@@ -171,6 +184,9 @@ struct TileRange : Window {
     __aicore__ uint32_t at(uint32_t mask, uint32_t workers) const
     {
         uint32_t i = index(mask);
+#if MEGAMOEGRAD_DGRAD_CORES || (MEGAMOEGRAD_WIDE_DW && MEGAMOEGRAD_QPS == 32)
+        if (team) return member + i * team;
+#endif
         return i < waves ? uint32_t(block_idx) + i * workers : tail + (i - waves) * 4;
     }
 };
@@ -187,33 +203,68 @@ struct Tile {
     uint32_t m, n;
 };
 
+__aicore__ inline bool wide_wgrad(const Expert& e)
+{
+#if MEGAMOEGRAD_WIDE_DW
+    return (!e.shared || MEGAMOEGRAD_WIDE_DW == 2) && e.h % B == 0 && e.width % B == 0;
+#else
+    return false;
+#endif
+}
+
 struct CubeQueue {
     TileRange c4, c3, gate, c5, c6;
     bool initialized = false;
 
-    __aicore__ bool pick(const Expert& e, Tile& tile, bool& finished)
+    __aicore__ bool pick(const Expert& e, Tile& tile, bool& finished, bool only_c3 = false)
     {
-        const uint32_t m1 = e.h / 128, m2 = e.width / 128, j = e.j, q = e.q;
+        const uint32_t rows = wide_wgrad(e) ? 2u : 1u;
+        const uint32_t m1 = e.h / (128 * rows), m2 = e.width / (128 * rows), j = e.j, q = e.q;
+#if MEGAMOEGRAD_DGRAD_CORES
+        if (!initialized && (!e.shared || MEGAMOEGRAD_SHARED_TEAM)) {
+            // Shared input gradients still use the full grid. Optional
+            // shared Wgrad runs on the Wgrad team, freeing the first
+            // Dgrad workers to start routed jobs as their inputs arrive.
+            constexpr uint32_t d = MEGAMOEGRAD_DGRAD_CORES;
+            const uint32_t producers = e.shared ? e.workers : d;
+            if (e.dw2) c4.partition(m2 * q, d, e.workers - d, e.slot);
+            c3.partition(e.blocks * j, 0, producers, e.slot);
+            if (e.recompute) gate.partition(e.blocks * 2 * j, 0, producers, e.slot);
+            c5.partition(e.blocks * q, 0, producers, e.slot);
+            if (e.dw1) c6.partition(m1 * 2 * j, d, e.workers - d, e.slot);
+            initialized = true;
+        }
+#endif
         if (!initialized) {
             const bool balanced = e.local == L && e.h == H && e.width == I && e.workers == kGridGroups &&
                                   e.blocks == (e.shared ? kSharedBlocks : kBalancedBlocks);
             const auto g = grid(e.slot);
-            if (e.dw2) c4.assign(g.c4, m2 * q, balanced, e.workers);
+#if MEGAMOEGRAD_WIDE_DW && MEGAMOEGRAD_QPS == 32
+            // The 32-core reference quotas count 128-row Wgrad tiles.
+            // Rotate the remainder of the 256-row grid across experts.
+            if (wide_wgrad(e)) {
+                if (e.dw2) c4.partition(m2 * q, 0, e.workers, e.slot);
+                if (e.dw1) c6.partition(m1 * 2 * j, 0, e.workers, e.slot);
+            } else
+#endif
+            {
+                if (e.dw2) c4.assign(g.c4, m2 * q, balanced, e.workers);
+                if (e.dw1) c6.assign(g.c6, m1 * 2 * j, balanced, e.workers);
+            }
             c3.assign(g.c3, e.blocks * j, balanced, e.workers);
             if (e.recompute) gate.assign({}, e.blocks * 2 * j, false, e.workers);
             c5.assign(g.c5, e.blocks * q, balanced, e.workers);
-            if (e.dw1) c6.assign(g.c6, m1 * 2 * j, balanced, e.workers);
             initialized = true;
         }
         finished = !(c4.bits | c3.bits | gate.bits | c5.bits | c6.bits);
         auto s = e.state;
-        if (c4.bits && load(&s->input) == e.blocks && load(&s->us) == e.blocks) {
+        if (!only_c3 && c4.bits && load(&s->input) == e.blocks && load(&s->us) == e.blocks) {
             uint32_t i = c4.at(c4.bits, e.workers);
             c4.pop(c4.bits);
-            tile = {Op::C4, i / q, i % q};
+            tile = {Op::C4, (i / q) * rows, i % q};
             return true;
         }
-        for (uint32_t op = 0; op < 3; ++op) {
+        for (uint32_t op = 0; op < (only_c3 ? 1u : 3u); ++op) {
             auto& range = op == 0 ? c3 : op == 1 ? gate : c5;
 #if MEGAMOEGRAD_EXPERT_PULL
             const auto packers = e.vectors;
@@ -231,12 +282,21 @@ struct CubeQueue {
                 return true;
             }
         }
-        if (c6.bits && load(&s->input) == e.blocks) {
+        if (!only_c3 && c6.bits && load(&s->input) == e.blocks) {
             for (uint32_t mask = c6.bits; mask; mask &= mask - 1) {
-                uint32_t i = c6.at(mask, e.workers), stripe = i / (2 * m1);
+                const uint32_t i = c6.at(mask, e.workers);
+                uint32_t m = i / 2 % m1, stripe = i / (2 * m1);
+#if MEGAMOEGRAD_ROW_DW
+                // Each set of 2*j tiles now closes an entire row. Rotate
+                // the first column so a core can skip an unready Z stripe.
+                if (wide_wgrad(e)) {
+                    m = i / (2 * j);
+                    stripe = (i / 2 + m) % j;
+                }
+#endif
                 if (load(e.filled + stripe) != e.blocks) continue;
                 c6.pop(mask);
-                tile = {Op::C6, i / 2 % m1, stripe + (i % 2) * j};
+                tile = {Op::C6, m * rows, stripe + (i % 2) * j};
                 return true;
             }
         }
@@ -246,6 +306,16 @@ struct CubeQueue {
 
 __aicore__ inline void retire(const Expert& e, Tile t)
 {
+#if MEGAMOEGRAD_FIX_ONLY
+    if (!e.shared) {
+        // Last MMAD and FIX are paired by unit flags. The per-tile
+        // L1 and L0 release events already guard operand reuse.
+        // Only publish after this core's GM store has completed.
+        PipeEvent<PIPE_FIX, PIPE_S>{0}.notify();
+        PipeEvent<PIPE_FIX, PIPE_S>{0}.wait();
+        asc_sync_data_barrier(DSB_DDR);
+    } else
+#endif
     flush();
     if (t.op == Op::C3)
         asc_store_dev(e.done(t.m) + t.n, 1u);
@@ -253,10 +323,12 @@ __aicore__ inline void retire(const Expert& e, Tile t)
         asc_store_dev(e.done(t.m) + e.j + t.n, 1u);
     else if (t.op == Op::C5 && !e.shared)
         asc_store_dev(e.done(t.m) + 3 * e.j + t.n, 1u);
-    else if (t.op == Op::C4 && e.dw_done)
-        asc_store_dev(e.dw_done + t.m * e.q + t.n, 1u);
-    else if (t.op == Op::C6 && e.dw_done)
-        asc_store_dev(e.dw_done + 2 * e.j * e.q + t.m * 2 * e.j + t.n, 1u);
+    else if ((t.op == Op::C4 || t.op == Op::C6) && e.dw_done) {
+        const uint32_t stride = t.op == Op::C4 ? e.q : 2 * e.j;
+        auto done = e.dw_done + (t.op == Op::C4 ? 0 : 2 * e.j * e.q) + t.m * stride + t.n;
+        asc_store_dev(done, 1u);
+        if (wide_wgrad(e)) asc_store_dev(done + stride, 1u);
+    }
 }
 
 }  // namespace deep_ep::mega_moe_grad::pipeline

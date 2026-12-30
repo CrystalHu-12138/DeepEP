@@ -97,6 +97,74 @@ int main() {
 
 
 class CombineTest(unittest.TestCase):
+    def test_clear_dx_prefix(self):
+        src = (ROOT / "csrc/comm/metadata.hpp").read_text()
+        start = src.index("__simd_vf__ inline void zero_dx_tile")
+        body = src[start:src.index("#endif", start)].replace("*>(16384)", "*>(::ub + 16384)")
+        ops = r"""
+void asc_storealign(float* p, vector_float x, vector_bool) { memcpy(p, x.data(), 256); }
+enum class asc_store_l2_cache_mode { NORMAL_FIRST_VICTIM };
+void asc_copy_ub2gm_align(uint8_t* dst, uint8_t* src, unsigned n, unsigned bytes,
+                         asc_store_l2_cache_mode, unsigned out_step, unsigned in_step) {
+    assert(n > 0 && n <= 16);
+    for (unsigned i = 0; i < n; ++i) memcpy(dst + i*out_step, src + i*in_step, bytes);
+}
+"""
+        check = r"""
+int main() {
+    for (unsigned lanes : {56,64}) for (unsigned rows : {0,1,65,1023,1024,1031}) {
+        std::vector<float> dst((rows + 1) * 3584, 7.0f);
+        memset(ub, 0xff, sizeof(ub));
+        for (unsigned i = 0; i < lanes; ++i) clear_dx_tiles(dst.data(), rows, i, lanes);
+        for (unsigned i = 0; i < dst.size(); ++i)
+            assert(dst[i] == (i / 3584 < rows && i % 3584 < 1792 ? 0.0f : 7.0f));
+        for (bool bit : kOutputFull.set) assert(!bit);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "clear"
+            subprocess.run(
+                ["c++", "-I", ROOT / "tests", "-std=c++17", "-O2", "-fno-strict-aliasing", "-x", "c++", "-", "-o", exe],
+                input=MOCK + ops + body + check, text=True, check=True,
+            )
+            subprocess.run([exe], check=True, timeout=15)
+
+    def test_dw_reduction_slots(self):
+        src = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
+        start = src.index("// Add one FP32 weight")
+        body = src[start:src.index("}  // namespace", start)].replace("*>(16384 + slot", "*>(ub + 16384 + slot")
+        block = next(line for line in src.splitlines() if line.startswith("constexpr uint32_t kDwBlock"))
+        ops = r"""
+void asc_storealign(float* p, vector_float x, vector_bool) { memcpy(p, x.data(), 256); }
+void asc_copy_ub2gm(float* dst, float* src, unsigned n) { memcpy(dst, src, n); }
+"""
+        check = r"""
+int main() {
+    for (unsigned n : {64, 4096, 8192, 57344, 65536, 114688}) {
+        std::vector<float> dst(n + 64), src(n), gold(n + 64);
+        for (unsigned i = 0; i < n; ++i) {
+            dst[i] = i * 0.25f;
+            src[i] = float(int(i % 177) - 80);
+            gold[i] = dst[i] + src[i];
+        }
+        auto baseline = dst;
+        add_weight(baseline.data(), src.data(), n, 0, 1);
+        add_weight<true>(dst.data(), src.data(), n, 0, 1);
+        assert(dst == gold && baseline == gold);
+        for (auto e : {kUbEmpty, kInputFull, kOutputFull})
+            for (bool bit : e.set) assert(!bit);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "reduce"
+            subprocess.run(
+                ["c++", "-I", ROOT / "tests", "-std=c++17", "-O2", "-fno-strict-aliasing", "-x", "c++", "-", "-o", exe],
+                input=MOCK + ops + block + body + check, text=True, check=True,
+            )
+            subprocess.run([exe], check=True, timeout=15)
+
     def test_bitwise_and_slot_isolation(self):
         src = (ROOT / "csrc/simd/mega_moe_grad.hpp").read_text()
         helpers = src[src.index("__simt_callee__") : src.index("// Smallest power")]

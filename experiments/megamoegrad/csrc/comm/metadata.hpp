@@ -6,6 +6,31 @@
 
 namespace deep_ep::mega_moe_grad::comm {
 
+#if MEGAMOEGRAD_CLEAR_TILES
+// Only the BF16 prefix of each FP32-strided destination is consumed.
+__simd_vf__ inline void zero_dx_tile(__ubuf__ float* data)
+{
+    auto mask = asc_create_mask_b32(PAT_ALL);
+    auto zero = asc_duplicate_scalar(0.0f);
+    for (uint32_t i = 0; i < 16 * 1792; i += 64) asc_storealign(data + i, zero, mask);
+}
+
+__aicore__ inline void clear_dx_tiles(__gm__ float* dst, uint64_t routes, uint32_t lane, uint32_t workers)
+{
+    constexpr uint32_t bytes = 3584 * 2;
+    auto ub = reinterpret_cast<__ubuf__ float*>(16384);
+    zero_dx_tile(ub);
+    kOutputFull.notify(0);
+    kOutputFull.wait(0);
+    for (uint64_t r = lane; r < routes; r += 16 * workers) {
+        uint32_t n = routes - r >= 16 * workers ? 16 : 1 + (routes - r - 1) / workers;
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(dst + r * 3584),
+                             reinterpret_cast<__ubuf__ uint8_t*>(ub), n, bytes,
+                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, workers * 2 * bytes, bytes);
+    }
+}
+#endif
+
 // Forward already grouped the rows. Locate each run directly without
 // sorting, exchanging counts or reading any routing data back to the host.
 __simt_callee__ __aicore__ inline uint32_t lower_bound(__gm__ layout::SourceRow* rows, uint32_t n, uint32_t slot)
@@ -259,7 +284,7 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
 #if MEGAMOEGRAD_DATA_FLAG >= 2
             for (uint32_t i = 0; i < config.num_return_slots; ++i) {
                 auto slot = bank * config.num_return_slots + i;
-                for (uint32_t k = core_idx; k < W::shards; k += 32) {
+                for (uint32_t k = core_idx; k < W::shards; k += W::workers) {
                     auto dst = workspace.grad_rx.address(base, slot) + W::offset(k);
                     asc_store_dev(get_ptr<uint32_t>(dst + W::size(k) + 508), 0u);
                     workspace.confirmed.store(base, 0, slot * W::shards + k);
@@ -312,10 +337,20 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
                                              visited, config.num_max_tokens_per_rank);
             timer.issue(timing::kFindRuns);
         }
+        uint32_t clear_h = config.hidden;
+#if MEGAMOEGRAD_CLEAR_TILES
+        if (clear_h == 3584 && config.num_tokens) {
+            timer.begin();
+            clear_dx_tiles(workspace.dx.get_ptr(base), uint64_t(config.num_tokens) * config.num_topk,
+                           2 * core_idx + asc_get_sub_block_id(), 2 * config.num_aic);
+            timer.issue(timing::kClearDxTiles, timing::kGlobal, 16, clear_h);
+            clear_h = 0;  // Keep dP clearing in the SIMT task. The existing group sync drains both.
+        }
+#endif
         timer.begin();
         asc_vf_call<simd::vf_clear_returns>(
             cce::dim3(simd::kNumThreads), workspace.dx.get_ptr(base), workspace.dp.get_ptr(base),
-            uint64_t(config.num_tokens) * config.num_topk, config.hidden, 2 * core_idx + asc_get_sub_block_id(), 2 * config.num_aic);
+            uint64_t(config.num_tokens) * config.num_topk, clear_h, 2 * core_idx + asc_get_sub_block_id(), 2 * config.num_aic);
         timer.issue(timing::kClearReturns);
     }
 #if MEGAMOEGRAD_ADMIT
@@ -323,7 +358,13 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
 #else
     if (!sync_peers(args, workspace, timer, timing::kSyncRoutes)) return false;
 #endif
+#if MEGAMOEGRAD_PAIR_BIND
+    // AIV0 writes the local pair payload while AIV1 binds row metadata.
+    // Both must complete at the existing barrier before sealing the route.
+    const uint32_t workers = config.num_aic;
+#else
     const uint32_t workers = 2 * config.num_aic;
+#endif
     uint32_t worker = 0;
     bool pair_simd = false;
     if ASC_IS_AIV {
@@ -335,17 +376,27 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
             timer.end(timing::kExchangeLengths);
         }
 #endif
+#if MEGAMOEGRAD_PAIR_BIND
+        if (!asc_get_sub_block_id()) {
+        worker = core_idx;
+#else
         worker = 2 * core_idx + asc_get_sub_block_id();
+#endif
         timer.begin();
         pair_simd = make_pair(get_ptr<uint16_t>(args.x), get_ptr<uint16_t>(args.dy), workspace.pair.get_ptr(base),
                               config.num_tokens, config.hidden, uint32_t(workspace.pair.stride_bytes), worker, workers);
+#if MEGAMOEGRAD_PAIR_BIND
+        }
+#endif
     }
+#if !MEGAMOEGRAD_PAIR_BIND
     // Timestamp at the existing group drain, before waiting for other lanes.
     asc_sync();
     if ASC_IS_AIV {
         timer.end(timing::kMakePair, timing::kGlobal, pair_simd ? worker | timing::kPanelSimd : worker, workers);
     }
     sync_groups<true>();
+#endif
     if ASC_IS_AIV {
         if (asc_get_sub_block_id()) {
             timer.begin();
@@ -369,6 +420,9 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
     asc_sync();
     if ASC_IS_AIV {
         if (asc_get_sub_block_id()) timer.end(timing::kBindRows, timing::kGlobal, core_idx, config.num_aic);
+#if MEGAMOEGRAD_PAIR_BIND
+        else timer.end(timing::kMakePair, timing::kGlobal, pair_simd ? worker | timing::kPanelSimd : worker, workers);
+#endif
     }
     sync_groups<true>();
     if ASC_IS_AIV {
@@ -399,6 +453,61 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
     sync_groups();
 #if MEGAMOEGRAD_ADMIT
     if (!admit(args, workspace, timer, previous, bank)) return false;
+#if MEGAMOEGRAD_PAIR_CACHE
+    // The admitted seal bounds every subsequent gather. Any lane can
+    // consume any stripe, including one copied by a different lane.
+    if ASC_IS_AIV {
+        if (asc_get_sub_block_id() && cache_pair(workspace) && !workspace.status.load(base)) {
+            timer.begin();
+            const uint32_t peer = config.rank_idx ^ 1u;
+            const uint32_t rows = asc_load_dev(seal->limit + peer);
+#if MEGAMOEGRAD_PAIR_CACHE == 3
+            // The last eight QPs may still be owned by AIV0 for weights.
+            // AIV1 reads into disjoint stripes on the remaining QPs, using
+            // the local symmetric address of the admitted source bank.
+            const uint32_t readers = config.num_aic - 8;
+            if (core_idx < readers) {
+                const uint32_t begin = uint64_t(rows) * core_idx / readers;
+                const uint32_t end = uint64_t(rows) * (core_idx + 1) / readers;
+                if (end > begin) {
+                    const uint64_t pitch = workspace.pair.stride_bytes;
+                    aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(
+                        workspace.tx_weight.get_ptr(base) + begin * pitch, workspace.pair.get_ptr(base, begin),
+                        nullptr, (end - begin) * pitch, peer, core_idx, 0);
+                    timer.end(timing::kPairGet, timing::kGlobal, peer, end - begin);
+                    timer.begin();
+                    pipeline::finish_writes(peer);
+                }
+            }
+#else
+            transfer<Transfer::kWindow>(args, workspace, workspace.pair.address(args.peers[peer]),
+                                        workspace.tx_weight.address(base), rows * workspace.pair.stride_bytes);
+            asc_sync();
+            asc_sync_data_barrier(DSB_DDR);
+#endif
+            timer.end(timing::kPairCache, timing::kGlobal, peer, rows);
+#if MEGAMOEGRAD_PAIR_CACHE >= 2
+            // Only AIV1 reads the copy. Let AIC and AIV0 proceed to
+            // shared compute and URMA while the last stripes arrive.
+            // sent belongs to the legacy send_weight path, is cleared by
+            // vf_clear_queues, and is unused by DATA_FLAG expert pull.
+            timer.begin();
+            auto ready = workspace.arena.sent.get_ptr(args.scratch);
+            asc_atomic_add(ready, 1u);
+            while (asc_load_dev(ready) < config.num_aic) {}
+            asc_sync_data_barrier(DSB_DDR);
+            timer.end(timing::kPairWait, timing::kGlobal, peer, rows);
+#endif
+        }
+    }
+#if MEGAMOEGRAD_PAIR_CACHE == 1
+    if (cache_pair(workspace)) {
+        timer.begin();
+        sync_groups();
+        timer.end(timing::kPairWait, timing::kGlobal, config.rank_idx ^ 1u, 0);
+    }
+#endif
+#endif
 #else
     if ASC_IS_AIV {
         if (!core_idx && asc_get_sub_block_id()) {
@@ -467,7 +576,12 @@ __aicore__ inline bool build_metadata(const KernelArgs& args, Workspace& workspa
 #if MEGAMOEGRAD_DATA_FLAG
     // Keep blocking SQ completions off the vector pack critical path.
     const uint32_t sends = workspace.num_contributors.load(base);
-    workspace.vectors = config.num_aic - (sends < 8 ? sends : 8);
+    workspace.send_begin = config.num_aic - (sends < 8 ? sends : 8);
+#if MEGAMOEGRAD_OVERLAP
+    workspace.vectors = config.num_aic;
+#else
+    workspace.vectors = workspace.send_begin;
+#endif
 #else
     workspace.vectors = config.num_aic - __builtin_popcount(workspace.pull_mask);
 #endif
